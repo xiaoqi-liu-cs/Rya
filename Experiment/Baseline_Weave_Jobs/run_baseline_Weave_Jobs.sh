@@ -40,7 +40,7 @@ export SPARK_LOCAL_IP="127.0.0.1" # Resolve Loopback IP Warning
 export ALPHA="2"        # Capacity threshold (e.g., 2x)
 # Must be BETA="1" when running REDUCER_JOBS="median"&"globalsort"
 export BETA="1"         # Histogram sampling rate (e.g., 1% = 0.01, 100% = 1 => exact global histogram)
-export DELTA="0.05"     # Noise compensation for estimation variance (e.g., 5% = 0.05)
+export DELTA="0"        # Noise compensation for estimation variance (e.g., 5% = 0.05)
 export GLOBAL_SEED="42" # Random Seed
 # --------------------------------------------------------
 
