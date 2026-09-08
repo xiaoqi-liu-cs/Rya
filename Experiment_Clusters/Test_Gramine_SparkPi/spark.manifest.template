@@ -1,0 +1,146 @@
+# =============================================================================
+# One Gramine manifest for both Spark roles.
+#
+#   on the master : the DRIVER   (rendered as sparkpi.manifest)
+#   on a worker   : the EXECUTOR (rendered as /opt/rya/manifests/executor.manifest)
+#
+# The two roles differ only in the start directory and in enclave sizing, both
+# passed in by build.sh.
+# Executors are where the security argument lives: Rya's mappers, weavers and
+# reducers all run inside them, so that is where plaintext records are. The
+# Spark Master and Worker daemons stay outside enclaves on purpose - they see
+# only application ids, core counts and task counts, none secret under the Rya
+# threat model where kv_tot is public by construction, and the Worker cannot be
+# enclaved at all because its whole job is to fork executor processes.
+#
+# Rendered per node: each manifest embeds that node's SPARK_LOCAL_IP and each
+# signature uses that node's own key, so neither can be copied between nodes.
+# =============================================================================
+
+loader.entrypoint.uri = "file:{{ gramine.libos }}"
+libos.entrypoint = "{{ java_home }}/bin/java"
+
+# Driver: the script directory. Executor: the Spark work directory, since the
+# Worker gives each executor a per-application subdirectory chosen at runtime
+# and Gramine fixes the start directory at build time.
+fs.start_dir = "{{ start_dir }}"
+
+loader.log_level = "{{ log_level }}"
+loader.insecure__use_host_env = true
+loader.insecure__use_cmdline_argv = true
+loader.insecure__disable_aslr = true
+loader.env.LD_LIBRARY_PATH = "/lib:{{ arch_libdir }}:/usr{{ arch_libdir }}"
+
+# Bind to this node's private 25 GbE address. These machines have five
+# interfaces, four DOWN, plus a floating IP; without this Spark advertises the
+# wrong one and the peer cannot connect back into the enclave.
+loader.env.SPARK_LOCAL_IP = "{{ spark_local_ip }}"
+loader.env.SPARK_HOME = "{{ spark_home }}"
+loader.env.JAVA_HOME = "{{ java_home }}"
+
+sys.enable_extra_runtime_domain_names_conf = true
+sys.ioctl_structs.ifconf = [
+  { name = "len", size = 4, direction = "inout" },
+  { name = "padding", size = 4, direction = "in" },
+  { name = "buf", ptr = [{ size = "len", direction = "inout" }] }
+]
+sys.allowed_ioctls = [
+  { request_code = 0x8912, struct = "ifconf" }, # SIOCGIFCONF
+  { request_code = 0x8927 }                     # SIOCGIFHWADDR
+]
+
+# Neither role forks. The driver invokes SparkSubmit directly rather than the
+# spark-submit shell script; the executor only ever tries to fork during
+# scratch cleanup, which fails harmlessly and is muted by log4j.
+sys.disallow_subprocesses = true
+
+# =============================================================================
+# Memory and threads
+# =============================================================================
+# Set by build.sh, per role. The sizes are not working-set estimates: without
+# EDMM the ELRANGE is committed at enclave creation, so on a worker node four
+# executor enclaves exist at once and their sizes add up against the ~127 GiB
+# of EPC. The master hosts one driver enclave and has no such constraint.
+sgx.enclave_size = "{{ enclave_size }}"
+
+# Per enclave, not per node and not per cluster: every executor is its own JVM
+# with its own enclave, so ceilings never accumulate across nodes. SGX requires
+# the TCS pages to be part of the measured layout, so the ceiling costs memory
+# whether the threads are used or not - hence keeping it only as high as the
+# JVM's GC, JIT and Netty pools actually need.
+sgx.max_threads = {{ max_threads }}
+
+# Lets the JVM handle #PF properly instead of dying with
+# "Host injected malicious signal".
+sgx.use_exinfo = true
+
+# =============================================================================
+# Filesystem: union of what the driver and the executor need
+# =============================================================================
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir }}" },
+  { path = "{{ java_home }}", uri = "file:{{ java_home }}" },
+  { path = "{{ arch_libdir }}", uri = "file:{{ arch_libdir }}" },
+  { path = "/usr{{ arch_libdir }}", uri = "file:/usr{{ arch_libdir }}" },
+
+  # The directory holding build.sh and run-sparkpi.sh. 
+  { path = "{{ script_dir }}", uri = "file:{{ script_dir }}" },
+
+  # Spark's jars and configuration. The driver's classpath is
+  # {{ spark_home }}/jars/*, and executors load the same code.
+  { path = "{{ spark_home }}", uri = "file:{{ spark_home }}" },
+
+  # Executor working directories, created by the Worker at runtime with names
+  # it chooses, into which Spark fetches the application JAR. Has to be mounted
+  # as a tree rather than named file by file. Harmless for the driver.
+  { path = "{{ worker_dir }}", uri = "file:{{ worker_dir }}" },
+
+  # Pre-distributed Rya JAR and datasets, identical absolute path everywhere.
+  { path = "{{ rya_root }}", uri = "file:{{ rya_root }}" },
+
+  # Shuffle spill and scratch.
+  { path = "/var/tmp/spark-local", uri = "file:/var/tmp/spark-local" },
+  { path = "/tmp", uri = "file:/tmp" },
+
+  # Without these Spark cannot resolve the current user or any hostname.
+  { path = "/etc/passwd", uri = "file:/etc/passwd" },
+  { path = "/etc/group", uri = "file:/etc/group" },
+  { path = "/etc/nsswitch.conf", uri = "file:/etc/nsswitch.conf" },
+  { path = "/etc/hosts", uri = "file:/etc/hosts" },
+  { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" }
+]
+
+# =============================================================================
+# Trusted files: hashed at signing, verified on every access.
+#
+# The Rya JAR belongs here, which is why 03-distribute.sh copies it to a fixed
+# path instead of letting Spark ship it at runtime - a JAR fetched into the
+# work directory during execution cannot be covered by a signature made before.
+# =============================================================================
+sgx.trusted_files = [
+  "file:{{ gramine.libos }}",
+  "file:{{ gramine.runtimedir }}/",
+  "file:{{ arch_libdir }}/",
+  "file:/usr{{ arch_libdir }}/",
+  "file:{{ java_home }}/",
+  "file:{{ spark_home }}/jars/"
+]
+
+# =============================================================================
+# Allowed files: passed through unverified. Runtime-created, or input data
+# whose integrity is not part of the obliviousness argument.
+# =============================================================================
+sgx.allowed_files = [
+  "file:/etc/passwd",
+  "file:/etc/group",
+  "file:/etc/nsswitch.conf",
+  "file:/etc/hosts",
+  "file:/etc/resolv.conf",
+  "file:{{ spark_home }}/conf/",
+  "file:{{ spark_home }}/examples/jars/",
+  "file:{{ worker_dir }}/",
+  "file:{{ rya_root }}/",
+  "file:/var/tmp/spark-local/",
+  "file:/tmp/",
+  "file:{{ script_dir }}/"
+]

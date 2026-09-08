@@ -1,0 +1,59 @@
+loader.entrypoint.uri = "file:{{ gramine.libos }}"
+libos.entrypoint = "{{ JAVA_HOME }}/bin/java"
+
+# Enable logging for debugging purposes "warning"
+loader.log_level = "error"
+
+# Allow the use of environment variables (facilitates dynamic parameter passing via .sh scripts)
+loader.insecure__use_host_env = true
+loader.insecure__use_cmdline_argv = true
+
+# Specifying the Search Path for Dynamic Link Libraries
+loader.env.LD_LIBRARY_PATH = "/lib:{{ arch_libdir }}:/usr{{ arch_libdir }}"
+
+# Disable ASLR to prevent virtual memory fragmentation
+loader.insecure__disable_aslr = true
+
+# ====================================================================
+# Memory and Thread Configuration
+# ====================================================================
+# Must be larger than your JVM -Xmx setting! Can only be power of 2.
+sgx.enclave_size = "128G"
+# Java's GC threads and JIT compilation require a large number of threads.
+sgx.max_threads = 1024
+sgx.use_exinfo = true
+
+# ====================================================================
+# Filesystem Mounts
+# ====================================================================
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir }}" },
+  { path = "{{ JAVA_HOME }}", uri = "file:{{ JAVA_HOME }}" },
+  { path = "{{ arch_libdir }}", uri = "file:{{ arch_libdir }}" },
+  { path = "/usr{{ arch_libdir }}", uri = "file:/usr{{ arch_libdir }}" },
+  { path = "{{ entry_dir }}", uri = "file:{{ entry_dir }}" },
+  
+  # >>> MODIFIED: Removed Python_Generate_Data as EnigMap generates its own data in memory
+  { path = "/result_plot", uri = "file:{{ entry_dir }}/result_plot" }
+]
+
+# ====================================================================
+# SGX Trusted Files List
+# ====================================================================
+sgx.trusted_files = [
+  "file:{{ gramine.libos }}",
+  "file:{{ gramine.runtimedir }}/",
+  "file:{{ arch_libdir }}/",
+  "file:/usr{{ arch_libdir }}/",
+  "file:{{ JAVA_HOME }}/",
+  
+  # >>> MODIFIED: Pointing to the EnigMap Assembly Jar
+  "file:target/scala-2.12/Rya_Benchmark_EnigMap_Assembly.jar"
+]
+
+# ====================================================================
+# SGX Allowed Files List
+# ====================================================================
+sgx.allowed_files = [
+  "file:{{ entry_dir }}/result_plot/"
+]

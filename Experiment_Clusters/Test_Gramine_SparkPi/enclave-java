@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# =============================================================================
+# Drop-in replacement for `java` that launches Spark EXECUTORS inside SGX
+# enclaves and forwards everything else to the real JVM.
+#
+# Installed by build.sh at /opt/rya/enclave-java/bin/java. Pointing the Worker
+# daemon's JAVA_HOME at /opt/rya/enclave-java is then enough to enclave every
+# executor it spawns.
+#
+# Why intercepting JAVA_HOME is the mechanism:
+#   Spark's standalone Worker builds the executor command in
+#   AbstractCommandBuilder.buildJavaCommand(), resolving the binary as
+#   "$JAVA_HOME/bin/java" from its own environment. Spark exposes no
+#   configuration for the executor launcher, so this is the only seam.
+#
+# Why it dispatches on the class name instead of always enclaving:
+#   The same JAVA_HOME starts the Worker daemon itself, and the Worker MUST be
+#   able to fork - forking is its whole job, and Gramine's fork would have to
+#   clone the entire enclave. Dispatching on CoarseGrainedExecutorBackend lets
+#   one JAVA_HOME serve both: the daemon runs natively, its executor children
+#   run in enclaves.
+#
+# RYA_ENCLAVE_MODE selects the runtime:
+#   sgx     (default) real enclaves
+#   direct  Gramine LibOS without SGX, to separate LibOS faults from SGX faults
+#   off     plain JVM, reproducing the pre-stage-3 arrangement for comparison
+# =============================================================================
+
+set -euo pipefail
+
+REAL_JAVA="${RYA_REAL_JAVA:-/usr/lib/jvm/java-11-openjdk-amd64/bin/java}"
+MANIFEST_DIR="${RYA_MANIFEST_DIR:-/opt/rya/manifests}"
+MODE="${RYA_ENCLAVE_MODE:-sgx}"
+LOGDIR="${RYA_ENCLAVE_LOGDIR:-/opt/rya/logs}"
+
+is_executor=0
+for arg in "$@"; do
+    if [[ "$arg" == *CoarseGrainedExecutorBackend* ]]; then
+        is_executor=1
+        break
+    fi
+done
+
+if [[ $is_executor -eq 0 || "$MODE" == "off" ]]; then
+    exec "$REAL_JAVA" "$@"
+fi
+
+# Record every enclaved launch. When an executor dies during enclave startup
+# the Worker reports only a non-zero exit code, so without this the reason is
+# invisible.
+mkdir -p "$LOGDIR"
+echo "$(date -Is) mode=$MODE $*" >> "$LOGDIR/enclave-launch.log"
+
+case "$MODE" in
+    sgx)    exec gramine-sgx    "$MANIFEST_DIR/executor" "$@" ;;
+    direct) exec gramine-direct "$MANIFEST_DIR/executor" "$@" ;;
+    *)      echo "enclave-java: unknown RYA_ENCLAVE_MODE=$MODE" >&2; exit 2 ;;
+esac

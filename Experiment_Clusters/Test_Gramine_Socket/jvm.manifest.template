@@ -1,0 +1,86 @@
+# =============================================================================
+# Minimal Gramine manifest: a plain JVM with networking.
+#
+# Serves both smoke tests:
+#   stage 0  gramine-sgx jvm -version
+#   stage 1  gramine-sgx jvm -cp . Echo server <ip>   (on one node)
+#            gramine-sgx jvm -cp . Echo client <ip>   (on another node)
+#
+# Deliberately small: no Spark, no Rya, nothing that could confuse a failure
+# here with an application problem. If stage 1 does not work, the fault is in
+# the manifest's networking configuration and nowhere else.
+# =============================================================================
+
+loader.entrypoint.uri = "file:{{ gramine.libos }}"
+libos.entrypoint = "{{ java_home }}/bin/java"
+
+fs.start_dir = "{{ entry_dir }}"
+loader.log_level = "{{ log_level }}"
+
+loader.insecure__use_host_env = true
+loader.insecure__use_cmdline_argv = true
+loader.insecure__disable_aslr = true
+loader.env.LD_LIBRARY_PATH = "/lib:{{ arch_libdir }}:/usr{{ arch_libdir }}"
+
+# The three settings that make networking work from inside an enclave.
+# 1. name resolution
+sys.enable_extra_runtime_domain_names_conf = true
+
+# 2. the interface list, which the JVM queries when binding a ServerSocket to a
+#    specific address
+sys.ioctl_structs.ifconf = [
+  { name = "len", size = 4, direction = "inout" },
+  { name = "padding", size = 4, direction = "in" },
+  { name = "buf", ptr = [{ size = "len", direction = "inout" }] }
+]
+sys.allowed_ioctls = [
+  { request_code = 0x8912, struct = "ifconf" }, # SIOCGIFCONF
+  { request_code = 0x8927 }                     # SIOCGIFHWADDR
+]
+
+# 3. /etc/hosts and /etc/resolv.conf, mounted below
+
+# The JVM shells out for some housekeeping; returning -ENOSYS turns that into a
+# harmless warning instead of an attempt to clone the enclave.
+sys.disallow_subprocesses = true
+
+# 8 GiB, not 2 GiB. A JVM reserves address space for its maximum heap at
+# startup, and its default maximum is a quarter of the physical RAM it thinks
+# it has - inside the enclave it sees the host's 125 GiB and tries to reserve
+# roughly 31 GiB. It also reserves 1 GiB for the compressed class space. Both
+# reservations must fit inside the ELRANGE, so either the enclave is large
+# enough or the JVM is told explicit limits. run.sh does the latter as well;
+# this is the belt to that pair of braces.
+sgx.enclave_size = "{{ enclave_size }}"
+sgx.max_threads = 128
+sgx.use_exinfo = true
+
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir }}" },
+  { path = "{{ java_home }}", uri = "file:{{ java_home }}" },
+  { path = "{{ arch_libdir }}", uri = "file:{{ arch_libdir }}" },
+  { path = "/usr{{ arch_libdir }}", uri = "file:/usr{{ arch_libdir }}" },
+  { path = "{{ entry_dir }}", uri = "file:{{ entry_dir }}" },
+  { path = "/etc/passwd", uri = "file:/etc/passwd" },
+  { path = "/etc/group", uri = "file:/etc/group" },
+  { path = "/etc/nsswitch.conf", uri = "file:/etc/nsswitch.conf" },
+  { path = "/etc/hosts", uri = "file:/etc/hosts" },
+  { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" }
+]
+
+sgx.trusted_files = [
+  "file:{{ gramine.libos }}",
+  "file:{{ gramine.runtimedir }}/",
+  "file:{{ arch_libdir }}/",
+  "file:/usr{{ arch_libdir }}/",
+  "file:{{ java_home }}/",
+  "file:{{ entry_dir }}/Echo.class"
+]
+
+sgx.allowed_files = [
+  "file:/etc/passwd",
+  "file:/etc/group",
+  "file:/etc/nsswitch.conf",
+  "file:/etc/hosts",
+  "file:/etc/resolv.conf"
+]

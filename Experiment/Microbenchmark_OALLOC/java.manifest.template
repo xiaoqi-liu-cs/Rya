@@ -1,0 +1,80 @@
+# Gramine-SGX Manifest Template for RYA Benchmark
+
+loader.entrypoint.uri = "file:{{ gramine.libos }}"
+libos.entrypoint = "{{ JAVA_HOME }}/bin/java"
+
+# Explicitly define the starting working directory inside the enclave. 
+# This prevents relative path resolution failures in Java/Spark.
+fs.start_dir = "{{ entry_dir }}"
+
+# Enable logging for debugging purposes "warning"
+# can be set to "error" for better performance once working
+#loader.log_level = "warning"
+loader.log_level = "error"
+
+# Allow the use of environment variables (facilitates dynamic parameter passing via .sh scripts)
+loader.insecure__use_host_env = true
+
+# Allows receiving external command-line arguments (argv).
+loader.insecure__use_cmdline_argv = true
+
+# Specifying the Search Path for Dynamic Link Libraries (Resolving the "libz.so.1 not found" Issue)
+loader.env.LD_LIBRARY_PATH = "/lib:{{ arch_libdir }}:/usr{{ arch_libdir }}"
+
+# Disable ASLR to prevent virtual memory fragmentation
+# Ensure JVM can acquire large, contiguous blocks of memory.
+loader.insecure__disable_aslr = true
+
+# ====================================================================
+# Memory and Thread Configuration (Extremely Important)
+# ====================================================================
+# Must be larger than your JVM -Xmx setting! Can only be power of 2.
+sgx.enclave_size = "128G"
+# Java's GC threads and JIT compilation require a large number of threads.
+sgx.max_threads = 1024
+
+# Enable SGX hardware exception information capture, allowing the JVM to properly handle page faults (#PF).
+# Resolves the "Host injected malicious signal 2" error.
+sgx.use_exinfo = true
+
+# ====================================================================
+# Filesystem Mounts (Mapping host files into the Enclave)
+# ====================================================================
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir }}" },
+  { path = "{{ JAVA_HOME }}", uri = "file:{{ JAVA_HOME }}" },
+
+  # Mount the host machine's system dynamic link library directory
+  { path = "{{ arch_libdir }}", uri = "file:{{ arch_libdir }}" },
+  { path = "/usr{{ arch_libdir }}", uri = "file:/usr{{ arch_libdir }}" },
+
+  # Mount your current working directory (for reading JAR files and saving logs)
+  { path = "{{ entry_dir }}", uri = "file:{{ entry_dir }}" },
+
+  # Mount your external data directory! Otherwise, Java will not be able to find the CSV files!
+  { path = "/home/cc/Rya/Python_Generate_Data", uri = "file:/home/cc/Rya/Python_Generate_Data" },
+  { path = "/result_plot", uri = "file:{{ entry_dir }}/result_plot" }
+]
+
+# ====================================================================
+# SGX Trusted Files List (Trusted files; their hashes will be computed and included in the Signature)
+# ====================================================================
+sgx.trusted_files = [
+  "file:{{ gramine.libos }}",
+  "file:{{ gramine.runtimedir }}/",
+
+  # System libraries
+  "file:{{ arch_libdir }}/",
+  "file:/usr{{ arch_libdir }}/",
+
+  "file:{{ JAVA_HOME }}/",
+  "file:{{ entry_dir }}/target/scala-2.12/Rya_Benchmark_OALLOC_Assembly.jar"
+]
+
+# ====================================================================
+# SGX Allowed Files List (Dynamically generated files, such as input data and output logs)
+# ====================================================================
+sgx.allowed_files = [
+  "file:/home/cc/Rya/Python_Generate_Data/",
+  "file:{{ entry_dir }}/result_plot/"
+]

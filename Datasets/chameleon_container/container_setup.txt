@@ -1,0 +1,15 @@
+先登陆
+ccauth login
+ccauth discover-projects
+
+创建credential
+mkdir -p ~/.config/openstack
+ccauth clouds-yaml \
+  --all-sites \
+  --project-id b1efa5bedced42d189f4df66a59257c5 \
+  --output ~/.config/openstack/clouds.yaml
+ls -lh ~/.config/openstack/clouds.yaml
+
+查看目前container列表
+export OS_CLOUD=tacc
+openstack container list
