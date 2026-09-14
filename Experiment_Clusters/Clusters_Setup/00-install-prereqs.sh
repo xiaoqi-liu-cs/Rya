@@ -34,12 +34,13 @@ SPARK_HADOOP="hadoop3.2"
 SBT_VERSION="1.12.0"        # must match Rya_Jobs/project/build.properties
 SBT_DIR="/opt/sbt"
 
-# JDK 11 for everything Spark touches. Spark 3.2 hits module-access failures on
-# 17 that surface as opaque serialization errors rather than clear ones.
-# JDK 17 is installed alongside because Client_Data_Process needs it; the two
-# coexist, and JAVA_HOME decides which one any given build uses.
-JAVA11_HOME="/usr/lib/jvm/java-11-openjdk-amd64"
-JAVA17_HOME="/usr/lib/jvm/java-17-openjdk-amd64"
+# One JDK, 17, for everything: Spark, Rya_Jobs, Client_Data_Process and the
+# Gramine manifests. The single-node Rya runs did not work on 11 and were made
+# on 17; Rya's run scripts pass the --add-opens flags Spark 3.2 needs there.
+# Installing only one JDK keeps the system default java and JAVA_HOME the same
+# JVM, so anything that picks its JVM through `which java` (Test_Gramine build.sh,
+# the Experiment Makefiles) cannot silently end up on a different one.
+JDK_HOME="/usr/lib/jvm/java-17-openjdk-amd64"
 
 SPARK_DIR="/opt/spark"
 RYA_ROOT="/opt/rya"
@@ -51,22 +52,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "=== Rya setup 0/2 | $(hostname) | Spark $SPARK_VERSION | sbt $SBT_VERSION ==="
 
-# --- OpenJDK 11 and 17, base packages ----------------------------------------
-echo "--- base packages + OpenJDK 11 and 17 ---"
+# --- OpenJDK 17, base packages -----------------------------------------------
+echo "--- base packages + OpenJDK 17 ---"
 sudo apt-get update -qq
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    openjdk-11-jdk openjdk-17-jdk wget curl git python3 python3-pip \
+    openjdk-17-jdk wget curl git python3 python3-pip \
     apt-transport-https gnupg rsync
 
-# Checked at the explicit path, NOT through `which java`. Installing JDK 17 for
-# Client_Data_Process moves the system default, and deriving JAVA_HOME from the
-# default would silently hand Spark a JDK it cannot run on.
-[[ -x "$JAVA11_HOME/bin/java" ]] || {
-    echo "ERROR: JDK 11 not found at $JAVA11_HOME" >&2
-    echo "       Installed JDKs:" >&2; ls /usr/lib/jvm/ >&2; exit 1
-}
-[[ -x "$JAVA17_HOME/bin/java" ]] || {
-    echo "ERROR: JDK 17 not found at $JAVA17_HOME" >&2
+# Checked at the explicit path rather than through `which java`; the default is
+# verified separately at the end.
+[[ -x "$JDK_HOME/bin/java" ]] || {
+    echo "ERROR: JDK 17 not found at $JDK_HOME" >&2
     echo "       Installed JDKs:" >&2; ls /usr/lib/jvm/ >&2; exit 1
 }
 
@@ -141,8 +137,7 @@ SPARK_VERSION=$SPARK_VERSION
 SPARK_DIR=$SPARK_DIR
 SBT_VERSION=$SBT_VERSION
 SBT_DIR=$SBT_DIR
-JAVA11_HOME=$JAVA11_HOME
-JAVA17_HOME=$JAVA17_HOME
+JDK_HOME=$JDK_HOME
 RYA_ROOT=$RYA_ROOT
 EOF
 
@@ -150,14 +145,24 @@ EOF
 # Everything is invoked by absolute path. PATH is 01's concern, not this
 # script's, and testing it here would only test this shell's PATH anyway.
 echo
-JAVA_REPORTED="$("$JAVA11_HOME/bin/java" -version 2>&1 | head -1)"
-echo "jdk 11       : $JAVA_REPORTED"
+JAVA_REPORTED="$("$JDK_HOME/bin/java" -version 2>&1 | head -1)"
+echo "jdk          : $JAVA_REPORTED"
 case "$JAVA_REPORTED" in
-    *'"11.'*) ;;
-    *) echo "  ERROR: $JAVA11_HOME is not JDK 11. Spark 3.2 will fail." >&2; exit 1 ;;
+    *'"17.'*) ;;
+    *) echo "  ERROR: $JDK_HOME is not JDK 17." >&2; exit 1 ;;
 esac
 
-echo "jdk 17       : $("$JAVA17_HOME/bin/java" -version 2>&1 | head -1)"
+# The system default java must be the same JVM. Spark gets JDK_HOME through
+# JAVA_HOME, but build.sh and the Experiment Makefiles use `which java`, so a
+# different default (e.g. a JDK 11 left over from an earlier setup) would put
+# the enclaves on another JVM than the Spark daemons.
+DEFAULT_JAVA="$(readlink -f "$(command -v java)" 2>/dev/null || true)"
+echo "default java : ${DEFAULT_JAVA:-(none)}"
+[[ "$DEFAULT_JAVA" == "$JDK_HOME/bin/java" ]] || {
+    echo "  ERROR: the system default java is not $JDK_HOME/bin/java." >&2
+    echo "         Fix with: sudo update-alternatives --set java $JDK_HOME/bin/java" >&2
+    exit 1
+}
 
 SBT_REPORTED="$("$SBT_DIR/bin/sbt" --script-version 2>/dev/null || echo unknown)"
 echo "sbt          : $SBT_REPORTED  (from $SBT_DIR)"
@@ -192,7 +197,7 @@ echo "sbt overrides: none"
 # script; the version that actually runs comes from the project's
 # project/build.properties, and the launcher will happily download and run an
 # sbt 2.x named there - which then resolves plugins as sbt2_3 and fails on
-# sbt-assembly 2.1.1, and picks its own JDK 17 through coursier, ignoring
+# sbt-assembly 2.1.1, and picks its own JDK through coursier, ignoring
 # JAVA_HOME. Reporting the launcher version alone hides all of that, so every
 # build.properties under $HOME is checked against the pin.
 # A warning, not an error: these files belong to the repositories, not to this
