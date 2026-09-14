@@ -2,16 +2,33 @@
 # =============================================================================
 # Run the Echo throughput test over every link that matters, in one mode.
 #
-#     ./run-matrix.sh <mode> [megabytes] [reps]
+#     ./run-matrix.sh <mode> [megabytes] [reps] [links]
 #
 #     ./run-matrix.sh native 2048 3
 #     ./run-matrix.sh direct 2048 3
 #     ./run-matrix.sh sgx    2048 3
+#     ./run-matrix.sh sgx    2048 0 ring     # every node, one run per link
 #
 # Each link gets one discarded warmup pass plus <reps> measured passes; take
 # the median. Do not report a single 64 MB transfer: at 25 GbE that is about
 # 20 ms, and TCP slow start and JIT warmup dominate it so thoroughly that
 # gramine-direct can appear faster than native, which is impossible.
+#
+# Shrinking the transfer does not make the matrix noticeably faster either: most
+# of every run is enclave creation and JVM startup on both ends, and 2048 MB
+# crosses 25 GbE in under a second. What sets the running time is the number of
+# links and reps. reps=0 leaves only the warmup pass - one run per link - which
+# is enough to check that every enclave can listen, connect and receive, but
+# not a throughput figure.
+#
+# [links] selects which links to run:
+#   core  (default) master <-> worker-1 and worker-1 <-> worker-2. The four
+#         links behind the throughput comparison. The nodes are the same
+#         hardware on the same switch, so these represent the rest.
+#   ring  a ring through the master and every worker, once in each direction:
+#         2*N links for N nodes. Every node sends and receives, over both
+#         master<->worker and worker<->worker links.
+#   all   every ordered pair of nodes: N*(N-1) links, 72 for 9 nodes.
 #
 # Run from the master. Reads master.txt / workers.txt from ../Clusters_Setup.
 #
@@ -33,6 +50,7 @@ SIZE_MB="${2:-2048}"
 # already uses. One transfer is not a measurement: at 25 GbE even 2 GB takes
 # under a second, and TCP slow start plus JIT warmup are a real fraction of it.
 REPS="${3:-3}"
+LINKS="${4:-core}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REMOTE_DIR="$SCRIPT_DIR"
@@ -46,10 +64,45 @@ LOCAL_IP="$(ip -4 route get "$MASTER" | grep -oP 'src \K\S+' | head -1)"
 
 ALL=("$MASTER" "${WORKERS[@]}")
 
+# The links to run, as parallel source/destination lists.
+SRCS=(); DSTS=()
+add_link() { SRCS+=("$1"); DSTS+=("$2"); }
+
+case "$LINKS" in
+    core)
+        # master  -> worker    driver shipping data to an executor
+        # worker  -> master    executor returning results (collect)
+        # worker  -> worker    the shuffle path, where most Rya traffic goes
+        add_link "$MASTER"       "${WORKERS[0]}"
+        add_link "${WORKERS[0]}" "$MASTER"
+        if [[ ${#WORKERS[@]} -ge 2 ]]; then
+            add_link "${WORKERS[0]}" "${WORKERS[1]}"
+            add_link "${WORKERS[1]}" "${WORKERS[0]}"
+        fi
+        ;;
+    ring)
+        N=${#ALL[@]}
+        for ((i = 0; i < N; i++)); do add_link "${ALL[i]}" "${ALL[(i + 1) % N]}"; done
+        for ((i = 0; i < N; i++)); do add_link "${ALL[(i + 1) % N]}" "${ALL[i]}"; done
+        ;;
+    all)
+        for s in "${ALL[@]}"; do
+            for d in "${ALL[@]}"; do
+                [[ "$s" != "$d" ]] && add_link "$s" "$d"
+            done
+        done
+        ;;
+    *)
+        echo "unknown link set: $LINKS (expected core, ring or all)" >&2
+        exit 1
+        ;;
+esac
+
 echo "=============================================================="
 echo " Echo matrix | mode=$MODE | size=${SIZE_MB} MB | reps=$REPS (+1 warmup)"
 echo " master  : $MASTER"
 echo " workers : ${WORKERS[*]}"
+echo " links   : $LINKS - ${#SRCS[@]} links, $(( ${#SRCS[@]} * (REPS + 1) )) runs"
 echo "=============================================================="
 
 # Kill any leftover servers. The [E] bracket keeps the pattern from matching
@@ -57,6 +110,10 @@ echo "=============================================================="
 for n in "${ALL[@]}"; do
     ssh -n "$n" "pkill -f '[E]cho server' 2>/dev/null || true"
 done
+
+# Runs that did not end with the server receiving data. Collected so a failure
+# on one of dozens of links is reported at the end instead of scrolling past.
+FAILED=()
 
 # One server-start / client-run / read-log cycle. The server exits after a
 # single transfer, so each repetition needs its own server.
@@ -89,6 +146,7 @@ run_once() {
     if [[ $ready -eq 0 ]]; then
         echo "  $label SERVER NEVER LISTENED on $dst. Its log:"
         ssh -n "$dst" "cat $REMOTE_DIR/$log 2>/dev/null || echo '(log file was never created)'" | sed 's/^/    /'
+        FAILED+=("$src -> $dst  $label  (server never listened)")
         return
     fi
 
@@ -105,6 +163,7 @@ run_once() {
     local out
     out=$(ssh -n "$dst" "cat $REMOTE_DIR/$log 2>/dev/null" | grep -E "received|no client|Exception" | head -1)
     echo "  $label ${out:-(no server output)}"
+    [[ "$out" == *received* ]] || FAILED+=("$src -> $dst  $label")
 }
 
 run_link() {
@@ -124,19 +183,19 @@ run_link() {
     done
 }
 
-# The links worth measuring:
-#   master  -> worker    driver shipping data to an executor
-#   worker  -> master    executor returning results (collect)
-#   worker  -> worker    the shuffle path, where most Rya traffic goes
-run_link "$MASTER"      "${WORKERS[0]}"
-run_link "${WORKERS[0]}" "$MASTER"
-if [[ ${#WORKERS[@]} -ge 2 ]]; then
-    run_link "${WORKERS[0]}" "${WORKERS[1]}"
-    run_link "${WORKERS[1]}" "${WORKERS[0]}"
-fi
+for ((k = 0; k < ${#SRCS[@]}; k++)); do
+    run_link "${SRCS[k]}" "${DSTS[k]}"
+done
 
 echo
 echo "=============================================================="
-echo " matrix done: mode=$MODE size=${SIZE_MB}MB reps=$REPS"
+echo " matrix done: mode=$MODE size=${SIZE_MB}MB reps=$REPS links=$LINKS (${#SRCS[@]})"
+echo " elapsed    : $((SECONDS / 60)) min $((SECONDS % 60)) s"
+if [[ ${#FAILED[@]} -eq 0 ]]; then
+    echo " failures   : none - every run received data"
+else
+    echo " failures   : ${#FAILED[@]}"
+    printf '   %s\n' "${FAILED[@]}"
+fi
 echo " Take the median of the reps per link; discard the warmup line."
 echo "=============================================================="
