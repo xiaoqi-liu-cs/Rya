@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # =============================================================================
-# Run SparkPi with the DRIVER inside an SGX enclave, executors outside on the
-# remote worker nodes.
+# Run SparkPi with the DRIVER inside an SGX enclave on the master. Executors run
+# on the worker nodes, inside or outside enclaves according to RYA_ENCLAVE_MODE
+# in /opt/rya/enclave-env.sh (written by build.sh).
 #
 #     ./run-sparkpi.sh sgx      # driver in an enclave (the real test)
 #     ./run-sparkpi.sh direct   # driver under Gramine but no SGX hardware
@@ -71,8 +72,9 @@ ARGS=(
     -XX:CompressedClassSpaceSize=512m
     -XX:ReservedCodeCacheSize=256m
     -XX:MaxDirectMemorySize=2g
-    # Kryo and Spark reach into JDK internals; without these, JDK 11 module
-    # access checks surface as reflective-access failures rather than warnings.
+    # Kryo and Spark reach into JDK internals. JDK 17 enforces module
+    # encapsulation, so without these Spark 3.2 fails at startup with
+    # IllegalAccessError (e.g. on sun.nio.ch.DirectBuffer).
     --add-opens=java.base/java.nio=ALL-UNNAMED
     --add-opens=java.base/sun.nio.ch=ALL-UNNAMED
     --add-opens=java.base/java.lang.invoke=ALL-UNNAMED

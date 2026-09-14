@@ -37,7 +37,7 @@ SPARK_LOCAL_IP="$(ip -4 route get "$MASTER_IP" | grep -oP 'src \K\S+' | head -1)
 JAVA_HOME="${JAVA_HOME_REAL:-$(dirname "$(dirname "$(readlink -f "$(command -v java)")")")}"
 if [[ "$JAVA_HOME" == "$FAKE_JAVA_HOME"* ]]; then
     echo "ERROR: JAVA_HOME points at the launcher ($JAVA_HOME)." >&2
-    echo "       Rerun with JAVA_HOME_REAL=/usr/lib/jvm/java-11-openjdk-amd64" >&2
+    echo "       Rerun with JAVA_HOME_REAL=/usr/lib/jvm/java-17-openjdk-amd64" >&2
     exit 1
 fi
 

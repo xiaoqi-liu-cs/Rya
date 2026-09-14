@@ -113,9 +113,10 @@ fs.mounts = [
 # =============================================================================
 # Trusted files: hashed at signing, verified on every access.
 #
-# The Rya JAR belongs here, which is why 03-distribute.sh copies it to a fixed
-# path instead of letting Spark ship it at runtime - a JAR fetched into the
-# work directory during execution cannot be covered by a signature made before.
+# The Rya JAR belongs here, which is why it is pre-distributed to the same path
+# (/opt/rya/jars) on every node instead of letting Spark ship it at runtime - a
+# JAR fetched into the work directory during execution cannot be covered by a
+# signature made before.
 # =============================================================================
 sgx.trusted_files = [
   "file:{{ gramine.libos }}",

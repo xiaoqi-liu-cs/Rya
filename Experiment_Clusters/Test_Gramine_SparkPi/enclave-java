@@ -28,7 +28,7 @@
 
 set -euo pipefail
 
-REAL_JAVA="${RYA_REAL_JAVA:-/usr/lib/jvm/java-11-openjdk-amd64/bin/java}"
+REAL_JAVA="${RYA_REAL_JAVA:-/usr/lib/jvm/java-17-openjdk-amd64/bin/java}"
 MANIFEST_DIR="${RYA_MANIFEST_DIR:-/opt/rya/manifests}"
 MODE="${RYA_ENCLAVE_MODE:-sgx}"
 LOGDIR="${RYA_ENCLAVE_LOGDIR:-/opt/rya/logs}"

@@ -99,4 +99,4 @@ echo "sharply, then back off one step for headroom - this test only pre-touches"
 echo "the heap, while a real job also allocates off-heap buffers and metaspace."
 echo
 echo "Set EXECUTOR_MEM in Clusters_Setup/01-setup-spark-scala.sh to that value and"
-echo "redeploy on all three nodes, so every arm of the comparison shares it."
+echo "redeploy on every node, so every arm of the comparison shares it."
