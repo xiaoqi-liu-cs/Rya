@@ -20,7 +20,7 @@ Rya protocol parses structured CSV files but extracts and computes STRICTLY on *
 
 ## ⚙️ Environment
 To ensure the Rya protocol runs smoothly and avoids reflective access issues or serialization errors, please ensure your environment matches the following verified versions:
-* **Java:** OpenJDK 11
+* **Java:** OpenJDK 17
 * **Scala:** 2.12
 * **SBT:** 1.12.5
 * **Apache Spark:** 3.2.2

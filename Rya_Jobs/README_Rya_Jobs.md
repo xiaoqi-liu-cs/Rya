@@ -31,19 +31,19 @@ chmod +x run_Rya_Jobs.sh
 
 ## Environment
 To ensure the Rya protocol runs smoothly and avoids reflective access issues or serialization errors, please ensure your environment matches the following verified versions:
-* **Java:** OpenJDK 11 (Required for JPMS `--add-opens` compatibility)
+* **Java:** OpenJDK 17 (Required for JPMS `--add-opens` compatibility)
 * **Scala:** 2.12
 * **SBT:** 1.12.5
 * **Apache Spark:** 3.2.2
 * **TEE:** Gramine SGX (Tested with direct and sgx modes)
 
 ## Notice
-If you encounter errors like `"Unrecognized option: --add-opens=java.base/java.nio=ALL-UNNAMED"`, it means your Java version is too old. Please make sure you are using OpenJDK 11. You can fix the environment variables by doing the following:
+If you encounter errors like `"Unrecognized option: --add-opens=java.base/java.nio=ALL-UNNAMED"`, it means your Java version is too old. Please make sure you are using OpenJDK 17. You can fix the environment variables by doing the following:
 ```bash
 nano ~/.bashrc
 
 # Add these 2 lines at the end of .bashrc
-export JAVA_HOME=/usr/lib/jvm/java-11-openjdk-amd64
+export JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64
 export PATH=$JAVA_HOME/bin:$PATH
 
 source ~/.bashrc
