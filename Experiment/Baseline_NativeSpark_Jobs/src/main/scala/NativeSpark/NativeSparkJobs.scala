@@ -47,7 +47,11 @@ class HardwareListener extends SparkListener {
 
 // Manage time accumulators for Weave performance tracking.
 class NativeSparkMetrics()(implicit sc: SparkContext) extends Serializable {
-  val reducerJobTimeAcc = sc.longAccumulator("NativeSpark_ReducerJob_Time")
+  // Measured as three disjoint parts (consume shuffle input / CPU / output build), the same shape
+  // the oblivious baselines report, so the CPU columns line up. This arm has no protocol phase.
+  val reducerJobTimeAcc = sc.longAccumulator("NativeSpark_ReducerJob_Total")
+  val reducerInAcc = sc.longAccumulator("NativeSpark_ReducerJob_In")
+  val reducerOutAcc = sc.longAccumulator("NativeSpark_ReducerJob_Out")
 }
 
 object NativeSparkJobs {
@@ -81,6 +85,12 @@ object NativeSparkJobs {
     val tmpSparkCores = sys.props.getOrElse("SPARK_CORES", "4")
 
     // [Spark: Initialize Spark Context]
+    // SPARK_COMPRESSION: "false" (the default here) disables every Spark payload compressor.
+    // See the block in the SparkConf below for why an oblivious protocol cannot leave them on.
+    val sparkCompression: String = {
+      val v = sys.props.getOrElse("SPARK_COMPRESSION", "false")
+      if (v == null || v.trim.isEmpty) "false" else v.trim.toLowerCase
+    }
     val sparkConf = new SparkConf()
       .setAppName(s"Weave-Jobs-$tmpJobType-Workers-$numWorkers")
       .setMaster(s"local[$tmpSparkCores]")
@@ -101,6 +111,18 @@ object NativeSparkJobs {
       // Ensures that when RDDs spill to disk (e.g., MEMORY_AND_DISK_SER), data written to the host file system is AES-encrypted. 
       .set("spark.io.encryption.enabled", "true")
       .set("spark.io.encryption.keySizeBits", "128") // 128-bit AES
+      // 3. Payload compression (spark.shuffle.compress, spark.shuffle.spill.compress, spark.broadcast.compress and spark.rdd.compress) -- DISABLED.
+      // Spark compresses a block BEFORE encrypting it, so the ciphertext LENGTH  is not oblivious and depends on key distribution.
+      // We therefore keep compression OFF.
+      .set("spark.shuffle.compress", sparkCompression)
+      .set("spark.shuffle.spill.compress", sparkCompression)
+      .set("spark.broadcast.compress", sparkCompression)
+      .set("spark.rdd.compress", sparkCompression)
+      // Speculation relaunches a task that is running slowly, the duplicate REFETCHES the same shuffle partition.
+      // Dynamic allocation adds and removes executors according to the pending task queue, so the traffic matrix changes between runs and 
+      // repeated measurements stop being comparable. A site-wide spark-defaults.conf on a real cluster often overrides them.
+      .set("spark.speculation", "false")
+      .set("spark.dynamicAllocation.enabled", "false")
       .registerKryoClasses(Array(classOf[Array[Int]], classOf[Array[Array[String]]], classOf[Array[(Int, Int)]]))
       
 
@@ -201,7 +223,8 @@ object NativeSparkJobs {
           println(s"====================================================================================================================" + Console.RESET)
 
           // Using Arrays to collect metrics for averaging later
-          val reducerCpuList = new Array[Double](measuredReps)
+          val phasesList = new Array[Seq[PhaseTime]](measuredReps)
+          val reducerPhaseList = new Array[PhaseTime](measuredReps)
           val totalWallClockList = new Array[Double](measuredReps)
           // Record Hardware time
           val hwGCTimeList = new Array[Double](measuredReps)
@@ -257,8 +280,11 @@ object NativeSparkJobs {
 	    
             // If checkCorrectness is enabled, we collect the Int Keys to the Driver for further checkCorrectness.
             var inKeys: Array[Int] = null
+            var inRecords: Array[Array[String]] = null
             if (config.checkCorrectness) {
                 inKeys = recordsRDD.map(_._1).collect()
+                // Only the per-key median needs the input VALUES.
+                if (config.jobType.toLowerCase == "median") inRecords = recordsRDD.map(_._2).collect()
             }
             
             // Quick Free Memory after loading data, before executing & recording Native Spark Shuffle
@@ -379,8 +405,9 @@ object NativeSparkJobs {
               // Check Correctness for Reducer Job
               println(s"\n[Check Correctness 2] Checking Reducer Job Result ...")
               val startCheckCorrectnessSec2 = System.nanoTime()
-              NativeSparkJobsCheckCorrectness.runCheckCorrectness(config.jobType, jobResultRDD, finalCollectedData, inKeys)
+              NativeSparkJobsCheckCorrectness.runCheckCorrectness(config.jobType, jobResultRDD, finalCollectedData, inKeys, inRecords)
               inKeys = null
+              inRecords = null
               println(f"      Finish in ${(System.nanoTime() - startCheckCorrectnessSec2)/1e9}%.4f s.")
             }
             
@@ -397,7 +424,10 @@ object NativeSparkJobs {
             // Step 4: Performance Metrics Timing
             // ===============================================================================================
             // Calculate CPU Time
-            val reducerCpuSec = (metrics.reducerJobTimeAcc.value.toDouble / config.numReducers) / 1e9
+            def phase(name: String, totalAcc: Long, inAcc: Long, outAcc: Long, nodes: Double) =
+              PhaseTime(name, inAcc / nodes / 1e9, (totalAcc - inAcc - outAcc) / nodes / 1e9, outAcc / nodes / 1e9)
+            val phases = Seq.empty[PhaseTime]   // this arm has no protocol phase
+            val reducerPhase = phase("REDUCER", metrics.reducerJobTimeAcc.value, metrics.reducerInAcc.value, metrics.reducerOutAcc.value, config.numReducers.toDouble)
             val totalSec = totalWallClock / 1e9
             // Calculate Hardware Time
             val hwGCSec   = hwListener.totalGCTime / 1000.0
@@ -415,7 +445,8 @@ object NativeSparkJobs {
             if (!isWarmup) {
               val idx = rep - 1 - warmupReps
               // CPU Time
-              reducerCpuList(idx) = reducerCpuSec; totalWallClockList(idx) = totalSec
+              phasesList(idx) = phases; reducerPhaseList(idx) = reducerPhase
+              totalWallClockList(idx) = totalSec
               // Hardware Time
               hwGCTimeList(idx) = hwGCSec; hwShuffleReadList(idx) = hwReadMB; hwShuffleWriteList(idx) = hwWriteMB
               hwFetchWaitList(idx) = hwFetchSec; hwWriteTimeList(idx) = hwWriteTimeSec
@@ -423,11 +454,11 @@ object NativeSparkJobs {
             }
 
             // Print and Save single repetition metrics
-            NativeSparkPrintResult.printMetrics(repStr, reducerCpuSec, totalSec,
+            NativeSparkPrintResult.printMetrics(repStr, phases, reducerPhase, totalSec,
                                                 hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec, 
                                                 hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
             NativeSparkSaveResult.saveMetricsCsv(config, currentFileName, repStr, 
-                                                 reducerCpuSec, totalSec,
+                                                 phases, reducerPhase, totalSec,
                                                  hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec,
                                                  hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
             
@@ -457,7 +488,8 @@ object NativeSparkJobs {
             else totalWallClockList.zipWithIndex.sortBy(_._1).apply((n - 1) / 2)._2
           }
           // CPU Time
-          val medianReducerCpu = reducerCpuList(medianIdx)
+          val medianPhases = phasesList(medianIdx)
+          val medianReducerPhase = reducerPhaseList(medianIdx)
           val medianTotalWallClock = totalWallClockList(medianIdx)
           // Hardware Time
           val medHwGC = hwGCTimeList(medianIdx)
@@ -471,9 +503,9 @@ object NativeSparkJobs {
 
           // Print and Save Median metrics
           val dummyConfig = NativeSparkConfig.load(isPrint = false)
-          NativeSparkPrintResult.printMedianMetrics(dummyConfig, measuredReps, medianReducerCpu, medianTotalWallClock,
+          NativeSparkPrintResult.printMedianMetrics(dummyConfig, measuredReps, medianPhases, medianReducerPhase, medianTotalWallClock,
                                                     medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
-          NativeSparkSaveResult.saveMetricsCsv(dummyConfig, currentFileName, "Median", medianReducerCpu, medianTotalWallClock,
+          NativeSparkSaveResult.saveMetricsCsv(dummyConfig, currentFileName, "Median", medianPhases, medianReducerPhase, medianTotalWallClock,
                                                medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
                                                
         } // End of outer numWorkers loop

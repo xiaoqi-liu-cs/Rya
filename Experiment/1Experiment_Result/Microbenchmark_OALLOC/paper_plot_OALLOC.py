@@ -36,6 +36,11 @@ try:
     with open('benchmark_OALLOC.csv', 'r', encoding='utf-8-sig') as f:
         reader = csv.DictReader(f)
         for row in reader:
+            # Only keep the aggregated 'Median' repetition row for each group.
+            # (Files without a Repetition column default to 'Median' so old-format CSVs still work.)
+            if row.get('Repetition', 'Median') != 'Median':
+                continue
+
             mode = row['Mode'].lower().strip()
             if 'bitonic' in mode:
                 m = file_pattern.search(row['FileName'])

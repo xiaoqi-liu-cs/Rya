@@ -44,16 +44,24 @@ fi
 if [[ "$SPARK_LOCAL_IP" == "$MASTER_IP" ]]; then ROLE="master"; else ROLE="worker"; fi
 
 # --- Sizing ------------------------------------------------------------------
-# The master hosts one driver enclave and has no such constraint, so it can be
-# generous. For worker nodes, four executors per node, each its own enclave:
+# Master: one driver enclave, with the master's whole EPC to itself. Its size
+# follows the driver heap, DRIVER_MEM in 01-setup-spark-scala.sh (96g). Enclave
+# sizes must be powers of two and 64G cannot hold a 96g heap plus the JVM's
+# non-heap memory, so 128G; a 96g heap pre-touched with -XX:+AlwaysPreTouch was
+# measured to start in it on JDK 17. Creating a 128G enclave takes about four
+# minutes, once per driver JVM.
+#
+# Worker: four executors per node, each its own enclave:
 #
 #   4 x 32 GiB enclave = 128 GiB EPC
 #
-# Executor Memory indicates the maximal memory allocation inside each enclave
-# Executor Memory(24G) + JVM(2G) + GramineOS(2G) < Enclave Size (32G)
+# Executor Memory is the executor heap. It must leave room in the enclave for
+# the JVM's non-heap memory and for Gramine: at 32G the last clean heap measured
+# with tune-executor-memory.sh is 28g, and EXECUTOR_MEM in
+# 01-setup-spark-scala.sh is 25g.
 # If you changed Enclave Size, you should also go to 01-setup-spark-scala.sh to change 
 # Executor Memory, then redo 01-setup, build and restart workers
-DEFAULT_SIZE=$([[ "$ROLE" == "master" ]] && echo "32G" || echo "32G")
+DEFAULT_SIZE=$([[ "$ROLE" == "master" ]] && echo "128G" || echo "32G")
 ENCLAVE_SIZE="${1:-$DEFAULT_SIZE}"
 LOG_LEVEL="${2:-error}"
 

@@ -19,7 +19,10 @@ object OALLOC {
       alpha: Double,
       numFields: Int,
       nGlobalTotal: Int,
-      wIdx: Int  // Current Weaver ID
+      wIdx: Int,  // Current Weaver ID
+      // Time spent pulling this weaver's records out of the shuffle reader, reported separately
+      // from the algorithm's own CPU. null disables the measurement.
+      dbgIn: org.apache.spark.util.LongAccumulator = null
   ): Array[(Array[Int], Array[Array[String]])] = {
   
     // Calculate precise 'nw' implicitly from local histogram sum
@@ -83,6 +86,7 @@ object OALLOC {
     
     // Populate real items directly from Spark Iterator into OSORT Arrays
     var i = 0
+    val tDbgIn = System.nanoTime()
     while (iter.hasNext) {
         val tuple = iter.next()
         val key = tuple._1
@@ -92,6 +96,7 @@ object OALLOC {
         L_w_records(i) = record
         i += 1
     }
+    if (dbgIn != null) dbgIn.add(System.nanoTime() - tDbgIn)
 
     // Use shared dummy for massive memory reduction
     val sharedDummyRecordStr = Array.fill(numFields)("DUMMY")

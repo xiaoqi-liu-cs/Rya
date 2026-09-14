@@ -10,28 +10,33 @@ object OpaqueSaveResult {
   // ===============================================================================================
   // Save execution times and metrics to CSV
   // ===============================================================================================
-  def saveMetricsCsv(config: OpaqueConfig, currentFileName: String, repStr: String, layout: COLUMNSORT.Layout,
-                     sortCpu: Double, shuffleCpu: Double, opaqueCpu: Double, reducerCpu: Double, totalWallClock: Double,
+  // Columns: every phase contributes IN / CPU / OUT / TOTAL, in that order, so a spreadsheet can
+  // compare the CPU columns of the four baselines directly. NOTE: the header changed when the
+  // breakdown was introduced - delete an old ./result_plot/result.csv before the first new run,
+  // otherwise the rows will not line up with the header already in the file.
+  def saveMetricsCsv(config: OpaqueConfig, currentFileName: String, repStr: String,
+                     layout: COLUMNSORT.Layout,
+                     phases: Seq[PhaseTime], reducer: PhaseTime, totalWallClock: Double,
                      jvmGCTime: Double, shuffleReadMB: Double, shuffleWriteMB: Double,
                      fetchWaitTime: Double, writeTime: Double,
                      memSpillMB: Double, diskSpillMB: Double, serTimeSec: Double): Unit = {
-                     
+
     val csvFile = new File("./result_plot/result.csv")
     val needsHeader = !csvFile.exists()
     val fwCsv = new java.io.FileWriter(csvFile, true)
-    
-    // Write header including Repetition
+
+    val all = phases :+ reducer
     if (needsHeader) {
-      // Same 20-column shape as the Weave baseline, but Opaque has neither alpha nor beta, so the
-      // two parameter columns carry Opaque's own public layout instead:
-      //   PadRatio   = s*r / N, the structural padding factor (Opaque's analogue of Weave's alpha)
-      //   ColumnRows = r, the number of rows per column sort partition
-      fwCsv.write("Baseline,InputFile,ReducerJob,NumWorkers,PadRatio,ColumnRows,Repetition,SORT_CPU(s),SHUFFLE_CPU(s),OPAQUE_CPU(s),REDUCER_CPU(s),TOTAL_TIME(s),JVM_GC_TIME(s),SHUFFLE_READ_WAIT(s),SHUFFLE_WRITE_DISK(s),SHUFFLE_READ(MB),SHUFFLE_WRITE(MB),MEM_SPILL(MB),DISK_SPILL(MB),SERIALIZATION(s)\n")
+      val phaseCols = all.map(p => s"${p.name}_IN(s),${p.name}_CPU(s),${p.name}_OUT(s),${p.name}_TOTAL(s)").mkString(",")
+      fwCsv.write("Baseline,SortMode,InputFile,ReducerJob,NumWorkers,Param,Repetition," + phaseCols +
+                  ",PROTOCOL_CPU(s),ALL_PHASE_CPU(s),TOTAL_TIME(s),JVM_GC_TIME(s),SHUFFLE_READ_WAIT(s),SHUFFLE_WRITE_DISK(s),SHUFFLE_READ(MB),SHUFFLE_WRITE(MB),MEM_SPILL(MB),DISK_SPILL(MB),SERIALIZATION(s)\n")
     }
-    
-    // Write the data row
-    val padRatio = layout.totalSlots / math.max(1L, layout.nGlobalTotal.toLong).toDouble
-    fwCsv.write(s"Opaque,$currentFileName,${config.jobType},${config.numReducers},$padRatio,${layout.r},$repStr,$sortCpu,$shuffleCpu,$opaqueCpu,$reducerCpu,$totalWallClock,$jvmGCTime,$fetchWaitTime,$writeTime,$shuffleReadMB,$shuffleWriteMB,$memSpillMB,$diskSpillMB,$serTimeSec\n")
+
+    val phaseVals = all.map(p => s"${p.in},${p.cpu},${p.out},${p.total}").mkString(",")
+    val protocolCpu = phases.map(_.cpu).sum
+    val allCpu = protocolCpu + reducer.cpu
+    fwCsv.write(s"Opaque,${INTRASORT.modeLabel},$currentFileName,${config.jobType},${config.numReducers},${layout.r},$repStr," +
+                s"$phaseVals,$protocolCpu,$allCpu,$totalWallClock,$jvmGCTime,$fetchWaitTime,$writeTime,$shuffleReadMB,$shuffleWriteMB,$memSpillMB,$diskSpillMB,$serTimeSec\n")
     fwCsv.close()
   }
 
@@ -57,7 +62,8 @@ object OpaqueSaveResult {
     config.jobType.toLowerCase match {
       // Opaque's HistogramCount comes out of the distributed OAGG operator, so its result is an
       // RDD of (key, count) rows padded with dummies, not a driver-side array as in Rya.
-      case "histogram" => saveHistogramRDD(jobResultRDD)
+      // Master-side assembly from the reducers' RDD, the same flow as saveMedian.
+      case "histogram" => saveHistogram(OpaqueJobsFunctions.mergeHistogram(jobResultRDD.filter(_._1 != Int.MaxValue).collect()))
       case "globalsort" | "" | "none" => saveRecords(jobResultRDD, originalHeader, numFields)
       case "median" => saveMedian(finalCollectedData, originalHeader)
       case "invertedindex" => saveInvertedIndex(jobResultRDD, numFields)

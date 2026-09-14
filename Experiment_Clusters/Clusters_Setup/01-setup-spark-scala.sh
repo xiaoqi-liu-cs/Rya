@@ -54,17 +54,38 @@ MASTER_PORT=7077; WEBUI_PORT=8080; DRIVER_PORT=7078; BLOCKMGR_PORT=7079
 #
 #   4 x 32 GiB enclave = 128 GiB EPC
 #
-# Executor Memory indicates the maximal memory allocation inside each enclave
-# Executor Memory + JVM(~2G) + GramineOS(~2G) <= Enclave Size (32G)
+# EXECUTOR_MEM is the executor heap (-Xmx). It shares the 32G enclave with
+# everything else the JVM and Gramine map - metaspace, code cache, direct
+# buffers, thread stacks and native allocations - so it has to stay well below
+# the enclave size.
 #
-# Measured with tune-executor-memory.sh at 4 concurrent 32G enclaves:
-#   25g 4/4 160.7s   26g 4/4 162.2s   27g 4/4 163.0s   28g 0/4
+# Measured with tune-executor-memory.sh at 4 concurrent 32G enclaves, JDK 17,
+# executor flag -XX:ActiveProcessorCount=2 (see run-sparkpi.sh):
+#   24g 4/4 147.9s   25g 4/4 150.8s   26g 4/4 153.4s   27g 4/4 155.8s
+#   28g 4/4 162.3s   29g 4/4 185.5s   30g 0/4
+# Without that flag the JVM sizes its GC thread pools for all 160 host CPUs and
+# the ceiling drops to 22g (23g fails with "Could not allocate compressed class
+# space").
 #
-# 27g is the ceiling, but that test only pre-touches the heap. A real executor
-# additionally allocates Netty direct buffers and grows metaspace, and at 27g
-# there is no margin left for either. 24g keeps ~4 GiB of headroom.
-DRIVER_MEM="8g"
-EXECUTOR_MEM="24g"
+# 29g still starts but its time jumps by 23 s, so 28g is the last clean point.
+# That test only pre-touches the heap; a real executor also fills Netty direct
+# buffers (up to 2g), grows metaspace and runs far more threads. 25g keeps
+# ~3 GiB below 28g.
+EXECUTOR_MEM="25g"
+
+# DRIVER_MEM is the driver heap. It matters for jobs that bring data back to
+# the driver: Rya's PageRank collects the whole graph there, and
+# checkCorrectness collects every key. RyaJobs sets spark.driver.maxResultSize
+# to 0, so the heap is the only limit.
+#
+# It is written to spark-defaults.conf as spark.driver.memory. spark-submit
+# turns that into -Xmx when the driver runs natively; run-sparkpi.sh starts the
+# driver JVM itself, the only way to run it inside an enclave, and reads the
+# same setting. The cross-node Rya and baseline run scripts must give their
+# drivers this heap too.
+#
+# The driver enclave on the master is 128G (build.sh).
+DRIVER_MEM="96g"
 
 # One core per executor, i.e. one core per Rya worker.
 #
@@ -231,5 +252,5 @@ echo "sbt after login  : ${LOGIN_SBT:-(none)}"
     exit 1
 }
 
-echo "SUMMARY: $(hostname) | $ROLE | local $LOCAL_IP | master $MASTER_IP | spark $SPARK_VERSION | jdk$JDK_MAJOR | heap $EXECUTOR_MEM x $WORKER_INSTANCES workers x $EXECUTOR_CORES core"
+echo "SUMMARY: $(hostname) | $ROLE | local $LOCAL_IP | master $MASTER_IP | spark $SPARK_VERSION | jdk$JDK_MAJOR | driver $DRIVER_MEM | heap $EXECUTOR_MEM x $WORKER_INSTANCES workers x $EXECUTOR_CORES core"
 echo "=== 1/2 done. Run 'source ~/.bashrc', then ./02-setup-sgx-gramine.sh ==="

@@ -34,6 +34,17 @@ MASTER_IP="$(sed -e 's/#.*//' -e 's/\r$//' -e '/^[[:space:]]*$/d' \
     ../Clusters_Setup/master.txt | head -1)"
 SPARK_LOCAL_IP="$(ip -4 route get "$MASTER_IP" | grep -oP 'src \K\S+' | head -1)"
 
+# Driver heap: spark.driver.memory from spark-defaults.conf, i.e. DRIVER_MEM in
+# 01-setup-spark-scala.sh. spark-submit would turn that setting into -Xmx; this
+# script starts the JVM itself, so it applies it the same way. It has to fit the
+# driver enclave that build.sh creates on the master.
+DRIVER_MEM="$(awk '$1 == "spark.driver.memory" {print $2}' "$SPARK_HOME/conf/spark-defaults.conf" 2>/dev/null || true)"
+if [[ -z "$DRIVER_MEM" ]]; then
+    echo "ERROR: spark.driver.memory not found in $SPARK_HOME/conf/spark-defaults.conf." >&2
+    echo "       Run Clusters_Setup/01-setup-spark-scala.sh on this node first." >&2
+    exit 1
+fi
+
 EXAMPLES_JAR="$(ls "$SPARK_HOME"/examples/jars/spark-examples_2.12-*.jar | head -1)"
 CLASSPATH="$SPARK_HOME/conf:$SPARK_HOME/jars/*"
 
@@ -66,7 +77,7 @@ fi
 ARGS=(
     -cp "$CLASSPATH"
     -Xms1g
-    -Xmx4g
+    "-Xmx${DRIVER_MEM}"
     -XX:+UseG1GC
     -XX:MaxMetaspaceSize=512m
     -XX:CompressedClassSpaceSize=512m
@@ -132,6 +143,7 @@ echo "mode        : $MODE"
 echo "partitions  : $PARTITIONS"
 echo "cores.max   : $TOTAL_CORES  (waiting for all of them before starting)"
 echo "driver host : $SPARK_LOCAL_IP"
+echo "driver heap : $DRIVER_MEM"
 echo "master      : spark://${MASTER_IP}:7077"
 echo
 

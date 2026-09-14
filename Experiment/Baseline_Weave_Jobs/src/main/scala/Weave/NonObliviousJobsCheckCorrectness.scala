@@ -9,12 +9,14 @@ object NonObliviousJobsCheckCorrectness {
   // ===============================================================================================
   // Dispatcher to dynamically call the correct Check function
   // ===============================================================================================
-  def runCheckCorrectness(jobType: String, jobResultRDD: RDD[(Int, Array[String])], finalCollectedData: Array[(Int, Array[String])], inKeys: Array[Int]): Unit = {
+  // `inRecords` is optional and defaults to null so every existing call site is unchanged.
+  // The per-key jobs need the input VALUES, not just the keys, to verify a median.
+  def runCheckCorrectness(jobType: String, jobResultRDD: RDD[(Int, Array[String])], finalCollectedData: Array[(Int, Array[String])], inKeys: Array[Int], inRecords: Array[Array[String]] = null): Unit = {
 
     jobType.toLowerCase match {
-      case "histogram" => checkHistogram(finalCollectedData, inKeys)
+      case "histogram" => checkHistogramRDD(jobResultRDD, inKeys)
       case "globalsort" => checkGlobalSort(jobResultRDD, inKeys)
-      case "median" => checkMedian(finalCollectedData, inKeys)
+      case "median" => checkMedian(jobResultRDD, inKeys, inRecords)
       case "invertedindex" => checkInvertedIndex(jobResultRDD, inKeys)
       case "pagerank" => 
         // inKeys.distinct.length ONLY counts Source Nodes!
@@ -50,6 +52,46 @@ object NonObliviousJobsCheckCorrectness {
   }
   
   // ===============================================================================================
+  // Check Correctness for Histogram, read from the reducers' RDD (the same flow as checkMedian).
+  // Every reducer emits its per-key counts, padded with dummy rows (key = Int.MaxValue). The check
+  // collects the RDD (from the persisted cache), drops the dummies, and verifies the total, that every
+  // input key is emitted exactly once across all reducers, and that it carries its input frequency.
+  // ===============================================================================================
+  def checkHistogramRDD(jobResultRDD: RDD[(Int, Array[String])], inKeys: Array[Int]): Unit = {
+    println("\n      [Check Correctness] Validating Histogram Result...")
+    if (jobResultRDD == null || inKeys == null || inKeys.isEmpty) {
+      println(Console.RED + "      [X] Histogram Check FAILED: no result RDD or no input keys." + Console.RESET); return
+    }
+    val collected = jobResultRDD.collect()
+    val realOut = collected.filter(_._1 != Int.MaxValue)
+    println(f"      Output envelope: ${collected.length} slots, ${realOut.length} real, ${collected.length - realOut.length} dummy")
+
+    // Check 1: the counts sum to the number of original real records.
+    val actualTotal = realOut.map(_._2(1).toLong).sum
+    if (actualTotal == inKeys.length.toLong)
+      println(Console.GREEN + s"      [✓] Histogram Check 1 Passed: Total counted words ($actualTotal) matches original!" + Console.RESET)
+    else
+      println(Console.RED + s"      [X] Histogram Check 1 FAILED: Expected sum ${inKeys.length}, got $actualTotal." + Console.RESET)
+
+    // Check 2: every distinct input key is emitted exactly once across all reducers.
+    val expected = inKeys.groupBy(identity).map { case (k, a) => (k, a.length) }
+    val outKeys = realOut.map(_._1)
+    val duplicates = outKeys.length - outKeys.distinct.length
+    if (duplicates == 0 && outKeys.length == expected.size && outKeys.forall(expected.contains))
+      println(Console.GREEN + s"      [✓] Histogram Check 2 Passed: ${outKeys.length} distinct keys, each emitted exactly once." + Console.RESET)
+    else
+      println(Console.RED + s"      [X] Histogram Check 2 FAILED: Expected ${expected.size} keys, got ${outKeys.length} real rows ($duplicates duplicate)." + Console.RESET)
+
+    // Check 3: every key carries exactly its input frequency.
+    val got = realOut.groupBy(_._1).map { case (k, rows) => (k, rows.map(_._2(1).toInt).sum) }
+    val wrong = expected.count { case (k, c) => got.getOrElse(k, -1) != c }
+    if (wrong == 0)
+      println(Console.GREEN + s"      [✓] Histogram Check 3 Passed: every key's count equals its input frequency." + Console.RESET)
+    else
+      println(Console.RED + s"      [X] Histogram Check 3 FAILED: $wrong key(s) carry a wrong count." + Console.RESET)
+  }
+
+  // ===============================================================================================
   // Check Correctness for GlobalSort
   // Validates if the final collected array is strictly sorted and contains all original records.
   // ===============================================================================================
@@ -81,82 +123,113 @@ object NonObliviousJobsCheckCorrectness {
       println(Console.RED + s"      [X] GlobalSort Check FAILED!" + Console.RESET)
     }
   }
-  
   // ===============================================================================================
-  // Check Correctness for Median
+  // Check Correctness for Median (per key)
+  //
+  // The reducers emit a PUBLIC number of slots, min(numUniqueKeys, n) each, of which the real ones
+  // carry one median per distinct key. The check recomputes every group median in the clear.
   // ===============================================================================================
-  def checkMedian(finalCollectedData: Array[(Int, Array[String])], inKeys: Array[Int]): Unit = {
-    println("\n      [Check Correctness] Validating Median Result...")
-    
-    if (inKeys.isEmpty || finalCollectedData.isEmpty) {
-       println(Console.RED + "      [X] Median Check Failed: Data is empty!" + Console.RESET)
-       return
+  def checkMedian(jobResultRDD: RDD[(Int, Array[String])], inKeys: Array[Int],
+                  inRecords: Array[Array[String]]): Unit = {
+    println("\n      [Check Correctness] Validating per-key Median...")
+    if (inKeys == null || inKeys.isEmpty) {
+      println(Console.RED + "      [X] Failed: no input keys!" + Console.RESET); return
+    }
+    val collected = jobResultRDD.collect()
+    val realOut = collected.filter(_._1 != Int.MaxValue)
+    val expectedKeys = inKeys.distinct.sorted
+    println(f"      Output envelope: ${collected.length} slots, ${realOut.length} real, " +
+            f"${collected.length - realOut.length} dummy   (a PUBLIC length; it must not depend on the data)")
+
+    var ok = true
+    if (realOut.length != expectedKeys.length) {
+      println(Console.RED + s"      [X] Expected ${expectedKeys.length} real outputs (one per distinct key), got ${realOut.length}." + Console.RESET)
+      ok = false
+    }
+    val outKeys = realOut.map(_._1).sorted
+    if (ok && !(outKeys sameElements expectedKeys)) {
+      println(Console.RED + s"      [X] Output key set differs from the input key set." + Console.RESET)
+      ok = false
+    }
+    if (ok && outKeys.distinct.length != outKeys.length) {
+      println(Console.RED + s"      [X] A key was emitted more than once." + Console.RESET)
+      ok = false
     }
 
-    // Sort original keys directly to find expected median
-    val sortedKeys = inKeys.sorted
-    val expectedMidIndex = sortedKeys.length / 2
-    val expectedMedianKey = sortedKeys(expectedMidIndex)
-    
-    // finalCollectedData for Median only contains 1 single record (the median itself)
-    val actualMedianKey = finalCollectedData(0)._1
-
-    if (expectedMedianKey == actualMedianKey) {
-      println(Console.GREEN + s"      [✓] Median Check Passed: Correct global median key found ($expectedMedianKey)!" + Console.RESET)
-    } else {
-      println(Console.RED + s"      [X] Median Check FAILED: Expected key $expectedMedianKey, but got $actualMedianKey!" + Console.RESET)
+    if (ok && inRecords != null && inRecords.length == inKeys.length) {
+      val valueCol = NonObliviousJobsFunctions.valueColumnIndex
+      val expected = scala.collection.mutable.HashMap.empty[Int, scala.collection.mutable.ArrayBuffer[Int]]
+      var i = 0
+      while (i < inKeys.length) {
+        val v = try inRecords(i)(valueCol).toInt catch { case _: Throwable => 0 }
+        expected.getOrElseUpdate(inKeys(i), scala.collection.mutable.ArrayBuffer.empty[Int]) += v
+        i += 1
+      }
+      var bad = 0; var firstBad = ""
+      for ((k, rec) <- realOut) {
+        val vals = expected(k).sorted
+        val expMedian = vals((vals.length - 1) / 2)
+        val got = try rec(valueCol).toInt catch { case _: Throwable => Int.MinValue }
+        if (got != expMedian) {
+          bad += 1
+          if (firstBad.isEmpty) firstBad = s"key=$k expected median=$expMedian got=$got (c_k=${vals.length})"
+        }
+      }
+      if (bad == 0) println(Console.GREEN + s"      [OK] Per-key Median Check Passed: all ${realOut.length} group medians are correct." + Console.RESET)
+      else println(Console.RED + s"      [X] FAILED for $bad group(s). First: $firstBad" + Console.RESET)
+    } else if (ok) {
+      println(Console.GREEN + s"      [OK] Structure Passed: exactly one real output per distinct key (${realOut.length})." + Console.RESET)
     }
   }
-  
+
   // ===============================================================================================
-  // Check Correctness for InvertedIndex
+  // Check Correctness for Inverted Index (per key)
+  //
+  // The output is the FLAT stream of <Word, DocID> pairs, grouped by word: exactly n slots per
+  // reducer, of which the real ones are that reducer's postings. The check verifies that every
+  // word carries exactly its input frequency, and that a word's postings form ONE contiguous run
+  // (that run IS the posting list; the consumer cuts the stream where the word changes).
   // ===============================================================================================
   def checkInvertedIndex(jobResultRDD: RDD[(Int, Array[String])], inKeys: Array[Int]): Unit = {
-    println("\n      [Check Correctness] Validating InvertedIndex Result...")
-    var passed = true
-    
-    val expectedTotalWords = inKeys.length
-    val expectedUniqueKeys = inKeys.distinct.length
-    val originalKeySet = inKeys.toSet
-    
-    // Filter out Dummies dynamically for Master-side validation
-    // and sending ONLY (Key, Count) pairs back to Driver!
-    val pureInvertedDataCounts = jobResultRDD.filter(_._1 != Int.MaxValue)
-                                             .map(r => (r._1, r._2(1).split(",").length))
-                                             .collect()
-    
-    // Check 1: Do we have exactly the same number of unique words as the original dataset?
-    if (pureInvertedDataCounts.length == expectedUniqueKeys) {
-        println(Console.GREEN + s"         [✓] Check 1 Passed: Output row count (${pureInvertedDataCounts.length}) exactly matches unique Keys count!" + Console.RESET)
-    } else {
-        println(Console.RED + s"         [X] Check 1 FAILED: Expected $expectedUniqueKeys rows, Got ${pureInvertedDataCounts.length} rows." + Console.RESET)
-        passed = false
+    println("\n      [Check Correctness] Validating per-key Inverted Index...")
+    if (inKeys == null || inKeys.isEmpty) {
+      println(Console.RED + "      [X] Failed: no input keys!" + Console.RESET); return
     }
-    
-    // Check 2: Are all Keys strictly unique and valid?
-    val outputKeys = pureInvertedDataCounts.map(_._1)
-    val noDuplicates = outputKeys.distinct.length == outputKeys.length
-    val allValid = outputKeys.forall(originalKeySet.contains)
-    if (noDuplicates && allValid) {
-        println(Console.GREEN + s"         [✓] Check 2 Passed: No duplicate or fabricated Key rows found. Linear merge was robust." + Console.RESET)
-    } else {
-        println(Console.RED + s"         [X] Check 2 FAILED: Duplicate or invalid Keys found in merged output!" + Console.RESET)
-        passed = false
-    }
+    val collected = jobResultRDD.collect()
+    val realOut = collected.filter(_._1 != Int.MaxValue)
+    println(f"      Output envelope: ${collected.length} slots, ${realOut.length} real posting(s), " +
+            f"${collected.length - realOut.length} dummy   (the volume must not depend on the data)")
 
-    // Check 3: Does the total sum of DocIDs in the lists equal the original total elements?
-    val actualTotalWords = pureInvertedDataCounts.map(_._2).sum
-    if (expectedTotalWords == actualTotalWords) {
-      println(Console.GREEN + s"         [✓] Check 3 Passed: Total mapped docs ($actualTotalWords) perfectly matches original element count!" + Console.RESET)
-    } else {
-      println(Console.RED + s"         [X] Check 3 FAILED: Doc mapping counts differ. Expected $expectedTotalWords, Got $actualTotalWords." + Console.RESET)
-      passed = false
+    val expectedFreq = inKeys.groupBy(identity).map { case (k, a) => (k, a.length) }
+    val gotFreq = realOut.groupBy(_._1).map { case (k, a) => (k, a.length) }
+
+    // every word's postings must form ONE contiguous run of the emitted stream
+    var runs = scala.collection.mutable.HashMap.empty[Int, Int]
+    var prev = Int.MinValue
+    for ((w, _) <- realOut) { if (w != prev) runs(w) = runs.getOrElse(w, 0) + 1; prev = w }
+    val split = runs.filter(_._2 > 1)
+
+    var bad = 0; var firstBad = ""
+    for ((k, c) <- expectedFreq) {
+      if (gotFreq.getOrElse(k, 0) != c) {
+        bad += 1
+        if (firstBad.isEmpty) firstBad = s"word=$k expected $c postings, got ${gotFreq.getOrElse(k, 0)}"
+      }
     }
-    
-    if (passed) println(Console.GREEN + s"      [✓] INVERTED INDEX IS STRICTLY CORRECT." + Console.RESET)
+    val extra = gotFreq.keySet.diff(expectedFreq.keySet)
+    if (bad == 0 && extra.isEmpty && split.isEmpty)
+      println(Console.GREEN + s"      [OK] Per-key Inverted Index Check Passed: ${expectedFreq.size} posting lists, " +
+              s"all complete and each a single contiguous run." + Console.RESET)
+    else {
+      if (bad > 0 || extra.nonEmpty)
+        println(Console.RED + s"      [X] FAILED for $bad word(s), ${extra.size} unexpected word(s). First: $firstBad" + Console.RESET)
+      if (split.nonEmpty)
+        println(Console.RED + s"      [X] ${split.size} word(s) are split across more than one run, e.g. word=${split.head._1}." + Console.RESET)
+    }
   }
 
-  // ===============================================================================================
+
+
   // Check Correctness for PageRank
   // Rank Sum convergence check and Strict Node Uniqueness check
   // ===============================================================================================

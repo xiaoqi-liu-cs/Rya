@@ -12,6 +12,10 @@ import org.apache.spark.storage.StorageLevel
 // Contains all Non-Oblivious Reducer-Side specific MapReduce jobs adapted for NativeSpark
 object NativeSparkJobsFunctions {
 
+// Median and InvertedIndex are PER-KEY (group-by) jobs: one result per distinct key, not one
+// result for the whole dataset. See the same note in Rya_Jobs/JobsFunctions.scala.
+
+
   // ===============================================================================================
   // Dispatcher to execute Reducer Job and return (RDD[Tuple], Array[Tuple])
   // ===============================================================================================
@@ -28,28 +32,7 @@ object NativeSparkJobsFunctions {
     
       case "histogram" =>
         val jobResultRDD = runHistogram(finalReducerRDD, metrics)
-        
-        // ====================================================
-        var collectedRaw = jobResultRDD.collect()
-        // Record Driver Time for global histogram aggregation!
-        val startDriver = System.nanoTime()
-        
-        // Driver aggregates strictly to ensure no keys were split across Reducers by accident
-        val globalCounts = scala.collection.mutable.HashMap[Int, Int]().withDefaultValue(0)
-        for (tuple <- collectedRaw) {
-            // No dummy check needed
-            globalCounts(tuple._1) += tuple._2(1).toInt
-        }
-        collectedRaw = null
-        
-        val finalCollectedArr = globalCounts.map { case (k, v) =>
-             (k, Array(k.toString, v.toString))
-        }.toArray
-        globalCounts.clear()
-        
-        metrics.reducerJobTimeAcc.add((System.nanoTime() - startDriver) * numReducers)
-        (jobResultRDD, finalCollectedArr)
-        // ====================================================
+        (jobResultRDD, Array.empty[(Int, Array[String])])
     
       case "globalsort" =>
         val jobResultRDD = runGlobalSort(finalReducerRDD, metrics, numReducers)
@@ -57,8 +40,9 @@ object NativeSparkJobsFunctions {
         (jobResultRDD, Array.empty[(Int, Array[String])])
         
       case "median" =>
-        val collectedArr = runMedian(finalReducerRDD, metrics, numReducers, nGlobalTotal)
-        (sc.emptyRDD[(Int, Array[String])], collectedArr) // No distributed RDD returned for Median
+        // This arm does not pad, so the bound only caps the array it allocates.
+        val jobResultRDD = runMedian(finalReducerRDD, metrics, numFields, Int.MaxValue)
+        (jobResultRDD, Array.empty[(Int, Array[String])])
 
       case "invertedindex" =>
         val jobResultRDD = runInvertedIndex(finalReducerRDD, metrics, docIDColumnIndex, numFields)
@@ -81,6 +65,21 @@ object NativeSparkJobsFunctions {
   }
 
   // ===============================================================================================
+  // Master-side merge of the reducers' histogram rows. It runs in the save step, outside the measured
+  // region, which is where median's master-side assembly runs too. Dummy rows are dropped and the
+  // counts are summed per key, which also guards against a key split across reducers by accident.
+  // ===============================================================================================
+  def mergeHistogram(collectedRaw: Array[(Int, Array[String])]): Array[(Int, Array[String])] = {
+    val globalCounts = scala.collection.mutable.HashMap[Int, Int]().withDefaultValue(0)
+    for (tuple <- collectedRaw) {
+      if (tuple._1 != Int.MaxValue) { // Only process Reals
+        globalCounts(tuple._1) += tuple._2(1).toInt
+      }
+    }
+    globalCounts.toArray.sortBy(_._1).map { case (k, v) => (k, Array(k.toString, v.toString)) }
+  }
+
+  // ===============================================================================================
   // Job: Histogram
   // ===============================================================================================
   def runHistogram(shuffledRDD: RDD[(Int, Array[String])], metrics: NativeSparkMetrics)(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
@@ -92,12 +91,15 @@ object NativeSparkJobsFunctions {
       val countsMap = scala.collection.mutable.HashMap[Int, Int]().withDefaultValue(0)
       
       // No Dummies to hide Network Communication for NativeSpark
+      val tIn = System.nanoTime()
       while (iter.hasNext) {
         val record = iter.next()
         countsMap(record._1) += 1
       }
+      metrics.reducerInAcc.add(System.nanoTime() - tIn)
       
       // Exact size, no Volume Pattern Protection
+      val tOut = System.nanoTime()
       val result = new Array[(Int, Array[String])](countsMap.size)
       var idx = 0
       for ((key, count) <- countsMap) {
@@ -107,6 +109,7 @@ object NativeSparkJobsFunctions {
       countsMap.clear()
       
       // End tracking Reducer Job CPU time
+      metrics.reducerOutAcc.add(System.nanoTime() - tOut)
       metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
       result.iterator
     }
@@ -126,11 +129,13 @@ object NativeSparkJobsFunctions {
       var recordsBuilder = scala.collection.mutable.ArrayBuilder.make[Array[String]]()
       
       // Stream through the partition.
+      val tIn = System.nanoTime()
       while (iter.hasNext) {
         val record = iter.next()
         keysBuilder += record._1
         recordsBuilder += record._2
       }
+      metrics.reducerInAcc.add(System.nanoTime() - tIn)
       
       // Materialize the builders into raw, contiguous memory arrays.
       val keys = keysBuilder.result()
@@ -171,154 +176,111 @@ object NativeSparkJobsFunctions {
       }
       
       // Recombine sorted Keys and Records into the expected Tuple format.
+      val tOut = System.nanoTime()
       val resultArr = new Array[(Int, Array[String])](keys.length)
       for (i <- 0 until keys.length) {
           resultArr(i) = (keys(i), records(i))
       }
       
       // End tracking Reducer Job CPU time
+      metrics.reducerOutAcc.add(System.nanoTime() - tOut)
       metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
       resultArr.iterator
     }
   }
+  /**
+   * NUM_UNIQUE_KEYS: the size of the key universe. PUBLIC schema information, supplied by the
+   * analyst exactly like ALPHA is, and printed with the run configuration.
+   *
+   * It bounds how many distinct keys a reducer can own, which is what lets the per-key median emit
+   * a SHORT output (min(NUM_UNIQUE_KEYS, n) slots) instead of one slot per input record. It must
+   * not be derived from a sampled histogram: Weave's histogram is built from a beta-sample, so its
+   * size is a function of the data and using it here would leak. 0 disables the optimisation and
+   * falls back to emitting n slots.
+   */
+  def publicKeyBound: Int =
+    try math.max(0, sys.props.getOrElse("NUM_UNIQUE_KEYS", "0").toInt) catch { case _: NumberFormatException => 0 }
+
+  def valueColumnIndex: Int =
+    try sys.props.getOrElse("VALUE_COLUMN_INDEX", "1").toInt catch { case _: NumberFormatException => 1 }
 
   // ===============================================================================================
-  // Job: Median
+  // Job: Median (per key)
+  // This arm provides no security guarantee at all, so there is no padding: a reducer emits one
+  // record per distinct key it owns. That is the cost floor the oblivious arms are measured against.
   // ===============================================================================================
-  def runMedian(shuffledRDD: RDD[(Int, Array[String])], metrics: NativeSparkMetrics, numReducers: Int, nGlobalTotal: Int)(implicit sc: SparkContext): Array[(Int, Array[String])] = {
-  
-    // 1. Master get the median index globally
-    val midIndex = nGlobalTotal / 2
-  
-    // Step 1: Every Reducer counts its records and returns exactly 1 integer.
-    val localCounts = shuffledRDD.mapPartitions { iter =>
-      var reals = 0
-      while (iter.hasNext) { iter.next(); reals += 1 }
-      Iterator(reals)
-    }.collect()
-    
-    // Capture Driver CPU time
-    var driverTimeAcc = 0L
-    var startDriver = System.nanoTime()
-    
-    // Step 2: Master calculates the target reducer and the target local index
-    var targetReducer = -1
-    var targetLocalIndex = -1
-    var accumulated = 0
-    for (i <- 0 until numReducers if targetReducer == -1) {
-      if (accumulated + localCounts(i) > midIndex) {
-        targetReducer = i
-        targetLocalIndex = midIndex - accumulated
-      } else {
-        accumulated += localCounts(i)
+  def runMedian(
+      shuffledRDD: RDD[(Int, Array[String])],
+      metrics: NativeSparkMetrics,
+      numFields: Int,
+      numUniqueKeys: Int
+  )(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
+    val valueCol = valueColumnIndex
+
+    shuffledRDD.mapPartitions { iter =>
+      val start = System.nanoTime()
+
+      var n = 0
+      val groups = scala.collection.mutable.HashMap[Int, scala.collection.mutable.ArrayBuffer[Array[String]]]()
+      val tIn = System.nanoTime()
+      while (iter.hasNext) {
+        val record = iter.next()
+        n += 1
+        if (record._1 != Int.MaxValue)
+          groups.getOrElseUpdate(record._1, scala.collection.mutable.ArrayBuffer.empty[Array[String]]) += record._2
       }
+      metrics.reducerInAcc.add(System.nanoTime() - tIn)
+
+      val outLen = groups.size
+      val tOut = System.nanoTime()
+      val result = new Array[(Int, Array[String])](outLen)
+      var w = 0
+      for ((key, rows) <- groups if w < outLen) {
+        val sorted = rows.sortBy { r => try r(valueCol).toInt catch { case _: Throwable => 0 } }
+        result(w) = (key, sorted((sorted.length - 1) / 2))
+        w += 1
+      }
+      groups.clear()
+
+
+      metrics.reducerOutAcc.add(System.nanoTime() - tOut)
+      metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
+      result.iterator
     }
-    driverTimeAcc += (System.nanoTime() - startDriver)
-    
-    // Step 3: Targeted Local Sort.
-    // The non-target reducers do absolutely nothing. ONLY the target reducer loads its 
-    // raw data, applies the QuickSort locally, and extracts the exact median.
-    val medianRecords = shuffledRDD.mapPartitionsWithIndex { (partIdx, iter) =>
-      if (partIdx == targetReducer) {
-        // Track sorting time strictly for the target reducer
-        val startSort = System.nanoTime()
-        
-        // Inline SoA ArrayBuilders to execute sorting locally
-        var keysBuilder = scala.collection.mutable.ArrayBuilder.make[Int]()
-        var recordsBuilder = scala.collection.mutable.ArrayBuilder.make[Array[String]]()
-        
-        while (iter.hasNext) {
-          val record = iter.next()
-          keysBuilder += record._1
-          recordsBuilder += record._2
-        }
-        
-        val keys = keysBuilder.result()
-        val records = recordsBuilder.result()
-        keysBuilder.clear(); recordsBuilder.clear()
-        keysBuilder = null; recordsBuilder = null
-
-        class ParallelSorter {
-            def sort(left: Int, right: Int): Unit = {
-              if (left < right) {
-                val pivot = keys(left + (right - left) / 2)
-                var i = left; var j = right
-                while (i <= j) {
-                  while (keys(i) < pivot) i += 1
-                  while (keys(j) > pivot) j -= 1
-                  if (i <= j) {
-                    val tempK = keys(i); keys(i) = keys(j); keys(j) = tempK
-                    val tempR = records(i); records(i) = records(j); records(j) = tempR
-                    i += 1; j -= 1
-                  }
-                }
-                if (left < j) sort(left, j)
-                if (i < right) sort(i, right)
-              }
-            }
-        }
-        
-        // Perform local sort only for this partition
-        if (keys.length > 1) {
-            new ParallelSorter().sort(0, keys.length - 1)
-        }
-
-        // Target record is directly extracted using the pre-computed offset
-        val targetRecord = (keys(targetLocalIndex), records(targetLocalIndex))
-        
-        // End tracking the Reducer CPU Time
-        metrics.reducerJobTimeAcc.add((System.nanoTime() - startSort) * numReducers)
-        Iterator(targetRecord)
-      } else {
-        // Non-target partitions skip processing entirely!
-        // NativeSpark requires NO Dummy padding to hide network volume!
-        Iterator.empty
-      }
-    }.collect()
-    
-    // Driver extracts the true median from the known target slot
-    val medianRecord = medianRecords(0)
-    println(Console.GREEN + s"     >>> GLOBAL MEDIAN RECORD: ${medianRecord._2.mkString(",")}" + Console.RESET)
-    
-    // Record Driver CPU time
-    metrics.reducerJobTimeAcc.add(driverTimeAcc * numReducers)
-    Array(medianRecord)
   }
-  
+
   // ===============================================================================================
-  // Job: Inverted Index (Non-Oblivious Fast String Builder), routed it by hash(word).
+  // Job: Inverted Index (per key)
+  // The FLAT stream of <Word, DocID> pairs, grouped by word: a word's postings form one contiguous
+  // run and the master cuts the stream where the word changes. No padding in this arm.
   // ===============================================================================================
   def runInvertedIndex(shuffledRDD: RDD[(Int, Array[String])], metrics: NativeSparkMetrics, docIDColumnIndex: Int, numFields: Int)(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
     shuffledRDD.mapPartitions { iter =>
-      // Start tracking Reducer Job CPU time
       val start = System.nanoTime()
-      
-      // Grouping using fast Java StringBuilder to avoid GC spiral
-      val groupedMap = scala.collection.mutable.HashMap[Int, java.lang.StringBuilder]()
-      
+
+      var n = 0
+      val pairs = scala.collection.mutable.ArrayBuffer.empty[(Int, String)]
+      val tIn = System.nanoTime()
       while (iter.hasNext) {
         val record = iter.next()
-        // Implicitly use the integer Key as the "Word"
-        val key = record._1 
-        val docId = record._2(docIDColumnIndex)
-        
-        if (!groupedMap.contains(key)) groupedMap(key) = new java.lang.StringBuilder()
-        else groupedMap(key).append(",")
-        groupedMap(key).append(docId)
+        n += 1
+        if (record._1 != Int.MaxValue) {
+          val docId = if (docIDColumnIndex < record._2.length) record._2(docIDColumnIndex) else "DUMMY"
+          pairs += ((record._1, docId))
+        }
       }
-      
-      // Exact size, no Dummy padding
-      val resultArr = new Array[(Int, Array[String])](groupedMap.size)
-      var idx = 0
-      for ((key, sb) <- groupedMap) {
-        resultArr(idx) = (key, Array(key.toString, sb.toString))
-        idx += 1
-      }
-      groupedMap.clear()
-      
-      // End tracking Reducer Job CPU time
+      metrics.reducerInAcc.add(System.nanoTime() - tIn)
+
+      val sorted = pairs.sortBy(_._1)
+      pairs.clear()
+      val tOut = System.nanoTime()
+      val result = new Array[(Int, Array[String])](sorted.length)
+      var w = 0
+      while (w < sorted.length) { result(w) = (sorted(w)._1, Array(sorted(w)._2)); w += 1 }
+
+      metrics.reducerOutAcc.add(System.nanoTime() - tOut)
       metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
-      resultArr.iterator
+      result.iterator
     }
   }
 

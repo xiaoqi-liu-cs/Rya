@@ -4,7 +4,7 @@ package Opaque
 //
 // Oblivious compaction is Rya's replacement for the second oblivious sort in stage 5 of Opaque's
 // sort-merge join, and Rya reports that substitution as one of its own contributions. The Opaque
-// arm therefore performs the second OSORT instead (see JobsFunctions, deviation D8), and this file
+// arm therefore performs the second OSORT instead (see OpaqueJobsFunctions, deviation D8), and this file
 // is kept only so the substitution can be A/B tested against the baseline.
 
 object OCompact_Record {

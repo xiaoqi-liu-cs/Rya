@@ -117,6 +117,14 @@ object WeaveProtocol {
       val rand = new scala.util.Random(config.globalSeed ^ wIdx)
       
       // Beta Sampling: Stream directly via iterator, NO ArrayBuilder needed!
+      //
+      // NOTE ON THE TIMING BREAKDOWN: Weave counts into the histogram INSIDE the read loop, so
+      // its HIST work cannot be separated from the deserialisation and the whole phase is
+      // charged to "consume shuffle input"; HIST CPU therefore reads 0.0000 s. This is not a
+      // missing measurement, it is what fusing the two costs looks like. Rya's OHIST must
+      // materialise the key array first and then run the oblivious bin-and-sum over it, so its
+      // two costs are separable and both appear.
+      val tIn = System.nanoTime()
       while (iter.hasNext) {
          val tuple = iter.next()
          val k = tuple._1
@@ -125,6 +133,7 @@ object WeaveProtocol {
            localHist.update(k, localHist.getOrElse(k, 0) + 1)
          }
       }
+      metrics.histInAcc.add(System.nanoTime() - tIn)
       
       // End Record time for the current Weaver's Hist (CPU + I/O)
       metrics.histTimeAcc.add(System.nanoTime() - startHIST)
@@ -181,6 +190,7 @@ object WeaveProtocol {
         
         // 2. Populate real items
         // Process records directly from the iterator.
+        val tIn = System.nanoTime()
         while (recordsIter.hasNext) {
           val tuple = recordsIter.next()
           val key = tuple._1
@@ -190,6 +200,7 @@ object WeaveProtocol {
           reducerKeys(targetReducer) += key
           reducerRecords(targetReducer) += record
         }
+        metrics.allocInAcc.add(System.nanoTime() - tIn)
         
         // 3. Populate Dummy items using a shared reference
         // Optimization 3.3: sharedDummyRecordStr is globally allocated outside the loop
@@ -214,20 +225,36 @@ object WeaveProtocol {
         // ========================================
       
         // Flatten the SoA partitions back to Tuples for Spark
+        // [TIMING FIX] Materialising the output tuples that the shuffle writer will consume is
+        // part of this phase's cost, and Opaque's COLUMNSORT already charges the identical work to
+        // its shuffle accumulator (inside permute's flatMap), five times over. Leaving it uncounted
+        // here made the protocol-phase numbers of the two arms measure different things. It is timed
+        // in fixed 64K chunks so the memory footprint stays bounded (the previous lazy iterator
+        // never held more than one tuple) and so System.nanoTime is amortised over 65536 elements
+        // instead of being called per element, where it would dominate the work it measures.
+        val TIMED_CHUNK = 65536
         reducerKeys.indices.iterator.flatMap { rIdx =>
           val keysArr = reducerKeys(rIdx).result()
           val recordsArr = reducerRecords(rIdx).result()
           val size = keysArr.length
-          
+
           // Free Memory
           reducerKeys(rIdx).clear()
           reducerRecords(rIdx).clear()
           reducerKeys(rIdx) = null
           reducerRecords(rIdx) = null
-          
+
           // (ReducerID, (Key, Array[String]))
-          (0 until size).iterator.map { i =>
-            (rIdx, (keysArr(i), recordsArr(i)))
+          (0 until size by TIMED_CHUNK).iterator.flatMap { off =>
+            val tOut = System.nanoTime()
+            val len = math.min(TIMED_CHUNK, size - off)
+            val buf = new Array[(Int, (Int, Array[String]))](len)
+            var i = 0
+            while (i < len) { buf(i) = (rIdx, (keysArr(off + i), recordsArr(off + i))); i += 1 }
+            val dOut = System.nanoTime() - tOut
+            metrics.allocTimeAcc.add(dOut)   // part of the phase total
+            metrics.allocOutAcc.add(dOut)    // and separately attributed to output build
+            buf.iterator
           }
         }
       } else Iterator.empty

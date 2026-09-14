@@ -9,23 +9,32 @@ object NativeSparkSaveResult {
   // ===============================================================================================
   // Save execution times and metrics to CSV
   // ===============================================================================================
-  def saveMetricsCsv(config: NativeSparkConfig, currentFileName: String, repStr: String, 
-                     reducerCpuSec: Double, totalSec: Double,
+  // Columns: every phase contributes IN / CPU / OUT / TOTAL, in that order, so a spreadsheet can
+  // compare the CPU columns of the four baselines directly. NOTE: the header changed when the
+  // breakdown was introduced - delete an old ./result_plot/result.csv before the first new run,
+  // otherwise the rows will not line up with the header already in the file.
+  def saveMetricsCsv(config: NativeSparkConfig, currentFileName: String, repStr: String,
+                     phases: Seq[PhaseTime], reducer: PhaseTime, totalWallClock: Double,
                      jvmGCTime: Double, shuffleReadMB: Double, shuffleWriteMB: Double,
                      fetchWaitTime: Double, writeTime: Double,
                      memSpillMB: Double, diskSpillMB: Double, serTimeSec: Double): Unit = {
-                     
+
     val csvFile = new File("./result_plot/result.csv")
     val needsHeader = !csvFile.exists()
     val fwCsv = new java.io.FileWriter(csvFile, true)
-    
-    // Write header including Alpha and Repetition
+
+    val all = phases :+ reducer
     if (needsHeader) {
-      fwCsv.write("Baseline,InputFile,ReducerJob,NumWorkers,Repetition,Reducer_CPU(s),Total_Time(s),JVM_GC_TIME(s),SHUFFLE_READ_WAIT(s),SHUFFLE_WRITE_DISK(s),SHUFFLE_READ(MB),SHUFFLE_WRITE(MB),MEM_SPILL(MB),DISK_SPILL(MB),SERIALIZATION(s)\n")
+      val phaseCols = all.map(p => s"${p.name}_IN(s),${p.name}_CPU(s),${p.name}_OUT(s),${p.name}_TOTAL(s)").mkString(",")
+      fwCsv.write("Baseline,SortMode,InputFile,ReducerJob,NumWorkers,Param,Repetition," + phaseCols +
+                  ",PROTOCOL_CPU(s),ALL_PHASE_CPU(s),TOTAL_TIME(s),JVM_GC_TIME(s),SHUFFLE_READ_WAIT(s),SHUFFLE_WRITE_DISK(s),SHUFFLE_READ(MB),SHUFFLE_WRITE(MB),MEM_SPILL(MB),DISK_SPILL(MB),SERIALIZATION(s)\n")
     }
-    
-    // Write the data row
-    fwCsv.write(s"NativeSpark,$currentFileName,${config.jobType},${config.numReducers},$repStr,$reducerCpuSec,$totalSec,$jvmGCTime,$fetchWaitTime,$writeTime,$shuffleReadMB,$shuffleWriteMB,$memSpillMB,$diskSpillMB,$serTimeSec\n")
+
+    val phaseVals = all.map(p => s"${p.in},${p.cpu},${p.out},${p.total}").mkString(",")
+    val protocolCpu = phases.map(_.cpu).sum
+    val allCpu = protocolCpu + reducer.cpu
+    fwCsv.write(s"NativeSpark,-,$currentFileName,${config.jobType},${config.numReducers},-,$repStr," +
+                s"$phaseVals,$protocolCpu,$allCpu,$totalWallClock,$jvmGCTime,$fetchWaitTime,$writeTime,$shuffleReadMB,$shuffleWriteMB,$memSpillMB,$diskSpillMB,$serTimeSec\n")
     fwCsv.close()
   }
 
@@ -51,9 +60,10 @@ object NativeSparkSaveResult {
     }
 
     config.jobType.toLowerCase match {
-      case "histogram" => saveHistogram(finalCollectedData)
+      // Master-side assembly from the reducers' RDD, the same flow as saveMedian.
+      case "histogram" => saveHistogram(NativeSparkJobsFunctions.mergeHistogram(jobResultRDD.filter(_._1 != Int.MaxValue).collect()))
       case "globalsort" | "" | "none" => saveRecords(jobResultRDD, originalHeader, numFields)
-      case "median" => saveMedian(finalCollectedData, originalHeader)
+      case "median" => saveMedian(jobResultRDD, originalHeader)
       case "invertedindex" => saveInvertedIndex(jobResultRDD, numFields)
       case "pagerank" => savePageRank(jobResultRDD, numFields)
       case _ => println(Console.YELLOW + s"      [!] No save method implemented for ${config.jobType}." + Console.RESET)
@@ -98,47 +108,55 @@ object NativeSparkSaveResult {
       println(Console.GREEN + s"      [✓] Saved Global Histogram to ${outputFile.getPath}" + Console.RESET)
     }
   }
-  
   // ===============================================================================================
-  // Save Median, writing to single Master file
+  // MASTER-SIDE ASSEMBLY - Median (per key)
+  //
+  // Every reducer emitted exactly n_r slots so that its output volume carries no information about
+  // how many distinct keys it holds. Of those slots, the real ones each carry the median record of
+  // one group. The master is the first place where the dummies may be dropped, because dropping
+  // them here reveals only the size of the FINAL RESULT (the number of distinct keys in the whole
+  // dataset), which is the output size and is released to the client anyway.
   // ===============================================================================================
-  private def saveMedian(data: Array[(Int, Array[String])], header: Array[String]): Unit = {
-    if (data.nonEmpty) {
-      val outputFile = new File("./Reducer_Results/median.csv")
-      val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
-      bw.write(DataLoader.formatCsvRow(header) + "\n")
-      bw.write(DataLoader.formatCsvRow(data(0)._2) + "\n")
-      bw.close()
-      println(Console.GREEN + s"      [✓] Saved Global Median to ${outputFile.getPath}" + Console.RESET)
-    }
+  private def saveMedian(rdd: RDD[(Int, Array[String])], header: Array[String]): Unit = {
+    if (rdd == null) return
+    val medians = rdd.filter(_._1 != Int.MaxValue).collect().sortBy(_._1)
+    if (medians.isEmpty) return
+    val outputFile = new File("./Reducer_Results/median.csv")
+    val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
+    bw.write(DataLoader.formatCsvRow(header) + "\n")
+    medians.foreach { case (_, rec) => bw.write(DataLoader.formatCsvRow(rec) + "\n") }
+    bw.close()
+    println(Console.GREEN + s"      [OK] Saved ${medians.length} per-key medians to ${outputFile.getPath}" + Console.RESET)
+  }
+  // ===============================================================================================
+  // MASTER-SIDE ASSEMBLY - Inverted Index (per key)
+  //
+  // The reducers deliver the FLAT stream of <Word, DocID> pairs, already grouped by word: a word's
+  // postings are one contiguous run. Assembling a posting list is therefore a cut, not a
+  // concatenation - the master walks the stream once and starts a new list wherever the word
+  // changes. This is the only place a variable-length list is materialised, and it happens in the
+  // trusted coordinator, so no data-dependent allocation ever occurs inside a reducer enclave.
+  // ===============================================================================================
+  private def saveInvertedIndex(rdd: RDD[(Int, Array[String])], numFields: Int): Unit = {
+    if (rdd == null) return
+    // collect() preserves partition order and, within a partition, emission order - which is the
+    // sorted-by-word order the reducers produced.
+    val stream = rdd.filter(_._1 != Int.MaxValue).collect()
+    val lists = scala.collection.mutable.LinkedHashMap.empty[Int, scala.collection.mutable.ArrayBuffer[String]]
+    for ((word, rec) <- stream)
+      lists.getOrElseUpdate(word, scala.collection.mutable.ArrayBuffer.empty[String]) += (if (rec.length > 0) rec(0) else "")
+    val outputFile = new File("./Reducer_Results/invertedindex.csv")
+    val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
+    bw.write("Word,PostingList\n")
+    for (word <- lists.keys.toArray.sorted)
+      bw.write(DataLoader.formatCsvRow(Array(word.toString, lists(word).mkString(" "))) + "\n")
+    bw.close()
+    println(Console.GREEN + s"      [OK] Assembled ${lists.size} posting lists from ${stream.length} postings -> ${outputFile.getPath}" + Console.RESET)
   }
 
-  // ===============================================================================================
-  // Save Inverted Index, each reducer writing its own result
-  // Writes Dummy rows to maintain Volume Pattern Obliviousness on Disk
-  // ===============================================================================================
-  // Utilizes DataLoader.formatCsvRow to securely quote commas inside docIDs!
-  private def saveInvertedIndex(rdd: RDD[(Int, Array[String])], numFields: Int): Unit = {
-    rdd.foreachPartition { iter =>
-      if (iter.hasNext) {
-        val currentReducerId = TaskContext.get().partitionId()
-        val outputFile = new File(s"./Reducer_Results/InvIdx_Reducer_$currentReducerId.csv")
-        val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
-        
-        // Exact 2 columns for header
-        val headerArr = Array("Word", "DocIDs")
-        bw.write(DataLoader.formatCsvRow(headerArr) + "\n")
-        
-        while(iter.hasNext) {
-          val r = iter.next()
-          bw.write(DataLoader.formatCsvRow(r._2) + "\n") // === [MODIFIED BY AI] === _3 to _2
-        }
-        bw.close()
-      }
-    }
-    println(Console.GREEN + s"      [✓] Saved Distributed InvertedIndex to ./Reducer_Results/InvIdx_Reducer_i.csv" + Console.RESET)
-  }
-  
+
+
+
   // ===============================================================================================
   // Save PageRank
   // Runs distributively and pads Dummies to disk to maintain Volume Obliviousness!

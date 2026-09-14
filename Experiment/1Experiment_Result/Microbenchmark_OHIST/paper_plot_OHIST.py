@@ -50,6 +50,11 @@ def load_csv_data():
         with open('benchmark_SortAlign.csv', 'r', encoding='utf-8-sig') as f:
             reader = csv.DictReader(f)
             for row in reader:
+                # Only keep the aggregated 'Median' repetition row for each group.
+                # (Files without a Repetition column default to 'Median' so old-format CSVs still work.)
+                if row.get('Repetition', 'Median') != 'Median':
+                    continue
+
                 algo = algos_map.get(row['Mode'].lower())
                 if not algo: continue
                 
@@ -74,6 +79,10 @@ def load_csv_data():
         with open('benchmark_OHIST.csv', 'r', encoding='utf-8-sig') as f:
             reader = csv.DictReader(f)
             for row in reader:
+                # Only keep the aggregated 'Median' repetition row for each group.
+                if row.get('Repetition', 'Median') != 'Median':
+                    continue
+
                 algo = algos_map.get(row['Mode'].lower())
                 if not algo: continue
                 

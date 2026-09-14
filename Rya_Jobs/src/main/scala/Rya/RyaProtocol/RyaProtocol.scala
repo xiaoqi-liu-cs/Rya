@@ -117,9 +117,11 @@ object RyaProtocol {
       
       // Streaming read ONLY keys to avoid .toArray GC Spiral of massive Record Strings
       val wKeysBuilder = scala.collection.mutable.ArrayBuilder.make[Int]()
+      val tIn = System.nanoTime()
       while (iter.hasNext) {
          wKeysBuilder += (iter.next()._1)
       }
+      metrics.ohistInAcc.add(System.nanoTime() - tIn)
     
       // Extract purely the records for this weaver
       val wKeys = wKeysBuilder.result()
@@ -177,7 +179,8 @@ object RyaProtocol {
           config.alpha, 
           numFields,
           nGlobalTotal,
-          wIdx  // Current Weaver ID
+          wIdx,  // Current Weaver ID
+          metrics.oallocInAcc
         )
         
         // End Record time for the current Weaver's OALLOC (CPU + I/O)
@@ -186,14 +189,30 @@ object RyaProtocol {
         
         // Flatten the SoA partitions back to Tuples for Spark
         // (ReducerID, (Key, Array[String]))
+        // [TIMING FIX] Materialising the output tuples that the shuffle writer will consume is
+        // part of this phase's cost, and Opaque's COLUMNSORT already charges the identical work to
+        // its shuffle accumulator (inside permute's flatMap), five times over. Leaving it uncounted
+        // here made the protocol-phase numbers of the two arms measure different things. It is timed
+        // in fixed 64K chunks so the memory footprint stays bounded (the previous lazy iterator
+        // never held more than one tuple) and so System.nanoTime is amortised over 65536 elements
+        // instead of being called per element, where it would dominate the work it measures.
+        val TIMED_CHUNK = 65536
         partitions.indices.iterator.flatMap { rIdx =>
           val (pKeys, pRecords) = partitions(rIdx)
           // Free Memory
           partitions(rIdx) = null
-          
+
           val size = pKeys.length
-          (0 until size).iterator.map { i =>
-             (rIdx, (pKeys(i), pRecords(i)))
+          (0 until size by TIMED_CHUNK).iterator.flatMap { off =>
+            val tOut = System.nanoTime()
+            val len = math.min(TIMED_CHUNK, size - off)
+            val buf = new Array[(Int, (Int, Array[String]))](len)
+            var i = 0
+            while (i < len) { buf(i) = (rIdx, (pKeys(off + i), pRecords(off + i))); i += 1 }
+            val dOut = System.nanoTime() - tOut
+            metrics.oallocTimeAcc.add(dOut)   // part of the phase total
+            metrics.oallocOutAcc.add(dOut)    // and separately attributed to output build
+            buf.iterator
           }
         }
       } else Iterator.empty

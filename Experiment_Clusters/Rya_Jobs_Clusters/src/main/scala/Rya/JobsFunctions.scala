@@ -1,0 +1,738 @@
+package Rya
+
+// Spark dependencies
+import org.apache.spark.rdd.RDD
+import org.apache.spark.SparkContext
+import org.apache.spark.broadcast.Broadcast
+// StorageLevel for memory optimization
+import org.apache.spark.storage.StorageLevel
+
+// Contains all Oblivious-Version Reducer-Side specific MapReduce jobs adapted for Rya.
+object JobsFunctions {
+
+  // ===============================================================================================
+  // Dispatcher to execute Reducer Job and return (RDD[Tuple], Array[Tuple])
+  // ===============================================================================================
+  def runReducerJob(
+      jobType: String,
+      finalReducerRDD: RDD[(Int, Array[String])],
+      metrics: RyaMetrics,
+      numReducers: Int,
+      nGlobalTotal: Int,
+      globalHistogram: Array[Int],
+      alpha: Double,
+      docIDColumnIndex: Int,
+      numFields: Int
+  )(implicit sc: SparkContext): (RDD[(Int, Array[String])], Array[(Int, Array[String])]) = {
+    jobType.toLowerCase match {
+    
+      case "histogram" =>
+        // Instant execution on Trusted Driver.
+        val collectedArr = runHistogram(globalHistogram, metrics, numReducers)
+        (sc.emptyRDD[(Int, Array[String])], collectedArr)
+        
+      case "globalsort" =>
+        val jobResultRDD = runGlobalSort(finalReducerRDD, metrics)
+        // Since Rya Next-Fit assigns smaller keys to smaller Reducer IDs, the collected array 
+        // is NATURALLY globally sorted (If beta = 1!!). No driver-side merge is mathematically needed.
+        (jobResultRDD, Array.empty[(Int, Array[String])])
+
+      case "median" =>
+        // Rya's OHIST is exact (there is no beta sampling), so the histogram length IS the public
+        // key-universe size; -DNUM_UNIQUE_KEYS overrides it when the universe is declared.
+        val kBound = if (publicKeyBound > 0) publicKeyBound else globalHistogram.length
+        val jobResultRDD = runMedian(finalReducerRDD, metrics, numFields, kBound)
+        (jobResultRDD, Array.empty[(Int, Array[String])])
+
+      case "invertedindex" =>
+        val jobResultRDD = runInvertedIndex(finalReducerRDD, metrics, docIDColumnIndex)
+        (jobResultRDD, Array.empty[(Int, Array[String])])
+
+      case "pagerank" =>
+        val numIter = sys.props.getOrElse("PR_ITER", "10").toInt 
+        println(s"[PageRank] Executing $numIter Broadcast-Iterations...")
+        val (jobResultRDD, collectedArr) = runPageRankFull(finalReducerRDD, metrics, numIter, numFields, numReducers)
+        (jobResultRDD, collectedArr)
+
+      case "" | "none" =>
+        println(Console.YELLOW + s"Job Type is empty. Skipping Reducer-Side Job!" + Console.RESET)
+        (finalReducerRDD, Array.empty[(Int, Array[String])])
+
+      case _ =>
+        println(Console.RED + s"Unknown Job Type: $jobType. Skip Reducer-Side Job!" + Console.RESET)
+        (finalReducerRDD, Array.empty[(Int, Array[String])])
+    }
+  }
+
+  // ===============================================================================================
+  // Job: Histogram (100% Oblivious using OHIST Output)
+  // Reducer computes NOTHING. Directly translates pre-calculated OHIST arrays.
+  // ===============================================================================================
+  def runHistogram(globalHistogram: Array[Int], metrics: RyaMetrics, numReducers: Int): Array[(Int, Array[String])] = {
+    // Capture Driver execution time
+    val startDriver = System.nanoTime()
+    
+    val n = globalHistogram.length
+    val histData = new Array[(Int, Array[String])](n)
+    
+    for (i <- 0 until n) {
+      val count = globalHistogram(i)
+      val kStr = s"Index_$i"
+      val kHash = kStr.hashCode
+      histData(i) = (kHash, Array(kStr, count.toString))
+    }
+    
+    // Record Driver execution time
+    metrics.reducerJobTimeAcc.add((System.nanoTime() - startDriver) * numReducers)
+    histData
+  }
+  
+  // ===============================================================================================
+  // Job: Global Sort (100% Oblivious using local OSORT + Slice)
+  // Since the Dummies will always be at the end of Reducer (lastKey),
+  // and we know the real_counts, we can directly pick the first real_counts real elements.
+  // ===============================================================================================
+  def runGlobalSort(shuffledRDD: RDD[(Int, Array[String])], metrics: RyaMetrics)(implicit sc: SparkContext): RDD[(Int, Array[String])] = {   
+    shuffledRDD.mapPartitionsWithIndex { (partIdx, iter) =>
+      // Start Record ReducerJob Time
+      val start = System.nanoTime()
+      
+      // Oblivious Streaming! Use buffer only for Netty transfer
+      val metaList = scala.collection.mutable.ArrayBuilder.make[Long]()
+      val recordsList = scala.collection.mutable.ArrayBuilder.make[Array[String]]()
+      
+      // ===============================================================================================
+      // In Rya (Memory Oblivious), we MUST NEVER use `if (isReal)` to skip Dummies.
+      // If we did, the `ArrayBuilder` would only expand based on the number of Real records,
+      // allowing the SGX Hypervisor to instantly deduce the exact real data count via memory allocation traces!
+      // Therefore, we MUST blindly pack ALL records (Reals + Dummies) into the exact same arrays.
+      // ===============================================================================================
+      val tIn = System.nanoTime()
+      while (iter.hasNext) {
+        val tuple = iter.next()
+        val key = tuple._1
+        
+        // Branchless detection of Int.MaxValue (Dummy)
+        val diff = key ^ Int.MaxValue
+        // If key == Int.MaxValue, diff = 0. (diff | -diff) sign bit is 0.
+        // If key != Int.MaxValue, (diff | -diff) sign bit is strictly 1.
+        val isReal = ((diff | -diff) >>> 31) & 1L
+        val isDummy = 1L - isReal
+        
+        // Unconditionally append BOTH reals and dummies. Zero branch divergence.
+        metaList += ((key.toLong << 32) | (isDummy << 31))
+        recordsList += tuple._2
+      }
+      
+      // Directly retrieve the underlying Array
+      metrics.reducerInAcc.add(System.nanoTime() - tIn)
+      var meta = metaList.result()
+      var records = recordsList.result()
+      val n = meta.length
+      
+      // Free the initial massive array before the memory-intensive sort
+      metaList.clear(); recordsList.clear()
+      
+      // 1. Perform Local Oblivious Sort within the Reducer
+      OSORT_Record.runOSORT(meta, records)
+      
+      // 2. OBLIVIOUS RETURN: 
+      // We MUST NOT filter out Dummies here! It will leak Volume Pattern over the network.
+      // We return exactly `n` records. The Dummy records securely sit at the tail.
+      val tOut = System.nanoTime()
+      val result = new Array[(Int, Array[String])](n)
+      
+      for (i <- 0 until n) {
+        val k = (meta(i) >>> 32).toInt
+        // Create bitmask: 0xFFFFFFFF if Dummy, 0x00000000 if Real
+        val dummyMask = -(((meta(i) >>> 31) & 1L).toInt)
+        // Branchless CMOV to recover Int.MaxValue identity
+        val finalKey = (Int.MaxValue & dummyMask) | (k & ~dummyMask)
+        result(i) = (finalKey, records(i))
+      }
+      
+      // Free Memory
+      metrics.reducerOutAcc.add(System.nanoTime() - tOut)
+      meta = null
+      records = null
+
+      // Record ReducerJob Time
+      metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
+      result.iterator
+    }
+  }
+
+  /** Column holding the value that the per-key median is taken over. */
+  /**
+   * NUM_UNIQUE_KEYS: the size of the key universe. PUBLIC schema information, supplied by the
+   * analyst exactly like ALPHA is, and printed with the run configuration.
+   *
+   * It bounds how many distinct keys a reducer can own, which is what lets the per-key median emit
+   * a SHORT output (min(NUM_UNIQUE_KEYS, n) slots) instead of one slot per input record. It must
+   * not be derived from a sampled histogram: Weave's histogram is built from a beta-sample, so its
+   * size is a function of the data and using it here would leak. 0 disables the optimisation and
+   * falls back to emitting n slots.
+   */
+  def publicKeyBound: Int =
+    try math.max(0, sys.props.getOrElse("NUM_UNIQUE_KEYS", "0").toInt) catch { case _: NumberFormatException => 0 }
+
+  def valueColumnIndex: Int =
+    try sys.props.getOrElse("VALUE_COLUMN_INDEX", "1").toInt catch { case _: NumberFormatException => 1 }
+
+  private final val VALUE_MASK = 0x7FFFFFFFL
+
+  /**
+   * Pack a value field into bits 30..0. The mask keeps the packing total for any input, so no input
+   * can produce a data-dependent branch here. The ORDER produced is the true numeric order only
+   * when values are non-negative and below 2^31, which is a property of the schema, not of a run.
+   */
+  private def packValue(s: String): Long = {
+    val v = try s.toInt catch { case _: NumberFormatException => 0 }
+    v.toLong & VALUE_MASK
+  }
+
+  /** 1L when a == b, 0L otherwise. Branchless: (d|-d)>>63 is -1 for d != 0 and 0 for d == 0. */
+  @inline private def eqFlag(a: Long, b: Long): Long = {
+    val d = a ^ b
+    ((d | -d) >> 63) + 1L
+  }
+  // ===============================================================================================
+  // Job: Median (per key, doubly oblivious)
+  //
+  //   for every distinct key k:  output <k, the record whose value has rank floor((c_k - 1)/2)
+  //                                        among the c_k values carried by k>
+  //
+  // 1. pack + OSORT by (key, isDummy, value)      -> every group is contiguous and value-sorted
+  // 2. backward scan  tail(i) = # elements after i inside i's group
+  // 3. forward  scan  rank(i) = # elements before i inside i's group
+  //                   size(i) = rank(i) + tail(i) + 1
+  //                   mark i iff real and rank(i) == (size(i) - 1) / 2
+  // 4. OCOMPACT on the marks -> the selected medians move to the front, obliviously
+  // 5. emit exactly K = min(numUniqueKeys, n) records
+  // ===============================================================================================
+  def runMedian(
+      shuffledRDD: RDD[(Int, Array[String])],
+      metrics: RyaMetrics,
+      numFields: Int,
+      numUniqueKeys: Int
+  )(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
+    val valueCol = valueColumnIndex
+
+    shuffledRDD.mapPartitionsWithIndex { (_, iter) =>
+      val start = System.nanoTime()
+
+      // --- pack: reals and dummies alike, no branch on isReal -------------------------------------
+      val metaList = scala.collection.mutable.ArrayBuilder.make[Long]()
+      val recordsList = scala.collection.mutable.ArrayBuilder.make[Array[String]]()
+      val tIn = System.nanoTime()
+      while (iter.hasNext) {
+        val tuple = iter.next()
+        val key = tuple._1
+        val diff = key ^ Int.MaxValue
+        val isReal = ((diff | -diff) >>> 31) & 1L
+        val isDummy = 1L - isReal
+        val v = packValue(if (valueCol < tuple._2.length) tuple._2(valueCol) else "0") * isReal
+        metaList += ((key.toLong << 32) | (isDummy << 31) | v)
+        recordsList += tuple._2
+      }
+      metrics.reducerInAcc.add(System.nanoTime() - tIn)
+      var meta = metaList.result()
+      var records = recordsList.result()
+      val n = meta.length
+      metaList.clear(); recordsList.clear()
+
+      if (n == 0) {
+        metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
+        Iterator.empty
+      } else {
+        // --- 1. group by key, order by value inside each group ------------------------------------
+        OSORT_Record.runOSORT(meta, records)
+
+        // --- 2. backward scan: how many elements of my group come AFTER me ------------------------
+        val tail = new Array[Int](n)
+        var t = 0L
+        var i = n - 1
+        while (i >= 0) {
+          // group identity is (key, isDummy) = the top 33 bits; the value must not take part
+          val same = if (i == n - 1) 0L else eqFlag(meta(i) >>> 31, meta(i + 1) >>> 31)
+          t = same * (t + 1L)
+          tail(i) = t.toInt
+          i -= 1
+        }
+
+        // --- 3. forward scan: rank inside the group, then mark the median -------------------------
+        val sel = new Array[Int](n)
+        var rank = 0L
+        i = 0
+        while (i < n) {
+          val same = if (i == 0) 0L else eqFlag(meta(i) >>> 31, meta(i - 1) >>> 31)
+          rank = same * (rank + 1L)
+          val isReal = 1L - ((meta(i) >>> 31) & 1L)
+          val size = rank + tail(i).toLong + 1L
+          sel(i) = (eqFlag(rank, (size - 1L) / 2L) * isReal).toInt
+          i += 1
+        }
+
+        // --- 4. oblivious compaction: the marked slots move to the front --------------------------
+        OCompact_Record.run(meta, records, sel, n)
+
+        // --- 5. emit a PUBLIC number of slots -----------------------------------------------------
+        val outLen = math.min(numUniqueKeys, n)
+        val dummyTemplate = Array.fill(numFields)("DUMMY")
+      val tOut = System.nanoTime()
+        val out = new Array[(Int, Array[String])](outLen)
+        i = 0
+        while (i < outLen) {
+          val p = sel(i)                       // 1 for a real median, 0 for the tail padding
+          val k = (meta(i) >>> 32).toInt
+          val mask = -p
+          val cand = records(i)
+          out(i) = ((k & mask) | (Int.MaxValue & ~mask), if (p == 1) cand else dummyTemplate)
+          i += 1
+        }
+
+      metrics.reducerOutAcc.add(System.nanoTime() - tOut)
+        meta = null
+        records = null
+        metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
+        out.iterator
+      }
+    }
+  }
+
+  // ===============================================================================================
+  // Job: Inverted Index (per key, doubly oblivious)
+  //
+  //   for every distinct word k:  its posting list, delivered as the contiguous run of
+  //                               <Word, DocID> pairs that the sort has already grouped together.
+  // ===============================================================================================
+  def runInvertedIndex(shuffledRDD: RDD[(Int, Array[String])], metrics: RyaMetrics, docIDColumnIndex: Int)(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
+    shuffledRDD.mapPartitionsWithIndex { (_, iter) =>
+      val start = System.nanoTime()
+
+      // Pack reals and dummies alike: skipping dummies would make the allocation trace reveal the
+      // real record count.
+      val metaList = scala.collection.mutable.ArrayBuilder.make[Long]()
+      val recordsList = scala.collection.mutable.ArrayBuilder.make[Array[String]]()
+      val tIn = System.nanoTime()
+      while (iter.hasNext) {
+        val tuple = iter.next()
+        val key = tuple._1
+        val diff = key ^ Int.MaxValue
+        val isReal = ((diff | -diff) >>> 31) & 1L
+        val isDummy = 1L - isReal
+        metaList += ((key.toLong << 32) | (isDummy << 31))
+        val docIdStr = if (isReal == 1L && docIDColumnIndex < tuple._2.length) tuple._2(docIDColumnIndex) else "DUMMY"
+        recordsList += Array(docIdStr)
+      }
+      metrics.reducerInAcc.add(System.nanoTime() - tIn)
+      var meta = metaList.result()
+      var records = recordsList.result()
+      val n = meta.length
+      metaList.clear(); recordsList.clear()
+
+      // Cluster identical words. Dummies carry key Int.MaxValue and sink to the tail.
+      OSORT_Record.runOSORT(meta, records)
+
+      // Emit exactly n pairs, dummies included: the output volume must not depend on how many
+      // postings this reducer actually holds.
+      val tOut = System.nanoTime()
+      val result = new Array[(Int, Array[String])](n)
+      var i = 0
+      while (i < n) {
+        result(i) = ((meta(i) >>> 32).toInt, records(i))
+        i += 1
+      }
+
+      metrics.reducerOutAcc.add(System.nanoTime() - tOut)
+      meta = null
+      records = null
+      metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
+      result.iterator
+    }
+  }
+
+
+  // ===============================================================================================
+  // Job: PageRank (100% OBLIVIOUS version based on Opaque Sort-Merge Join)
+  // Eliminates HashMap to prevent Memory Access Leakage.
+  // Uses pre-calculated OutDegree (record(2)) to prevent .split(",") Timing Leakage.
+  // ===============================================================================================
+  def runPageRankIteration(
+      localGraphRDD: RDD[(Int, Array[String])], 
+      broadcastRanks: Broadcast[scala.collection.mutable.HashMap[Int, Double]],
+      metrics: RyaMetrics,
+      isFirstIter: Boolean
+  )(implicit sc: SparkContext): Array[(Array[Double], Array[String])] = {
+    
+    localGraphRDD.mapPartitionsWithIndex { (partIdx, iter) =>
+      // Start Recording ReducerJob Time
+      val start = System.nanoTime()
+      
+      // Get broadcasted value from Driver
+      val ranksIter = broadcastRanks.value.iterator
+      
+      // Streaming read to avoid .toArray which will easily cause OOM
+      // ArrayBuilder.make[Double] prevents massive JVM primitive boxing (Double -> java.lang.Double Object),
+      // dramatically reducing memory fragmentation and GC pauses in TEE.
+      val metaList = scala.collection.mutable.ArrayBuilder.make[Long]()
+      val recordsList = scala.collection.mutable.ArrayBuilder.make[Array[String]]()
+      
+      // 1. Pack Ranks (Tag bit 30 = 0, so Ranks appear BEFORE Edges for the same NodeID)
+      // Stream directly from the Iterator instead of traversing an allocated Array
+      while (ranksIter.hasNext) {
+          val (rKey, rVal) = ranksIter.next()
+          // Key in high 32 bits, Dummy bit 31 = 0, Tag bit 30 = 0
+          metaList += ((rKey.toLong << 32) | 0L)
+          
+          // Pad to length 4. We reserve index 0 as "0.0" so we can update finalContrib in-place 
+          // later WITHOUT allocating new arrays inside the massive n_total loop!
+          recordsList += (Array("0.0", rVal.toString, "DUMMY", "1"))
+      }
+      
+      // 2. Pack Edges (Tag bit 30 = 1, so Edges appear AFTER Ranks for the same NodeID)
+      var n_edges = 0
+      val tIn = System.nanoTime()
+      while (iter.hasNext) {
+          val tuple = iter.next()
+          val eKey = tuple._1
+          
+          // Branchless Dummy check
+          val isReal = (((eKey ^ Int.MaxValue) | -(eKey ^ Int.MaxValue)) >>> 31) & 1L
+          val isDummy = 1L - isReal
+          
+          // Key in high 32 bits, Dummy bit 31, Tag bit 30 = 1
+          metaList += ((eKey.toLong << 32) | (isDummy << 31) | (1L << 30))
+          
+          val r = tuple._2
+          val rLen = r.length
+          
+          // Strict Fixed-Length Padding 
+          val paddedR = Array("0.0", "0", "DUMMY", "1")
+          
+          // Defensive safe-read pointer. If `r` is completely empty (rLen == 0), accessing r(0) will throw 
+          // an IndexOutOfBoundsException (which is a massive side-channel leak). 
+          // By falling back to `paddedR`, we guarantee a safe memory read without breaking execution flow.
+          val safeR = if (rLen > 0) r else paddedR
+          
+          // We MUST ALWAYS execute exactly 3 loop iterations, regardless of the actual `rLen`.
+          for (i <- 0 until 3) {
+              // Branchless math: 1 if i < rLen, 0 if i >= rLen
+              val b_valid = ((i - rLen) >>> 31) & 1
+              
+              // Mask the index. If invalid (b_valid == 0), we safely read from index 0 to avoid OutOfBounds.
+              val safeIdx = i * b_valid
+              
+              // Safe fetch. Execution cost is now absolutely uniform.
+              val readVal = safeR(safeIdx)
+              
+              // Unconditionally evaluate the assignment. Scala's inline if-else compiles safely into 
+              // uniform JVM opcodes without deep jump branching overhead.
+              paddedR(i + 1) = if (b_valid == 1) readVal else paddedR(i + 1)
+          }
+          
+          recordsList += paddedR
+          n_edges += 1
+      }
+      
+      // Extract unboxed primitive arrays directly.
+      metrics.reducerInAcc.add(System.nanoTime() - tIn)
+      var meta = metaList.result()
+      var records = recordsList.result()
+      val n_total = meta.length
+      metaList.clear(); recordsList.clear()
+      
+      // 3. OBLIVIOUS SORT: Joins Ranks and Edges together securely!
+      OSORT_Record.runOSORT(meta, records)
+      
+      // 4. Branchless Linear Scan to propagate Ranks to Edges
+      // Since Driver broadcasts (Rank / OutDegree), currentContrib holds the fully calculated 
+      // fractional contribution. If a record stream begins with an edge missing its rank 
+      // (defensive scenario), it should carry 0.0.
+      var currentContrib = 0.0
+      val safeParseArr = Array("", "0.0")
+      // Public indicator vector to guide the Oblivious Compaction.
+      // 1 signifies a valid Edge record that must be clustered at the front; 0 marks an obsolete Rank descriptor.]
+      var selectedList = new Array[Int](n_total)
+      for (i <- 0 until n_total) {
+          val m = meta(i)
+          val tag = ((m >>> 30) & 1L).toInt
+          val bit_isDummy = ((m >>> 31) & 1L).toInt
+          
+          val b_isReal = 1 - bit_isDummy
+          val record = records(i)
+          
+          // Eradicate Try-Catch Execution Trace Leak!
+          // Throwing an exception (NumberFormatException) for Dummies creates a massive CPU execution 
+          // trace spike. We use the "Single-Cache-Line Array" trick to branchlessly select a valid string.
+          // A 2-element array (32 bytes total) perfectly fits inside a single 64-byte CPU cache line.
+          // Therefore, accessing safeParseArr(bit_isDummy) causes ZERO memory access pattern leakage!
+          safeParseArr(0) = record(1)
+          val strToParse = safeParseArr(bit_isDummy)
+          val parsedRank = strToParse.toDouble
+          
+          currentContrib = (parsedRank * (1 - tag)) + (currentContrib * tag)
+          val finalContrib = currentContrib * b_isReal * tag
+          
+          // Update the string directly into the reserved Slot 0.
+          record(0) = finalContrib.toString
+
+          // Replaced `meta(i) = (key.toLong << 32) | (bit_isDummy.toLong << 31)`.
+          // Directly mask out bit 30 (the tracking tag bit) using bitwise AND `~1L << 30`. 
+          meta(i) = m & ~(1L << 30)
+
+          // Isolate the target bitmask for compaction routing. Valid edges (tag=1) are preserved.
+          selectedList(i) = tag
+      }
+      
+      // 5. OCompact for OBLIVIOUS SINK
+      // This routes all valid data indices seamlessly to the front of the meta array without any dynamic branches.]
+      OCompact_Record.run(meta, records, selectedList, n_total)
+      
+      // 6. We extract EXACTLY n_edges items (Reals AND Dummies).
+      // every reducer returns the EXACT same amount of data to the Driver!
+      // This achieves 100% Communication Obliviousness!
+      val contribs = new Array[Double](n_edges)
+      // Only send the heavy String array over the network in the FIRST iteration.
+      val targetStrs = if (isFirstIter) new Array[String](n_edges) else Array.empty[String]
+      for (i <- 0 until n_edges) {
+          // `records` has been securely clustered by OCompact.
+          val targetRecord = records(i)
+
+          contribs(i) = targetRecord(0).toDouble
+          if (isFirstIter) {
+              // Index 2 is the original targets string
+              targetStrs(i) = targetRecord(2) 
+          }
+      }
+      
+      // Free Memory
+      meta = null
+      records = null
+      selectedList = null
+      
+      // Record ReducerJob Time
+      metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
+      Iterator((contribs, targetStrs))
+    }.collect() // Instant collect of pure data
+  }
+
+  // ===============================================================================================
+  // Job: PageRank Full
+  // Trusted Driver gathers constant-volume array, strips Dummies safely,
+  // updates Ranks, and broadcasts. Finally, rebuilds full `n` RDD for Oblivious Disk Save.
+  // ===============================================================================================
+  def runPageRankFull(
+      shuffledRDD: RDD[(Int, Array[String])], 
+      metrics: RyaMetrics, 
+      numIter: Int, 
+      numFields: Int, 
+      numReducers: Int
+  )(implicit sc: SparkContext): (RDD[(Int, Array[String])], Array[(Int, Array[String])]) = {
+    
+    // === [PAGE RANK LOGIC 0] ===
+    // We extract the source & target from RDD[(Int, (Int, Array[String]))] for each Reducer
+    // We use standard Java ArrayBuilder. Because OALLOC ensures EVERY partition has exactly `n_r` records,
+    // the ArrayBuilder in every TEE will execute the EXACT same number of insertions and trigger the EXACT same capacity expansions.
+    var compactGraph = shuffledRDD.mapPartitions { iter =>
+        // We use .next() for streaming read to avoid .toArray which will easily cause OOM
+        val sList = scala.collection.mutable.ArrayBuilder.make[Int]()
+        val tList = scala.collection.mutable.ArrayBuilder.make[String]()
+        while(iter.hasNext) {
+            val tuple = iter.next()
+            sList += (tuple._1)
+            tList += (tuple._2(1))
+        }
+        
+        val sources = sList.result()
+        val targetStrs = tList.result()
+        sList.clear(); tList.clear()
+        
+        Iterator((sources, targetStrs))
+    }.collect()
+    
+    
+    // === [PAGE RANK LOGIC 1] ===
+    // We first gather all unique nodes existing in the entire graph and pre-compute their Out-Degrees.
+    // The Driver does this centrally to create a global knowledge map that will be broadcasted to Reducers later.
+    var startDriver = System.nanoTime()
+    // Track all unique nodes (Sources AND Targets) and correctly parse Node ID
+    val allNodes = scala.collection.mutable.HashSet[Int]()
+    val outDegrees = scala.collection.mutable.HashMap[Int, Int]()
+    
+    // Trusted Driver performs the memory-intensive logic securely, preventing TEE memory leakage.
+    for (rIdx <- 0 until numReducers) {
+        val (sources, targetStrs) = compactGraph(rIdx)
+        for (i <- 0 until sources.length) {
+            if (sources(i) != Int.MaxValue) { // Real Check
+                val key = sources(i)
+                allNodes.add(key)
+                val targets = targetStrs(i).split(",").map(_.trim).filter(_.nonEmpty)
+                // Count ALL targets across multiple rows for the same source node!
+                // This properly handles both Edge List and Adjacency List graph formats.
+                outDegrees.update(key, outDegrees.getOrElse(key, 0) + targets.length)
+                for (tStr <- targets) allNodes.add(tStr.toInt)
+            }
+        }
+        compactGraph(rIdx) = null
+    }
+    compactGraph = null
+    
+    // === [PAGE RANK LOGIC 2] ===
+    // Allocate globally reusable maps to prevent Driver thrashing
+    // Every node starts with an initial baseline PageRank value of 1 (the typical damping factor baseline).
+    val globalRanksMap = scala.collection.mutable.HashMap[Int, Double]()
+    for (node <- allNodes) globalRanksMap(node) = 1.0
+    val broadcastMap = scala.collection.mutable.HashMap[Int, Double]()
+    // Cache the parsed String targets so we never call .split(",") again!
+    // Instead of creating 30 Million tiny Array[Int] objects, we pack everything into 
+    // a single giant flatArray and an offsetsArray per Reducer.
+    val flatTargetsCache = new Array[Array[Int]](numReducers)
+    val targetOffsetsCache = new Array[Array[Int]](numReducers)
+    metrics.reducerJobTimeAcc.add((System.nanoTime() - startDriver) * numReducers)
+    
+    for (iter <- 1 to numIter) {
+
+      // === [PAGE RANK LOGIC 3] ===
+      // Broadcast the current iteration's Ranks map to all executors. 
+      // The Reducers will use this Map to non-obliviously perform a local MapJoin and compute their target contributions.
+      startDriver = System.nanoTime()
+      // Pre-divide Rank by Global OutDegree AT THE DRIVER.
+      // This totally prevents exponential rank explosion when a single node's edges are split across multiple RDD records.
+      broadcastMap.clear()
+      for ((nodeId, rank) <- globalRanksMap) {
+          val deg = outDegrees.getOrElse(nodeId, 1)
+          val safeDeg = if (deg == 0) 1 else deg
+          broadcastMap(nodeId) = rank / safeDeg
+      }
+      val broadcastRanks = sc.broadcast(broadcastMap)
+      metrics.reducerJobTimeAcc.add((System.nanoTime() - startDriver) * numReducers)
+      
+      // ==========================
+      // Trigger iteration and receive highly compact SoA chunks
+      val isFirstIter = (iter == 1)
+      var collected = runPageRankIteration(shuffledRDD, broadcastRanks, metrics, isFirstIter)
+      // ==========================
+      
+      // === [PAGE RANK LOGIC 4] ===
+      // The Reducers have calculated exactly how much rank is being distributed out of each edge.
+      // We gather these partial contributions centrally and sum them up for every target node.
+      startDriver = System.nanoTime()
+      
+      // PageRank formula: PR(A) = (1 - d) + d * Sum(Incoming Contributions). Standard damping factor (d) is 0.85. 
+      // Reset the state natively to (1-d) baseline
+      for (nodeId <- allNodes) {
+          globalRanksMap(nodeId) = 0.15
+      }
+      
+      // Process extracted dense arrays efficiently on Driver
+      for (rIdx <- 0 until numReducers) {
+          val (contribs, targetStrs) = collected(rIdx)
+          
+          // Iteration 1: Parse the incoming strings, cache them as pure Int Arrays, and calculate contribs.
+          if (isFirstIter) {
+              val len = contribs.length
+              var totalTargets = 0
+              // Temp array just for building the flat array
+              var tempTargets = new Array[Array[Int]](len)
+              for (i <- 0 until len) {
+                  if (targetStrs(i) != "DUMMY") {
+                      // Added `.filter(_.nonEmpty)` before `.map(_.toInt)` to safely ignore
+                      // empty strings originating from Sink Nodes (nodes with 0 out-degree).
+                      val arr = targetStrs(i).split(",").map(_.trim).filter(_.nonEmpty).map(_.toInt)
+                      tempTargets(i) = arr
+                      totalTargets += arr.length
+                  }
+              }
+              
+              // Build the flat array and offsets
+              val flatArr = new Array[Int](totalTargets)
+              val offsetsArr = new Array[Int](len + 1)
+              var currOffset = 0
+              for (i <- 0 until len) {
+                  offsetsArr(i) = currOffset
+                  if (tempTargets(i) != null) {
+                      val arr = tempTargets(i)
+                      System.arraycopy(arr, 0, flatArr, currOffset, arr.length)
+                      currOffset += arr.length
+                      
+                      val c = contribs(i)
+                      // PageRank formula: PR(A) = (1 - d) + d * Sum(Incoming Contributions). Standard damping factor (d) is 0.85. 
+                      // Inject the 0.85 accumulation into the final map
+                      for (t <- arr) {
+                          globalRanksMap(t) += 0.85 * c
+                      }
+                      // Free Memory
+                      tempTargets(i) = null
+                  }
+              }
+              offsetsArr(len) = currOffset // Cap the end
+              flatTargetsCache(rIdx) = flatArr
+              targetOffsetsCache(rIdx) = offsetsArr
+              tempTargets = null
+          }
+          
+          // Iterations 2-10: NO STRINGS! Instant array traversal!
+          else {
+              val flatArr = flatTargetsCache(rIdx)
+              val offsetsArr = targetOffsetsCache(rIdx)
+              for (i <- 0 until contribs.length) {
+                  val start = offsetsArr(i)
+                  val end = offsetsArr(i+1)
+                  if (start < end) {
+                      val c = contribs(i)
+                      var j = start
+                      while (j < end) {
+                          val t = flatArr(j)
+                          // PageRank formula: PR(A) = (1 - d) + d * Sum(Incoming Contributions). Standard damping factor (d) is 0.85. 
+                          // Inject the 0.85 accumulation into the final map
+                          globalRanksMap(t) += 0.85 * c
+                          j += 1
+                      }
+                  }
+              }
+          }
+          collected(rIdx) = null
+      }
+      collected = null
+      
+      metrics.reducerJobTimeAcc.add((System.nanoTime() - startDriver) * numReducers)
+      println(s"   -- Finished PR Iteration $iter")
+    }
+    
+    
+    // === [PAGE RANK LOGIC 5] ===
+    startDriver = System.nanoTime()
+    
+    val dummyTemplate = new Array[String](numFields)
+    for (f <- 0 until numFields) dummyTemplate(f) = "DUMMY"
+    // Package the final PageRanks back into the string array format required by WeaveSaveResult.
+    val collectedArr = new Array[(Int, Array[String])](globalRanksMap.size)
+    var idx = 0
+    for ((nodeId, rank) <- globalRanksMap) {
+        val outArr = dummyTemplate.clone()
+        outArr(0) = nodeId.toString
+        outArr(1) = rank.toString
+        collectedArr(idx) = (nodeId, outArr)
+        idx += 1
+    }
+    
+    // Convert back to RDD.
+    val finalResultRDD = sc.parallelize(collectedArr, shuffledRDD.getNumPartitions)
+    metrics.reducerJobTimeAcc.add((System.nanoTime() - startDriver) * numReducers)
+    
+    // Annihilate massive Scala Collections explicitly before returning!
+    // These HashSets and HashMaps use tremendous amounts of object overhead.
+    allNodes.clear()
+    outDegrees.clear()
+    globalRanksMap.clear()
+    broadcastMap.clear()
+    for (i <- 0 until numReducers) {
+        flatTargetsCache(i) = null
+        targetOffsetsCache(i) = null
+    }
+    
+    (finalResultRDD, collectedArr)
+  }
+}
+

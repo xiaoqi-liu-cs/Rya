@@ -84,13 +84,17 @@ object OAGG {
   // Sec. 5.1.1) instead of to the algorithm - the same assumption the local quicksorts inside
   // COLUMNSORT rely on. The scan itself is data-independent: it touches every row exactly once.
   // ===============================================================================================
-  def stage2(sortedRDD: RDD[(Int, Array[String])]): Array[Boundary] = {
+  def stage2(sortedRDD: RDD[(Int, Array[String])], metrics: OpaqueMetrics): Array[Boundary] = {
     sortedRDD.mapPartitionsWithIndex { (partIdx, iter) =>
+      // Timed inside the task like every other reducer job. The read loop is charged to shuffle-in;
+      // it also carries the scan, as the read loop of Weave's and NativeSpark's histogram does.
+      val start = System.nanoTime()
       var firstKey = DUMMY_KEY
       var lastKey = DUMMY_KEY
       var lastCount = 0
       var seenReal = false
 
+      val tIn = System.nanoTime()
       while (iter.hasNext) {
         val key = iter.next()._1
         if (key != DUMMY_KEY) {
@@ -110,6 +114,8 @@ object OAGG {
         }
       }
 
+      metrics.reducerInAcc.add(System.nanoTime() - tIn)
+      metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
       Iterator(Boundary(partIdx, firstKey, lastKey, lastCount, !seenReal))
     }.collect().sortBy(_.partIdx)
   }
@@ -191,6 +197,8 @@ object OAGG {
       var started = false
       var pending: (Int, Int) = null // (key, total) waiting to be emitted at the group's last row
 
+      // Stage 4's scan is the read loop, so it is charged to shuffle-in (see stage2).
+      val tIn = System.nanoTime()
       while (iter.hasNext) {
         val key = iter.next()._1
         val isReal = key != DUMMY_KEY
@@ -218,6 +226,7 @@ object OAGG {
           out += ((DUMMY_KEY, Array("DUMMY", "-1")))
         }
       }
+      metrics.reducerInAcc.add(System.nanoTime() - tIn)
 
       var result = out.result()
 
@@ -238,11 +247,33 @@ object OAGG {
       // Stage 5 [sort]: order by key, which restores the ascending group order and sinks every
       // dummy row (key = Int.MaxValue) to the tail of the partition. The partition still returns
       // exactly as many rows as it received, so the output volume stays data-independent.
-      val byKey = new java.util.Comparator[(Int, Array[String])] {
-        override def compare(a: (Int, Array[String]), b: (Int, Array[String])): Int =
-          java.lang.Integer.compare(a._1, b._1)
+      // [OPAQUE] Stage 5 [sort]: "Obliviously sort the dummy records after the real records."
+      // The paper says OBLIVIOUSLY, so this has to be the same oblivious sort the rest of Opaque
+      // uses and must honour OPAQUE_LOCAL_SORT. It used to be java.util.Arrays.sort with a
+      // comparator, which is an ordinary comparison sort: data-dependent branches, data-dependent
+      // access, and no relation to the oblivious memory model at all.
+      //
+      // meta = (key << 32) | slot is COLUMNSORT's own encoding, so the default slot mask applies.
+      // Keys may be negative, so the OsortWhole branch keeps its key re-derivation: leave
+      // packedNonNegative at its default.
+      val n5 = result.length
+      val meta5 = new Array[Long](n5)
+      val recs5 = new Array[Array[String]](n5)
+      var j5 = 0
+      while (j5 < n5) {
+        meta5(j5) = (result(j5)._1.toLong << 32) | j5.toLong
+        recs5(j5) = result(j5)._2
+        j5 += 1
       }
-      java.util.Arrays.sort(result, byKey)
+      INTRASORT.sort(meta5, recs5)
+      // Rebuilding the output tuples the caller consumes is charged to build-out, as in the other arms.
+      val tOut = System.nanoTime()
+      j5 = 0
+      while (j5 < n5) {
+        result(j5) = ((meta5(j5) >> 32).toInt, recs5(j5))
+        j5 += 1
+      }
+      metrics.reducerOutAcc.add(System.nanoTime() - tOut)
 
       metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
       result.iterator

@@ -1,0 +1,1 @@
+[debug] javaOptions: List(-DINPUT_FILE=Example.csv, -DKEY_COLUMN_NAME=column0, -DNUM_WORKERS=4, -DOPAQUE_LOCAL_SORT=IntraSort, -DOM_SIZE_RECORDS=8, -DVERBOSE_SORT=true, -DRUN_AGGREGATION=true)

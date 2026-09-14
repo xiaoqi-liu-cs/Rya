@@ -47,9 +47,25 @@ class HardwareListener extends SparkListener {
 
 // Manage time accumulators for Rya performance tracking
 class RyaMetrics()(implicit sc: SparkContext) extends Serializable {
-  val ohistTimeAcc = sc.longAccumulator("Rya_OHIST_Time")
-  val oallocTimeAcc = sc.longAccumulator("Rya_OALLOC_Time")
-  val reducerJobTimeAcc = sc.longAccumulator("Rya_ReducerJob_Time")
+  // Every phase is measured as three disjoint parts, so that the CPU column is comparable across
+  // the four baselines regardless of how much data each of them has to deserialise:
+  //
+  //   consume shuffle input : pulling records out of the Spark shuffle reader (deserialisation)
+  //   CPU                   : the algorithm itself      = total - in - out
+  //   output build          : materialising the tuples the shuffle writer will consume
+  //
+  // The `...TimeAcc` accumulators keep measuring the TOTAL of the three, exactly as before.
+  val ohistTimeAcc = sc.longAccumulator("Rya_OHIST_Total")
+  val ohistInAcc = sc.longAccumulator("Rya_OHIST_In")
+  val ohistOutAcc = sc.longAccumulator("Rya_OHIST_Out")
+
+  val oallocTimeAcc = sc.longAccumulator("Rya_OALLOC_Total")
+  val oallocInAcc = sc.longAccumulator("Rya_OALLOC_In")
+  val oallocOutAcc = sc.longAccumulator("Rya_OALLOC_Out")
+
+  val reducerJobTimeAcc = sc.longAccumulator("Rya_ReducerJob_Total")
+  val reducerInAcc = sc.longAccumulator("Rya_ReducerJob_In")
+  val reducerOutAcc = sc.longAccumulator("Rya_ReducerJob_Out")
 }
 
 object RyaJobs {
@@ -110,6 +126,12 @@ object RyaJobs {
     val tmpSparkCores = sys.props.getOrElse("SPARK_CORES", "4")
 
     // [Spark: Initialize Spark Context]
+    // SPARK_COMPRESSION: "false" (the default here) disables every Spark payload compressor.
+    // See the block in the SparkConf below for why an oblivious protocol cannot leave them on.
+    val sparkCompression: String = {
+      val v = sys.props.getOrElse("SPARK_COMPRESSION", "false")
+      if (v == null || v.trim.isEmpty) "false" else v.trim.toLowerCase
+    }
     val sparkConf = new SparkConf()
       .setAppName(s"Weave-Jobs-$tmpJobType-Workers-$numWorkers")
       .setMaster(s"local[$tmpSparkCores]")
@@ -130,6 +152,18 @@ object RyaJobs {
       // Ensures that when RDDs spill to disk (e.g., MEMORY_AND_DISK_SER), data written to the host file system is AES-encrypted. 
       .set("spark.io.encryption.enabled", "true")
       .set("spark.io.encryption.keySizeBits", "128") // 128-bit AES
+      // 3. Payload compression (spark.shuffle.compress, spark.shuffle.spill.compress, spark.broadcast.compress and spark.rdd.compress) -- DISABLED.
+      // Spark compresses a block BEFORE encrypting it, so the ciphertext LENGTH  is not oblivious and depends on key distribution.
+      // We therefore keep compression OFF.
+      .set("spark.shuffle.compress", sparkCompression)
+      .set("spark.shuffle.spill.compress", sparkCompression)
+      .set("spark.broadcast.compress", sparkCompression)
+      .set("spark.rdd.compress", sparkCompression)
+      // Speculation relaunches a task that is running slowly, the duplicate REFETCHES the same shuffle partition.
+      // Dynamic allocation adds and removes executors according to the pending task queue, so the traffic matrix changes between runs and 
+      // repeated measurements stop being comparable. A site-wide spark-defaults.conf on a real cluster often overrides them.
+      .set("spark.speculation", "false")
+      .set("spark.dynamicAllocation.enabled", "false")
       .registerKryoClasses(Array(classOf[Array[Int]], classOf[Array[Array[String]]], classOf[Array[(Int, Int)]]))
       
 
@@ -236,10 +270,8 @@ object RyaJobs {
 
           // Using Arrays to collect metrics for averaging later
           // Record CPU time
-          val ohistCpuList = new Array[Double](measuredReps)
-          val oallocCpuList = new Array[Double](measuredReps)
-          val ryaCpuList = new Array[Double](measuredReps)
-          val reducerCpuList = new Array[Double](measuredReps)
+          val phasesList = new Array[Seq[PhaseTime]](measuredReps)
+          val reducerPhaseList = new Array[PhaseTime](measuredReps)
           val totalWallClockList = new Array[Double](measuredReps)
           // Record Hardware time
           val hwGCTimeList = new Array[Double](measuredReps)
@@ -299,8 +331,12 @@ object RyaJobs {
             // If checkCorrectness is enabled, we collect the Int Keys to the Driver for further checkCorrectness.
             var inKeys: Array[Int] = null
             var globalKeys: Array[Int] = null
+            // Only the per-key jobs need the input VALUES; collecting them for every job would
+            // double the driver-side memory of a correctness run for no benefit.
+            var inRecords: Array[Array[String]] = null
             if (config.checkCorrectness) {
                 inKeys = recordsRDD.map(_._1).collect()
+                if (config.jobType.toLowerCase == "median") inRecords = recordsRDD.map(_._2).collect()
                 // Only used for checkCorrectness, thus not violate obliviousness
                 globalKeys = inKeys.distinct.sorted
             }
@@ -420,8 +456,9 @@ object RyaJobs {
               // Check Correctness for Reducer Job
               println(s"\n[Check Correctness 2] Checking Reducer Job Result ...")
               val startCheckCorrectnessSec2 = System.nanoTime()
-              JobsCheckCorrectness.runCheckCorrectness(config.jobType, jobResultRDD, finalCollectedData, inKeys)
+              JobsCheckCorrectness.runCheckCorrectness(config.jobType, jobResultRDD, finalCollectedData, inKeys, inRecords)
               inKeys = null
+              inRecords = null
               println(f"      Finish in ${(System.nanoTime() - startCheckCorrectnessSec2)/1e9}%.4f s.")
             }
             
@@ -438,10 +475,15 @@ object RyaJobs {
             // Step 4: Performance Metrics Timing
             // ===============================================================================================
             // Calculate CPU Time
-            val ohistCpu = (metrics.ohistTimeAcc.value.toDouble / config.numWeavers) / 1e9
-            val oallocCpu = (metrics.oallocTimeAcc.value.toDouble / config.numWeavers) / 1e9
-            val ryaCpu = ohistCpu + oallocCpu
-            val reducerCpu = (metrics.reducerJobTimeAcc.value.toDouble / config.numReducers) / 1e9
+            val w = config.numWeavers.toDouble
+            val r = config.numReducers.toDouble
+            def phase(name: String, totalAcc: Long, inAcc: Long, outAcc: Long, nodes: Double) =
+              PhaseTime(name, inAcc / nodes / 1e9, (totalAcc - inAcc - outAcc) / nodes / 1e9, outAcc / nodes / 1e9)
+            val phases = Seq(
+              phase("OHIST",  metrics.ohistTimeAcc.value,  metrics.ohistInAcc.value,  metrics.ohistOutAcc.value,  w),
+              phase("OALLOC", metrics.oallocTimeAcc.value, metrics.oallocInAcc.value, metrics.oallocOutAcc.value, w))
+            val reducerPhase =
+              phase("REDUCER", metrics.reducerJobTimeAcc.value, metrics.reducerInAcc.value, metrics.reducerOutAcc.value, r)
             val totalSec = totalWallClock / 1e9
             // Calculate Hardware Time
             val hwGCSec   = hwListener.totalGCTime / 1000.0
@@ -459,8 +501,8 @@ object RyaJobs {
             if (!isWarmup) {
               val idx = rep - 1 - warmupReps
               // CPU Time
-              ohistCpuList(idx) = ohistCpu; oallocCpuList(idx) = oallocCpu; ryaCpuList(idx) = ryaCpu
-              reducerCpuList(idx) = reducerCpu; totalWallClockList(idx) = totalSec
+              phasesList(idx) = phases; reducerPhaseList(idx) = reducerPhase
+              totalWallClockList(idx) = totalSec
               // Hardware Time
               hwGCTimeList(idx) = hwGCSec; hwShuffleReadList(idx) = hwReadMB; hwShuffleWriteList(idx) = hwWriteMB
               hwFetchWaitList(idx) = hwFetchSec; hwWriteTimeList(idx) = hwWriteTimeSec
@@ -468,10 +510,10 @@ object RyaJobs {
             }
 
             // Print and Save single repetition metrics
-            PrintResult.printMetrics(repStr, ohistCpu, oallocCpu, ryaCpu, reducerCpu, totalSec, 
+            PrintResult.printMetrics(repStr, phases, reducerPhase, totalSec, 
                                      hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec, 
                                      hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
-            SaveResult.saveMetricsCsv(config, currentFileName, repStr, ohistCpu, oallocCpu, ryaCpu, reducerCpu, totalSec, 
+            SaveResult.saveMetricsCsv(config, currentFileName, repStr, phases, reducerPhase, totalSec, 
                                       hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec,
                                       hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
             
@@ -504,10 +546,8 @@ object RyaJobs {
             else totalWallClockList.zipWithIndex.sortBy(_._1).apply((n - 1) / 2)._2
           }
           // CPU Time
-          val medianOHistCpu = ohistCpuList(medianIdx)
-          val medianOAllocCpu = oallocCpuList(medianIdx)
-          val medianRyaCpu = ryaCpuList(medianIdx)
-          val medianReducerCpu = reducerCpuList(medianIdx)
+          val medianPhases = phasesList(medianIdx)
+          val medianReducerPhase = reducerPhaseList(medianIdx)
           val medianTotalWallClock = totalWallClockList(medianIdx)
           // Hardware Time
           val medHwGC = hwGCTimeList(medianIdx)
@@ -521,8 +561,8 @@ object RyaJobs {
 
           // Print and Save Median metrics
           val dummyConfig = RyaConfig.load(100, 10, isPrint = false)
-          PrintResult.printMedianMetrics(dummyConfig, measuredReps, medianOHistCpu, medianOAllocCpu, medianRyaCpu, medianReducerCpu, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
-          SaveResult.saveMetricsCsv(dummyConfig, currentFileName, "Median", medianOHistCpu, medianOAllocCpu, medianRyaCpu, medianReducerCpu, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
+          PrintResult.printMedianMetrics(dummyConfig, measuredReps, medianPhases, medianReducerPhase, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
+          SaveResult.saveMetricsCsv(dummyConfig, currentFileName, "Median", medianPhases, medianReducerPhase, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
         
         } // End of outer numWorkers loop
       } // End of ReducerJobs loop

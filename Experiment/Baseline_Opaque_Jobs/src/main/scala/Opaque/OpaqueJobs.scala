@@ -46,15 +46,20 @@ class HardwareListener extends SparkListener {
 }
 
 // Manage time accumulators for Opaque performance tracking.
-// Opaque's protocol is a single primitive - the column sort of Sec. 5.1.2 - so the protocol CPU is
-// split along that algorithm's own seam instead of Weave's HIST / ALLOC seam:
-//   sortTimeAcc    : the 4 per-column sorts, steps 1, 3, 5, 7 (Sec. 5.1.1 intra-machine sorting)
-//   shuffleTimeAcc : the local scatter/gather CPU of the padding step and of the 4 deterministic
-//                    shuffles, steps 0, 2, 4, 6, 8
 class OpaqueMetrics()(implicit sc: SparkContext) extends Serializable {
-  val sortTimeAcc = sc.longAccumulator("Opaque_ColumnSort_Sort_Time")
-  val shuffleTimeAcc = sc.longAccumulator("Opaque_ColumnSort_Shuffle_Time")
-  val reducerJobTimeAcc = sc.longAccumulator("Opaque_ReducerJob_Time")
+  // Column sort is measured as the three parts every baseline reports:
+  //   consume shuffle input : rebuilding a destination column from the shuffle reader
+  //   CPU                   : the four intra-machine sorts of Sec. 5.1.1 (steps 1,3,5,7)
+  //   output build          : constructing the routing tuples the shuffle writer consumes
+  // Opaque performs these five times (one layout round plus the four column-sort rounds), which is
+  // why its in/out columns are large while its CPU column is only the sorts.
+  val sortTimeAcc = sc.longAccumulator("Opaque_ColumnSort_CPU")
+  val shuffleInAcc = sc.longAccumulator("Opaque_ColumnSort_In")
+  val shuffleOutAcc = sc.longAccumulator("Opaque_ColumnSort_Out")
+
+  val reducerJobTimeAcc = sc.longAccumulator("Opaque_ReducerJob_Total")
+  val reducerInAcc = sc.longAccumulator("Opaque_ReducerJob_In")
+  val reducerOutAcc = sc.longAccumulator("Opaque_ReducerJob_Out")
 }
 
 object OpaqueJobs {
@@ -88,6 +93,12 @@ object OpaqueJobs {
     val tmpSparkCores = sys.props.getOrElse("SPARK_CORES", "4")
 
     // [Spark: Initialize Spark Context]
+    // SPARK_COMPRESSION: "false" (the default here) disables every Spark payload compressor.
+    // See the block in the SparkConf below for why an oblivious protocol cannot leave them on.
+    val sparkCompression: String = {
+      val v = sys.props.getOrElse("SPARK_COMPRESSION", "false")
+      if (v == null || v.trim.isEmpty) "false" else v.trim.toLowerCase
+    }
     val sparkConf = new SparkConf()
       .setAppName(s"Opaque-Jobs-$tmpJobType-Workers-$numWorkers")
       .setMaster(s"local[$tmpSparkCores]")
@@ -108,6 +119,18 @@ object OpaqueJobs {
       // Ensures that when RDDs spill to disk (e.g., MEMORY_AND_DISK_SER), data written to the host file system is AES-encrypted. 
       .set("spark.io.encryption.enabled", "true")
       .set("spark.io.encryption.keySizeBits", "128") // 128-bit AES
+      // 3. Payload compression (spark.shuffle.compress, spark.shuffle.spill.compress, spark.broadcast.compress and spark.rdd.compress) -- DISABLED.
+      // Spark compresses a block BEFORE encrypting it, so the ciphertext LENGTH  is not oblivious and depends on key distribution.
+      // We therefore keep compression OFF.
+      .set("spark.shuffle.compress", sparkCompression)
+      .set("spark.shuffle.spill.compress", sparkCompression)
+      .set("spark.broadcast.compress", sparkCompression)
+      .set("spark.rdd.compress", sparkCompression)
+      // Speculation relaunches a task that is running slowly, the duplicate REFETCHES the same shuffle partition.
+      // Dynamic allocation adds and removes executors according to the pending task queue, so the traffic matrix changes between runs and 
+      // repeated measurements stop being comparable. A site-wide spark-defaults.conf on a real cluster often overrides them.
+      .set("spark.speculation", "false")
+      .set("spark.dynamicAllocation.enabled", "false")
       .registerKryoClasses(Array(classOf[Array[Int]], classOf[Array[Array[String]]], classOf[Array[(Int, Int)]]))
       
 
@@ -210,10 +233,8 @@ object OpaqueJobs {
 
           // Using Arrays to collect metrics for averaging later
           // Record CPU time
-          val sortCpuList = new Array[Double](measuredReps)
-          val shuffleCpuList = new Array[Double](measuredReps)
-          val opaqueCpuList = new Array[Double](measuredReps)
-          val reducerCpuList = new Array[Double](measuredReps)
+          val phasesList = new Array[Seq[PhaseTime]](measuredReps)
+          val reducerPhaseList = new Array[PhaseTime](measuredReps)
           val totalWallClockList = new Array[Double](measuredReps)
           // Record Hardware time
           val hwGCTimeList = new Array[Double](measuredReps)
@@ -304,9 +325,7 @@ object OpaqueJobs {
             println(s"\n[Step 1] Executing OPAQUE Protocol ...")
             
             // Note: finalReducerRDD_Raw contains Tuple: (ReducerID, (Key, RecordArray))
-            // `layout` is the public column sort geometry (s, r, N). It replaces Weave's global
-            // histogram as the only piece of protocol state the reducer jobs need, because Opaque
-            // never builds a histogram.
+            // `layout` is the public column sort geometry (s, r, N).
             var (finalReducerRDD_Raw, layout) = OpaqueProtocol.runOpaque(recordsRDD, config, numFields, nGlobalTotal, metrics)
             // By extracting only the .values, we transform the structure to RDD[(Int, Array[String])]: (Key, RecordArray)
             var finalReducerRDD = finalReducerRDD_Raw.values
@@ -327,9 +346,9 @@ object OpaqueJobs {
             // ===============================================================================================
             println(s"\n[Step 2] Executing Reducer-Side Job: ${config.jobType} ...")
             
-            val resTuple = JobsFunctions.runReducerJob(
+            val resTuple = OpaqueJobsFunctions.runReducerJob(
               config.jobType, finalReducerRDD, metrics, config.numReducers,
-              nGlobalTotal, layout, config.docIDColumnIndex, numFields
+              nGlobalTotal, layout, numFields
             )
             jobResultRDD = resTuple._1
             finalCollectedData = resTuple._2
@@ -388,7 +407,7 @@ object OpaqueJobs {
               // Check Correctness for Reducer Job
               println(s"\n[Check Correctness 2] Checking Reducer Job Result ...")
               val startCheckCorrectnessSec2 = System.nanoTime()
-              JobsCheckCorrectness.runCheckCorrectness(config.jobType, jobResultRDD, finalCollectedData, inKeys)
+              OpaqueJobsCheckCorrectness.runCheckCorrectness(config.jobType, jobResultRDD, finalCollectedData, inKeys)
               inKeys = null
               println(f"      Finish in ${(System.nanoTime() - startCheckCorrectnessSec2)/1e9}%.4f s.")
             }
@@ -406,10 +425,14 @@ object OpaqueJobs {
             // Step 4: Performance Metrics Timing
             // ===============================================================================================
             // Calculate CPU Time
-            val sortCpu = (metrics.sortTimeAcc.value.toDouble / config.numReducers) / 1e9
-            val shuffleCpu = (metrics.shuffleTimeAcc.value.toDouble / config.numReducers) / 1e9
-            val opaqueCpu = sortCpu + shuffleCpu
-            val reducerCpu = (metrics.reducerJobTimeAcc.value.toDouble / config.numReducers) / 1e9
+            def phase(name: String, totalAcc: Long, inAcc: Long, outAcc: Long, nodes: Double) =
+              PhaseTime(name, inAcc / nodes / 1e9, (totalAcc - inAcc - outAcc) / nodes / 1e9, outAcc / nodes / 1e9)
+            // COLUMNSORT's CPU column is the four intra-machine sorts; its in/out columns are the
+            // five rounds of destination rebuild and routing-tuple construction.
+            val r0 = config.numReducers.toDouble
+            val phases = Seq(PhaseTime("COLSORT",
+              metrics.shuffleInAcc.value / r0 / 1e9, metrics.sortTimeAcc.value / r0 / 1e9, metrics.shuffleOutAcc.value / r0 / 1e9))
+            val reducerPhase = phase("REDUCER", metrics.reducerJobTimeAcc.value, metrics.reducerInAcc.value, metrics.reducerOutAcc.value, r0)
             val totalSec = totalWallClock / 1e9
             // Calculate Hardware Time
             val hwGCSec   = hwListener.totalGCTime / 1000.0
@@ -427,8 +450,8 @@ object OpaqueJobs {
             if (!isWarmup) {
               val idx = rep - 1 - warmupReps
               // CPU Time
-              sortCpuList(idx) = sortCpu; shuffleCpuList(idx) = shuffleCpu; opaqueCpuList(idx) = opaqueCpu
-              reducerCpuList(idx) = reducerCpu; totalWallClockList(idx) = totalSec
+              phasesList(idx) = phases; reducerPhaseList(idx) = reducerPhase
+              totalWallClockList(idx) = totalSec
               // Hardware Time
               hwGCTimeList(idx) = hwGCSec; hwShuffleReadList(idx) = hwReadMB; hwShuffleWriteList(idx) = hwWriteMB
               hwFetchWaitList(idx) = hwFetchSec; hwWriteTimeList(idx) = hwWriteTimeSec
@@ -436,11 +459,11 @@ object OpaqueJobs {
             }
 
             // Print and Save single repetition metrics
-            OpaquePrintResult.printMetrics(repStr, sortCpu, shuffleCpu, opaqueCpu, reducerCpu, totalSec,
+            OpaquePrintResult.printMetrics(repStr, phases, reducerPhase, totalSec,
                                            hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec,
                                            hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
             OpaqueSaveResult.saveMetricsCsv(config, currentFileName, repStr, layout,
-                                            sortCpu, shuffleCpu, opaqueCpu, reducerCpu, totalSec,
+                                            phases, reducerPhase, totalSec,
                                             hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec,
                                             hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
             
@@ -472,10 +495,8 @@ object OpaqueJobs {
             else totalWallClockList.zipWithIndex.sortBy(_._1).apply((n - 1) / 2)._2
           }
           // CPU Time
-          val medianSortCpu = sortCpuList(medianIdx)
-          val medianShuffleCpu = shuffleCpuList(medianIdx)
-          val medianOpaqueCpu = opaqueCpuList(medianIdx)
-          val medianReducerCpu = reducerCpuList(medianIdx)
+          val medianPhases = phasesList(medianIdx)
+          val medianReducerPhase = reducerPhaseList(medianIdx)
           val medianTotalWallClock = totalWallClockList(medianIdx)
           // Hardware Time
           val medHwGC = hwGCTimeList(medianIdx)
@@ -492,8 +513,8 @@ object OpaqueJobs {
           // The layout is a pure function of (N, s), so it is identical across the repetitions of
           // this cell and can be recomputed here for reporting.
           val medianLayout = COLUMNSORT.layoutFor(lastNGlobalTotal, dummyConfig.numReducers)
-          OpaquePrintResult.printMedianMetrics(dummyConfig, measuredReps, medianLayout, medianSortCpu, medianShuffleCpu, medianOpaqueCpu, medianReducerCpu, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
-          OpaqueSaveResult.saveMetricsCsv(dummyConfig, currentFileName, "Median", medianLayout, medianSortCpu, medianShuffleCpu, medianOpaqueCpu, medianReducerCpu, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
+          OpaquePrintResult.printMedianMetrics(dummyConfig, measuredReps, medianPhases, medianReducerPhase, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
+          OpaqueSaveResult.saveMetricsCsv(dummyConfig, currentFileName, "Median", medianLayout, medianPhases, medianReducerPhase, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
           
         } // End of outer numWorkers loop
       } // End of ReducerJobs loop

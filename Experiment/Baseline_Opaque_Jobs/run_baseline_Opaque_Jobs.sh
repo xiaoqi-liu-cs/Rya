@@ -36,60 +36,47 @@ export SPARK_LOCAL_IP="127.0.0.1" # Resolve Loopback IP Warning
 # --------------------------------------------------------
 
 # ------------------ [Configure Opaque] ------------------
-# Opaque (NSDI'17) has NO tunable protocol parameter.
-#   - no ALPHA : column sort's partition balance (Sec. 5.1.2) equalises the traffic structurally,
-#                so there is no capacity threshold and no data-dependent dummy injection.
-#   - no BETA  : Opaque never builds a histogram, so there is nothing to sample.
-#   - no DELTA : nothing to compensate for.
+# Opaque (NSDI'17)
 # The whole layout follows from N and the worker count: r = the smallest multiple of lcm(s,2) that
 # is >= ceil(N/s) and >= 2(s-1)^2, and the padding is exactly s*r - N dummies.
-# The oblivious memory (Sec. 3.2) is configured below; it does change the algorithm when
-# OPAQUE_LOCAL_SORT=IntraSort, and is otherwise only recorded.
-# --- Opaque Sec. 5.1.1: intra-machine sorting -----------------------------------------------
-# OPAQUE_LOCAL_SORT picks the branch. Both Opaque names are the paper's own words:
-#   QuickSortWhole - Sec. 5.1.1 first branch, "sort using quicksort". One column is assumed to
-#                    fit in the OM. Default, cheapest, most favourable to Opaque.
-#   IntraSort      - Sec. 5.1.1 second branch, "a sorting network called bitonic sort over the
-#                    blocks". Cut the column into OM-sized blocks, quicksort each, then merge
-#                    them through a bitonic network. Driven by OM_SIZE_MB below.
-#   OsortWhole     - NOT Opaque. Rya's element-level bitonic sort. Ablation only; it overstates
-#                    Opaque's cost, so do not use it for a headline number.
-export OPAQUE_LOCAL_SORT="QuickSortWhole"
+# The oblivious memory (Sec. 3.2) is configured below, it change the algorithm when OPAQUE_LOCAL_SORT=IntraSort.
+#
+# OPAQUE_LOCAL_SORT picks the method for ColumnSort:
+#   QuickSortWhole - Sec. 5.1.1, "sort using quickSort". One column is assumed to fit in the OM. Default, cheapest, most favourable to Opaque.
+#   IntraSort      - Sec. 5.1.1, "bitonicSort over the quickSort blocks". Cut the column into OM-sized blocks, quicksort each, then merge
+#                    them through a bitonic network. Driven by OM_SIZE_RECORDS below.
+#   OsortWhole     - Use bitonicSort for the whole column, realize the data-oblivious without OM.
+# 
+# Notice: QuickSortWhole/IntraSort are secure with the hardware OM mentioned in the Opaque paper,
+# Without the hardware OM, QuickSortWhole/IntraSort are insecure, use OsortWhole instead!
+export OPAQUE_LOCAL_SORT="IntraSort"
 
-# OM_SIZE_MB is the size of the oblivious memory (Opaque Sec. 3.2). It is the ONE size that
-# matters; 0 means the OM is assumed to hold a whole column, which makes "IntraSort" behave like
-# "QuickSortWhole". A comparator holds TWO blocks at once, so one block is OM_SIZE_MB / 2.
-export OM_SIZE_MB="0"
+# OM_SIZE_RECORDS is the size of the oblivious memory (Opaque Sec. 3.2), counted in RECORDS.
+#   0  = the OM holds a whole column, so "IntraSort" behaves exactly like "QuickSortWhole".
+#   n  = a comparator holds TWO blocks at once (Sec. 5.1.1), so one block is n / 2 records.
+# To reproduce Opaque's own Fig. 10b optimum (a 40 MB block, i.e. an 80 MB OM), divide by the
+# NY_Taxi record size: at ~128 B/record that is OM_SIZE_RECORDS = 80*1048576/128 = 655,360.
+# Recommend: 2^19 = 524288
+export OM_SIZE_RECORDS="524288"
 
-# OM_RECORD_BYTES is NOT a second size. It is the accounting rate used to convert an OM size in
-# MB into a number of records, stated explicitly so that a reported OM size means the same thing
-# across runs.  records per block = OM_SIZE_MB * 1MB / (2 * OM_RECORD_BYTES)
-export OM_RECORD_BYTES="128"
-
-# SORT_BLOCK_KB optionally overrides the derived block size directly, in KB. This is the quantity
-# Opaque's own Fig. 10b sweeps ("Oblivious sort block size"). Leave at 0 to derive it from
-# OM_SIZE_MB, which is the physically meaningful thing to set.
-# NOTE: deliberately NOT named BITONIC_BLOCK_KB - that property already exists in this project,
-# where it is the CACHE-BLOCKING STRIDE of Rya's BitonicSort_Record that PageRank's join uses.
-export SORT_BLOCK_KB="0"
-export GLOBAL_SEED="42" # Random Seed
+# Cache-blocking budget for ONE bitonic block, in KB (0 disables), only read when OPAQUE_LOCAL_SORT="OsortWhole"。
+export BITONIC_BLOCK_KB="256"
 # --------------------------------------------------------
 
 # ------------ [Configure Reducer-side Job] --------------
 # The specific Reducer-side Job to run.
 # Options: "histogram", "globalsort", "pagerank".  
 # Set REDUCER_JOB="" to skip the Reducer-Side Job, only do Opaque Shuffle
-# Opaque does not support Non-Associative jobs (like InvertedIndex & Median) since the same keys will be split to different workers.
+# Opaque does not support Non-Associative jobs (like Median & InvertedIndex) since the same keys will be split to different workers.
 #export REDUCER_JOBS=",histogram,globalsort,pagerank" # Can choose multiple REDUCER_JOB to run step by step.
-export REDUCER_JOBS=""
-
-# Word is automatically set to Key!
-# Specify which column do you want to consider as docID when processing invertedIndex Job.
-# Must be an integer, the index of the column you want.
-export DOC_ID_COLUMN_INDEX="1" # Only for REDUCER_JOB="invertedindex"
+export REDUCER_JOBS=",globalsort"
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------
+# Spark switches its payload compressors on by default (spark.shuffle.compress, spark.shuffle.spill.compress and spark.broadcast.compress), 
+# and it compresses a block BEFORE encrypting it, so the ciphertext LENGTH  is not oblivious and depends on key distribution.
+# We therefore keep compression OFF.
+export SPARK_COMPRESSION="false"   # "true" restores Spark default compression.
 # Better to set these 3 to be "false" to avoid ".persist(StorageLevel.MEMORY_AND_DISK_SER)" when doing performence comparison
 export STORE_IN_CACHE="false"      # Set to "true" trigger the ".persist(StorageLevel.MEMORY_AND_DISK_SER)" and store the result for futher use.
 # The "STORE_IN_CACHE" will automatically set to be "true" when any of the following 2 is "true".
@@ -157,7 +144,21 @@ echo "===================================================================="
 # Make sure these working directory exist for SGX mount.
 mkdir -p "$PWD/Reducer_Results"
 mkdir -p "$PWD/result_plot"
-mkdir -p "$PWD/spark_tmp"
+# spark.local.dir is where Spark writes every shuffle block. It has to live on a LOCAL Linux
+# filesystem. Under WSL2 a $PWD beneath /mnt/ is a 9p passthrough to the Windows filesystem, and
+# Spark's shuffle is a many-small-writes workload, which is the worst case for 9p.
+# The default stays $PWD/spark_tmp because the Gramine manifest mounts that directory into the
+# enclave for the SGX run. Only a $PWD under /mnt/ is redirected, and SPARK_TMP_DIR overrides both.
+if [ -z "${SPARK_TMP_DIR:-}" ]; then
+  case "$PWD" in
+    /mnt/*) SPARK_TMP_DIR="/tmp/spark_tmp_$(id -u)"
+            echo "[!] \$PWD is on a /mnt passthrough (9p). Using $SPARK_TMP_DIR for spark.local.dir;"
+            echo "    set SPARK_TMP_DIR yourself to override." ;;
+    *)      SPARK_TMP_DIR="$PWD/spark_tmp" ;;
+  esac
+fi
+export SPARK_TMP_DIR
+mkdir -p "$SPARK_TMP_DIR"
 
 # ===================================================================
 # Start Running Experiment
@@ -167,7 +168,10 @@ echo "1. Building the Fat Jar (via sbt-assembly)..."
 JAR_PATH="target/scala-2.12/OpaqueJobs.jar" # Note: Jar name relies on build.sbt settings
 if [ "$RE_BUILD" == "true" ]; then
     echo "[RE_BUILD] Rebuilding Scala Fat Jar..."
-    sbt -batch clean 'set assembly / mainClass := Some("Opaque.OpaqueJobs")' assembly
+    sbt -batch clean 'set assembly / mainClass := Some("Opaque.OpaqueJobs")' assembly < /dev/null
+    # stdin redirected: sbt puts the terminal into raw/non-blocking mode and does not
+    # always restore it, which can make the shell's own read of this script fail with
+    # "error reading input file: No data available" on the next line.
 else
     echo "[RE_BUILD=false] Skip rebuilding existing jar."
 fi
@@ -231,22 +235,20 @@ $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     --add-opens=java.base/java.util=ALL-UNNAMED \
     --add-opens=java.base/java.lang=ALL-UNNAMED \
     -Dlog4j.configuration="file:$PWD/spark-log4j.properties" \
-    -Dspark.local.dir="$PWD/spark_tmp" \
+    -Dspark.local.dir="$SPARK_TMP_DIR" \
     -DINPUT_DIRECTORY="$INPUT_DIRECTORY" \
     -DINPUT_FILES="$INPUT_FILES" \
     -DKEY_COLUMN_NAMES="$KEY_COLUMN_NAMES" \
     -DNUM_WORKERS="$NUM_WORKERS" \
     -DOPAQUE_LOCAL_SORT="$OPAQUE_LOCAL_SORT" \
-    -DOM_SIZE_MB="$OM_SIZE_MB" \
-    -DOM_RECORD_BYTES="$OM_RECORD_BYTES" \
-    -DSORT_BLOCK_KB="$SORT_BLOCK_KB" \
-    -DGLOBAL_SEED="$GLOBAL_SEED" \
+    -DOM_SIZE_RECORDS="$OM_SIZE_RECORDS" \
+    -DBITONIC_BLOCK_KB="$BITONIC_BLOCK_KB" \
+    -DSPARK_COMPRESSION="$SPARK_COMPRESSION" \
     -DSTORE_IN_CACHE="$STORE_IN_CACHE" \
     -DCHECK_CORRECTNESS="$CHECK_CORRECTNESS" \
     -DSAVE_RESULT="$SAVE_RESULT" \
     -DREPETITIONS="$REPETITIONS" \
     -DSLEEPING_TIME="$SLEEPING_TIME" \
     -DREDUCER_JOBS="$REDUCER_JOBS" \
-    -DDOC_ID_COLUMN_INDEX="$DOC_ID_COLUMN_INDEX" \
     -jar "$JAR_PATH"
 

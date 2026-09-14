@@ -15,45 +15,11 @@ package Opaque
  *    loads two blocks into the enclave, decrypts, merges, and re-encrypts the blocks. The merge
  *    operation only requires a single scan over the blocks."
  *
- * WHY THE ALGORITHM IS SHAPED THIS WAY
- *   Inside the OM, access patterns are hidden by the platform, so any algorithm is safe there and
- *   Opaque simply uses the fastest comparison sort: quicksort, with no obliviousness tax at all.
- *   Outside the OM, access patterns are visible, so what must be data-independent is the SEQUENCE OF
- *   BLOCK LOADS AND STORES. A sorting network has exactly that property: which two blocks meet at
- *   each step is fixed by the network topology and never by the data. Bitonic is the standard
- *   practical choice. Each comparator then merges its two blocks with a single linear scan; the
- *   comparisons inside that merge ARE data-dependent, but they happen inside the OM where they
- *   cannot be observed. Cost is n * log2(k) * (log2(k) + 1) / 2 versus n * log2(n)^2 for an
- *   element-level oblivious sort, so the OM buys a factor of (log n / log k)^2.
- *
- * Modes, selected with -DOPAQUE_LOCAL_SORT. The two Opaque modes are named after the paper's own
- * words: Sec. 5.1.1 says "sort using quicksort" for the first branch and "a sorting network called
- * bitonic sort over the blocks" for the second.
- *
- *   "QuickSortWhole"  Sec. 5.1.1 first branch. The column fits in the OM, so a single quicksort suffices
- *                and memory obliviousness is delegated entirely to the OM. Cheapest, and the most
- *                favourable reading of the paper. This is the default.
- *
- *   "IntraSort"       Sec. 5.1.1 second branch. The column is cut into OM-sized blocks, each block is
- *                quicksorted, and a bitonic network is run over the blocks. Driven by OM_SIZE_MB
- *                (Sec. 3.2), optionally overridden by SORT_BLOCK_KB. With one block this degenerates
- *                exactly to "quicksort"; as the OM shrinks the block count grows and the cost
- *                approaches that of a full oblivious sorting network. The OM size is therefore the
- *                single knob that spans Opaque's whole memory model, and it is the paper's own
- *                parameter (Sec. 3.2: the OM "can range from a few kilobytes ... to as large as the
- *                entire EPC").
- *
- *   "OsortWhole"      NOT OPAQUE. Rya's element-level bitonic OSORT_Record. Provided only because it was
- *                explicitly requested for an ablation. Opaque never performs an element-level
- *                oblivious sorting network for intra-machine sorting; attributing one to it
- *                overstates its cost, so this mode must not produce a headline Opaque number. Use
- *                "IntraSort" with a small OM instead: it reaches the same cost profile while remaining
- *                the algorithm the paper actually specifies.
- *
- * The legacy spellings "quicksort", "bitonic"/"blockbitonic" and "osort"/"rya-osort" stay accepted.
- *
- * Contract: `sort` orders `meta` ascending as signed longs and permutes `records` to match, both in
- * place. The caller restamps meta's slot field afterwards.
+ * Modes, selected with -DOPAQUE_LOCAL_SORT. 
+ *   QuickSortWhole - Sec. 5.1.1, "sort using quickSort". One column is assumed to fit in the OM. Default, cheapest, most favourable to Opaque.
+ *   IntraSort      - Sec. 5.1.1, "bitonicSort over the quickSort blocks". Cut the column into OM-sized blocks, quicksort each, then merge
+ *                    them through a bitonic network. Driven by OM_SIZE_RECORDS below.
+ *   OsortWhole     - Use bitonicSort for the whole column, realize the data-oblivious without OM.
  *
  * Record encoding is COLUMNSORT's: meta = (key.toLong << 32) | slot, with slot in [0, n).
  */
@@ -80,54 +46,20 @@ object INTRASORT {
     try sys.props.getOrElse(name, default.toString).toInt catch { case _: NumberFormatException => default }
 
   /**
-   * OM_SIZE_MB: the size of the oblivious memory, Opaque Sec. 3.2 ("we introduce a variable
-   * specifying the size of the oblivious memory"). 0 means the OM is assumed to hold a whole column,
-   * which selects the "quicksort" behaviour even under mode "bitonic".
+   * OM_SIZE_RECORDS: the size of the oblivious memory (Opaque Sec. 3.2, "we introduce a variable
+   * specifying the size of the oblivious memory"), expressed as the NUMBER OF RECORDS it holds.
+   *   0  = the OM holds a whole column, so IntraSort degenerates to QuickSortWhole.
+   *   n  = a comparator holds two blocks at once, so one block is n / 2 records.
+   * To reproduce a byte-denominated setting, divide once by hand. Opaque's Fig. 10b measures its
+   * optimum at a 40 MB block, i.e. an 80 MB OM, i.e. OM_SIZE_RECORDS = 80 * 1048576 / bytesPerRecord.
    */
-  def omSizeMB: Int = intProp("OM_SIZE_MB", 0)
+  def omSizeRecords: Int = math.max(0, intProp("OM_SIZE_RECORDS", 0))
 
   /**
-   * OM_RECORD_BYTES: how many bytes ONE in-flight record is charged against the OM. This is only an
-   * accounting rate - it converts an OM size in MB into a number of records - not a second size.
-   * It is stated explicitly rather than measured so that a reported OM size means the same thing
-   * across runs and machines.
+   * Records per block. Sec. 5.1.1: a comparator "loads two blocks into the enclave", so a block is
+   * half the OM. Returns 0 for "unbounded", which selects the single-quicksort path.
    */
-  def omRecordBytes: Int = math.max(1, intProp("OM_RECORD_BYTES", 128))
-
-  /**
-   * SORT_BLOCK_KB: optional direct override of the block size, in KB. Opaque's own evaluation sweeps
-   * this quantity (Fig. 10b, "Oblivious sort block size"). Leave it at 0 to derive the block size
-   * from OM_SIZE_MB, which is the physically meaningful thing to set.
-   *
-   * NOTE ON THE NAME: this is deliberately NOT called BITONIC_BLOCK_KB. That property name is
-   * already taken in this project by BitonicSort_Record, where it means the CACHE-BLOCKING STRIDE of
-   * Rya's element-level bitonic sort - a completely different quantity that PageRank's join depends
-   * on. Reusing the name would silently change PageRank's behaviour whenever this knob was set.
-   */
-  def sortBlockKB: Int = intProp("SORT_BLOCK_KB", 0)
-
-  /**
-   * Records per block.
-   *
-   * A comparator holds TWO blocks in the OM at once (Sec. 5.1.1: "loads two blocks into the
-   * enclave"), so a block may occupy at most half of the OM. Returns 0 for "unbounded", which
-   * selects the single-quicksort path.
-   */
-  def blockRecords: Int = {
-    val rb = omRecordBytes.toLong
-    val fromOM: Long = if (omSizeMB <= 0) 0L else (omSizeMB.toLong * 1048576L) / (2L * rb)
-    val explicit: Long = if (sortBlockKB <= 0) 0L else (sortBlockKB.toLong * 1024L) / rb
-    val chosen = if (explicit > 0L) explicit else fromOM
-    if (chosen <= 0L) 0
-    else if (chosen > Int.MaxValue.toLong) 0
-    else math.max(1L, chosen).toInt
-  }
-
-  /** True when an explicit SORT_BLOCK_KB asks for more than half the declared OM. */
-  def blockExceedsOM: Boolean = {
-    if (sortBlockKB <= 0 || omSizeMB <= 0) false
-    else 2L * sortBlockKB.toLong * 1024L > omSizeMB.toLong * 1048576L
-  }
+  def blockRecords: Int = if (omSizeRecords <= 1) 0 else omSizeRecords / 2
 
   /** Number of blocks the bitonic network will run over, rounded up to a power of two. */
   def blockCount(columnRecords: Int): Int = {
@@ -146,14 +78,11 @@ object INTRASORT {
       val b = blockRecords
       val k = blockCount(columnRecords)
       if (k <= 1)
-        s"IntraSort (OM_SIZE_MB = $omSizeMB holds the whole column, degenerates to a single quicksort)"
+        s"IntraSort (the OM holds all $columnRecords records, degenerates to a single quicksort)"
       else {
         val lg = Integer.numberOfTrailingZeros(k)
         val passes = lg * (lg + 1) / 2
-        val kb = (b.toLong * omRecordBytes.toLong) / 1024L
-        val src = if (sortBlockKB > 0) s"SORT_BLOCK_KB = $sortBlockKB" else s"OM_SIZE_MB = $omSizeMB / 2"
-        val warn = if (blockExceedsOM) "  [WARNING: block exceeds half the declared OM]" else ""
-        s"IntraSort ($src -> $kb KB = $b rec/block, k = $k blocks, $passes merge passes per sort)$warn"
+        s"IntraSort (OM_SIZE_RECORDS = $omSizeRecords -> $b rec/block, k = $k blocks, $passes merge passes per sort)"
       }
     case OSORT_WHOLE => "OsortWhole (Rya element-level bitonic OSORT_Record - NOT Opaque, ablation only)"
     case _ => "QuickSortWhole (Sec. 5.1.1 first branch, column assumed to fit in the OM)"
@@ -162,16 +91,32 @@ object INTRASORT {
   // ===============================================================================================
   // Entry point
   // ===============================================================================================
-  def sort(meta: Array[Long], records: Array[Array[String]]): Unit = mode match {
-    case INTRA_SORT  => blockBitonic(meta, records, blockRecords)
-    case OSORT_WHOLE => osortWhole(meta, records)
-    case _           => quicksortWhole(meta, records)
+  /**
+   * `slotMask` marks the low bits of `meta` that INTRASORT may use as scratch to remember where a
+   * record came from. COLUMNSORT packs (key << 32) | slot and leaves the default. Opaque's join and
+   * aggregation stages sort on a COMPOSITE key -- Sec. 5.2.3 stage 1 carries a dummy bit and a
+   * rank/edge tag that are part of the ORDER -- so they pass a narrower mask, and every bit above
+   * the mask is treated as sort key and preserved.
+   *
+   * `packedNonNegative` says the caller's packed longs are already >= 0. Only the OsortWhole branch
+   * cares: BitonicSort_Record's comparator assumes non-negative keys, and COLUMNSORT's keys include
+   * NEG_INF_KEY, so that branch re-derives the key from the high word and rebuilds the slot -- which
+   * would silently discard a caller's flag bits. A caller that is already non-negative hands its
+   * packed longs to the network untouched and every bit survives.
+   */
+  def sort(meta: Array[Long], records: Array[Array[String]],
+           slotMask: Long = 0xFFFFFFFFL, packedNonNegative: Boolean = false): Unit = mode match {
+    case INTRA_SORT  => blockBitonic(meta, records, blockRecords, slotMask)
+    case OSORT_WHOLE => if (packedNonNegative) OSORT_Record.runOSORT(meta, records)
+                        else osortWhole(meta, records)
+    case _           => quicksortWhole(meta, records, slotMask)
   }
 
   // ===============================================================================================
   // Sec. 5.1.1, first branch: the column fits in the OM, so one quicksort does it.
   // ===============================================================================================
-  private def quicksortWhole(meta: Array[Long], records: Array[Array[String]]): Unit = {
+  private def quicksortWhole(meta: Array[Long], records: Array[Array[String]],
+                             slotMask: Long = 0xFFFFFFFFL): Unit = {
     val n = meta.length
     if (n <= 1) return
     // The slot field still holds each item's pre-sort index, so one gather restores the pairing.
@@ -179,7 +124,7 @@ object INTRASORT {
     val gathered = new Array[Array[String]](n)
     var i = 0
     while (i < n) {
-      gathered(i) = records((meta(i) & 0xFFFFFFFFL).toInt)
+      gathered(i) = records((meta(i) & slotMask).toInt)
       i += 1
     }
     System.arraycopy(gathered, 0, records, 0, n)
@@ -193,15 +138,16 @@ object INTRASORT {
   //   3. run a bitonic sorting network over the blocks, each comparator being a single-scan merge
   //      of two sorted blocks followed by a split back into a low half and a high half.
   // ===============================================================================================
-  private def blockBitonic(meta: Array[Long], records: Array[Array[String]], reqBlock: Int): Unit = {
+  private def blockBitonic(meta: Array[Long], records: Array[Array[String]], reqBlock: Int,
+                           slotMask: Long = 0xFFFFFFFFL): Unit = {
     val n = meta.length
     if (n <= 1) return
-    if (reqBlock <= 0 || reqBlock >= n) { quicksortWhole(meta, records); return }
+    if (reqBlock <= 0 || reqBlock >= n) { quicksortWhole(meta, records, slotMask); return }
 
     // --- geometry -------------------------------------------------------------------------------
     var k = 1
     while (k.toLong * reqBlock.toLong < n.toLong) k <<= 1
-    if (k <= 1) { quicksortWhole(meta, records); return }
+    if (k <= 1) { quicksortWhole(meta, records, slotMask); return }
     val b = (n + k - 1) / k       // records per block, k*b >= n
     val total = k * b
 
@@ -216,7 +162,7 @@ object INTRASORT {
     // Restamp the slot field with the current position so that the per-block gather below is a
     // permutation within the block rather than within the whole column.
     i = 0
-    while (i < total) { m(i) = (m(i) & 0xFFFFFFFF00000000L) | i.toLong; i += 1 }
+    while (i < total) { m(i) = (m(i) & ~slotMask) | i.toLong; i += 1 }
 
     // --- step 1: quicksort each block inside the OM ----------------------------------------------
     val blockBuf = new Array[Array[String]](b)
@@ -226,7 +172,7 @@ object INTRASORT {
       java.util.Arrays.sort(m, lo, lo + b)
       var j = 0
       while (j < b) {
-        blockBuf(j) = r((m(lo + j) & 0xFFFFFFFFL).toInt)
+        blockBuf(j) = r((m(lo + j) & slotMask).toInt)
         j += 1
       }
       System.arraycopy(blockBuf, 0, r, lo, b)
@@ -285,13 +231,7 @@ object INTRASORT {
 
   // ===============================================================================================
   // Ablation mode only, NOT part of Opaque. Delegates to Rya's element-level bitonic sort.
-  //
-  // Rya's BitonicSort_Record derives its compare mask as (metaL - metaI) >> 63, which is only valid
-  // while every packed meta is NON-NEGATIVE - true for Rya, whose keys are non-negative record keys.
-  // COLUMNSORT's encoding is not: step 6 uses Int.MinValue for its -infinity fillers, so the packed
-  // meta goes negative and the subtraction overflows. We therefore re-encode into a non-negative,
-  // order-preserving 63-bit form for the duration of the call and restore afterwards. The slot field
-  // is not needed here because OSORT_Record permutes `records` alongside `meta`.
+  // Use bitonicSort for the whole column, realize the data-oblivious without OM.
   // ===============================================================================================
   private def osortWhole(meta: Array[Long], records: Array[Array[String]]): Unit = {
     val n = meta.length

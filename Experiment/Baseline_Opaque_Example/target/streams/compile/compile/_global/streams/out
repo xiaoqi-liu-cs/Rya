@@ -1,0 +1,19 @@
+[0m[[0m[31merror[0m] [0m[0m/mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Experiment/Baseline_Opaque_Jobs_Example/src/main/scala/Opaque/INTRASORT.scala:156:92: unclosed string literal[0m
+[0m[[0m[31merror[0m] [0m[0m        println(s"        (the OM holds ${2 * reqBlock} records so a block may be $reqBlock, but a bitonic network needs a[0m
+[0m[[0m[31merror[0m] [0m[0m                                                                                           ^[0m
+[0m[[0m[31merror[0m] [0m[0m/mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Experiment/Baseline_Opaque_Jobs_Example/src/main/scala/Opaque/INTRASORT.scala:157:1: unclosed string literal[0m
+[0m[[0m[31merror[0m] [0m[0m" +[0m
+[0m[[0m[31merror[0m] [0m[0m^[0m
+[0m[[0m[31merror[0m] [0m[0m/mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Experiment/Baseline_Opaque_Jobs_Example/src/main/scala/Opaque/INTRASORT.scala:158:114: unclosed string literal[0m
+[0m[[0m[31merror[0m] [0m[0m                s"         POWER-OF-TWO block count: k was rounded up from ${(n + reqBlock - 1) / reqBlock} to $k, and the block is then[0m
+[0m[[0m[31merror[0m] [0m[0m                                                                                                                 ^[0m
+[0m[[0m[31merror[0m] [0m[0m/mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Experiment/Baseline_Opaque_Jobs_Example/src/main/scala/Opaque/INTRASORT.scala:159:1: unclosed string literal[0m
+[0m[[0m[31merror[0m] [0m[0m" +[0m
+[0m[[0m[31merror[0m] [0m[0m^[0m
+[0m[[0m[31merror[0m] [0m[0m/mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Experiment/Baseline_Opaque_Jobs_Example/src/main/scala/Opaque/INTRASORT.scala:160:110: unclosed string literal[0m
+[0m[[0m[31merror[0m] [0m[0m                s"         re-derived as ceil(n/k) = $b. That pads to $total slots instead of ${k * reqBlock}. The requested[0m
+[0m[[0m[31merror[0m] [0m[0m                                                                                                             ^[0m
+[0m[[0m[31merror[0m] [0m[0m/mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Experiment/Baseline_Opaque_Jobs_Example/src/main/scala/Opaque/INTRASORT.scala:161:1: unclosed string literal[0m
+[0m[[0m[31merror[0m] [0m[0m" +[0m
+[0m[[0m[31merror[0m] [0m[0m^[0m
+[0m[[0m[31merror[0m] [0m[0m6 errors found[0m

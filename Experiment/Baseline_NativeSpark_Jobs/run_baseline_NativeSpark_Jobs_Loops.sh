@@ -61,6 +61,10 @@ export DOC_ID_COLUMN_INDEX="1" # Only for REDUCER_JOB="invertedindex"
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------
+# Spark switches its payload compressors on by default (spark.shuffle.compress, spark.shuffle.spill.compress and spark.broadcast.compress), 
+# and it compresses a block BEFORE encrypting it, so the ciphertext LENGTH  is not oblivious and depends on key distribution.
+# We therefore keep compression OFF.
+export SPARK_COMPRESSION="false"   # "true" restores Spark default compression.
 # Better to set these 3 to be "false" to avoid ".persist(StorageLevel.MEMORY_AND_DISK_SER)" when doing performence comparison
 export STORE_IN_CACHE="false"      # Set to "true" trigger the ".persist(StorageLevel.MEMORY_AND_DISK_SER)" and store the result for futher use.
 # The "STORE_IN_CACHE" will automatically set to be "true" when any of the following 2 is "true".
@@ -134,7 +138,21 @@ echo "===================================================================="
 # Make sure these working directory exist for SGX mount.
 mkdir -p "$PWD/Reducer_Results"
 mkdir -p "$PWD/result_plot"
-mkdir -p "$PWD/spark_tmp"
+# spark.local.dir is where Spark writes every shuffle block. It has to live on a LOCAL Linux
+# filesystem. Under WSL2 a $PWD beneath /mnt/ is a 9p passthrough to the Windows filesystem, and
+# Spark's shuffle is a many-small-writes workload, which is the worst case for 9p.
+# The default stays $PWD/spark_tmp because the Gramine manifest mounts that directory into the
+# enclave for the SGX run. Only a $PWD under /mnt/ is redirected, and SPARK_TMP_DIR overrides both.
+if [ -z "${SPARK_TMP_DIR:-}" ]; then
+  case "$PWD" in
+    /mnt/*) SPARK_TMP_DIR="/tmp/spark_tmp_$(id -u)"
+            echo "[!] \$PWD is on a /mnt passthrough (9p). Using $SPARK_TMP_DIR for spark.local.dir;"
+            echo "    set SPARK_TMP_DIR yourself to override." ;;
+    *)      SPARK_TMP_DIR="$PWD/spark_tmp" ;;
+  esac
+fi
+export SPARK_TMP_DIR
+mkdir -p "$SPARK_TMP_DIR"
 
 # ===================================================================
 # Start Running Experiment
@@ -144,7 +162,10 @@ echo "1. Building the Fat Jar (via sbt-assembly)..."
 JAR_PATH="target/scala-2.12/NativeSparkJobs.jar" # Note: Jar name relies on build.sbt settings
 if [ "$RE_BUILD" == "true" ]; then
     echo "[RE_BUILD] Rebuilding Scala Fat Jar..."
-    sbt -batch clean 'set assembly / mainClass := Some("NativeSpark.NativeSparkJobs")' assembly
+    sbt -batch clean 'set assembly / mainClass := Some("NativeSpark.NativeSparkJobs")' assembly < /dev/null
+    # stdin redirected: sbt puts the terminal into raw/non-blocking mode and does not
+    # always restore it, which can make the shell's own read of this script fail with
+    # "error reading input file: No data available" on the next line.
 else
     echo "[RE_BUILD=false] Skip rebuilding existing jar."
 fi
@@ -229,11 +250,12 @@ for g in 1 2 3 4 5; do
             --add-opens=java.base/java.util=ALL-UNNAMED \
             --add-opens=java.base/java.lang=ALL-UNNAMED \
             -Dlog4j.configuration="file:$PWD/spark-log4j.properties" \
-            -Dspark.local.dir="$PWD/spark_tmp" \
+            -Dspark.local.dir="$SPARK_TMP_DIR" \
             -DINPUT_DIRECTORY="$INPUT_DIRECTORY" \
             -DINPUT_FILES="$CURRENT_GROUP_FILES" \
             -DKEY_COLUMN_NAMES="$CURRENT_GROUP_KEYS" \
             -DNUM_WORKERS="$CURRENT_GROUP_WORKERS" \
+            -DSPARK_COMPRESSION="$SPARK_COMPRESSION" \
             -DSTORE_IN_CACHE="$STORE_IN_CACHE" \
             -DCHECK_CORRECTNESS="$CHECK_CORRECTNESS" \
             -DSAVE_RESULT="$SAVE_RESULT" \

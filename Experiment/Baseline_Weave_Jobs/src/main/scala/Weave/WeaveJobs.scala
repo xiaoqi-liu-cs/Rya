@@ -47,9 +47,20 @@ class HardwareListener extends SparkListener {
 
 // Manage time accumulators for Weave performance tracking.
 class WeaveMetrics()(implicit sc: SparkContext) extends Serializable {
-  val histTimeAcc = sc.longAccumulator("Weave_HIST_Time")
-  val allocTimeAcc = sc.longAccumulator("Weave_ALLOC_Time")
-  val reducerJobTimeAcc = sc.longAccumulator("Weave_ReducerJob_Time")
+  // Every phase is measured as three disjoint parts (consume shuffle input / CPU / output build)
+  // so that the CPU column is directly comparable with the other baselines. The `...TimeAcc`
+  // accumulators keep measuring the TOTAL of the three.
+  val histTimeAcc = sc.longAccumulator("Weave_HIST_Total")
+  val histInAcc = sc.longAccumulator("Weave_HIST_In")
+  val histOutAcc = sc.longAccumulator("Weave_HIST_Out")
+
+  val allocTimeAcc = sc.longAccumulator("Weave_ALLOC_Total")
+  val allocInAcc = sc.longAccumulator("Weave_ALLOC_In")
+  val allocOutAcc = sc.longAccumulator("Weave_ALLOC_Out")
+
+  val reducerJobTimeAcc = sc.longAccumulator("Weave_ReducerJob_Total")
+  val reducerInAcc = sc.longAccumulator("Weave_ReducerJob_In")
+  val reducerOutAcc = sc.longAccumulator("Weave_ReducerJob_Out")
 }
 
 object WeaveJobs {
@@ -83,6 +94,11 @@ object WeaveJobs {
     val tmpSparkCores = sys.props.getOrElse("SPARK_CORES", "4")
 
     // [Spark: Initialize Spark Context]
+    // SPARK_COMPRESSION: "false" disables every Spark payload compressor.
+    val sparkCompression: String = {
+      val v = sys.props.getOrElse("SPARK_COMPRESSION", "false")
+      if (v == null || v.trim.isEmpty) "false" else v.trim.toLowerCase
+    }
     val sparkConf = new SparkConf()
       .setAppName(s"Weave-Jobs-$tmpJobType-Workers-$numWorkers")
       .setMaster(s"local[$tmpSparkCores]")
@@ -103,6 +119,18 @@ object WeaveJobs {
       // Ensures that when RDDs spill to disk (e.g., MEMORY_AND_DISK_SER), data written to the host file system is AES-encrypted. 
       .set("spark.io.encryption.enabled", "true")
       .set("spark.io.encryption.keySizeBits", "128") // 128-bit AES
+      // 3. Payload compression (spark.shuffle.compress, spark.shuffle.spill.compress, spark.broadcast.compress and spark.rdd.compress) -- DISABLED.
+      // Spark compresses a block BEFORE encrypting it, so the ciphertext LENGTH  is not oblivious and depends on key distribution.
+      // We therefore keep compression OFF.
+      .set("spark.shuffle.compress", sparkCompression)
+      .set("spark.shuffle.spill.compress", sparkCompression)
+      .set("spark.broadcast.compress", sparkCompression)
+      .set("spark.rdd.compress", sparkCompression)
+      // Speculation relaunches a task that is running slowly, the duplicate REFETCHES the same shuffle partition.
+      // Dynamic allocation adds and removes executors according to the pending task queue, so the traffic matrix changes between runs and 
+      // repeated measurements stop being comparable. A site-wide spark-defaults.conf on a real cluster often overrides them.
+      .set("spark.speculation", "false")
+      .set("spark.dynamicAllocation.enabled", "false")
       .registerKryoClasses(Array(classOf[Array[Int]], classOf[Array[Array[String]]], classOf[Array[(Int, Int)]]))
       
 
@@ -204,10 +232,8 @@ object WeaveJobs {
 
           // Using Arrays to collect metrics for averaging later
           // Record CPU time
-          val histCpuList = new Array[Double](measuredReps)
-          val allocCpuList = new Array[Double](measuredReps)
-          val weaveCpuList = new Array[Double](measuredReps)
-          val reducerCpuList = new Array[Double](measuredReps)
+          val phasesList = new Array[Seq[PhaseTime]](measuredReps)
+          val reducerPhaseList = new Array[PhaseTime](measuredReps)
           val totalWallClockList = new Array[Double](measuredReps)
           // Record Hardware time
           val hwGCTimeList = new Array[Double](measuredReps)
@@ -261,11 +287,19 @@ object WeaveJobs {
             
             // Load base Weave Config (will be dynamically reloaded for each InputFile, numWorkers and ReducerJob)
 			val config = WeaveConfig.load(isPrint = true)
+
+            // Weave's per-key median emits min(k, n) slots per reducer, the same public length as Rya
+            // k = number of distinct keys, computed exactly as RyaJobs computes numUniqueKeys
+            val numUniqueKeys: Int =
+              if (config.jobType == "median") recordsRDD.map(_._1).distinct().count().toInt else 0
 	    
             // If checkCorrectness is enabled, we collect the Int Keys to the Driver for further checkCorrectness.
             var inKeys: Array[Int] = null
+            var inRecords: Array[Array[String]] = null
             if (config.checkCorrectness) {
                 inKeys = recordsRDD.map(_._1).collect()
+                // Only the per-key median needs the input VALUES.
+                if (config.jobType.toLowerCase == "median") inRecords = recordsRDD.map(_._2).collect()
             }
             
             // Quick Free Memory after loading data, before executing & recording WEAVE Protocol
@@ -317,7 +351,8 @@ object WeaveJobs {
             
             val resTuple = NonObliviousJobsFunctions.runReducerJob(
               config.jobType, finalReducerRDD, metrics, config.numReducers, config.docIDColumnIndex, numFields, nGlobalTotal,
-              globalHistogram, config.alpha, config.delta
+              globalHistogram, config.alpha, config.delta,
+              numUniqueKeys
             )
             jobResultRDD = resTuple._1
             finalCollectedData = resTuple._2
@@ -376,8 +411,9 @@ object WeaveJobs {
               // Check Correctness for Reducer Job
               println(s"\n[Check Correctness 2] Checking Reducer Job Result ...")
               val startCheckCorrectnessSec2 = System.nanoTime()
-              NonObliviousJobsCheckCorrectness.runCheckCorrectness(config.jobType, jobResultRDD, finalCollectedData, inKeys)
+              NonObliviousJobsCheckCorrectness.runCheckCorrectness(config.jobType, jobResultRDD, finalCollectedData, inKeys, inRecords)
               inKeys = null
+              inRecords = null
               println(f"      Finish in ${(System.nanoTime() - startCheckCorrectnessSec2)/1e9}%.4f s.")
             }
             
@@ -394,10 +430,12 @@ object WeaveJobs {
             // Step 4: Performance Metrics Timing
             // ===============================================================================================
             // Calculate CPU Time
-            val histCpu = (metrics.histTimeAcc.value.toDouble / config.numWeavers) / 1e9
-            val allocCpu = (metrics.allocTimeAcc.value.toDouble / config.numWeavers) / 1e9
-            val weaveCpu = histCpu + allocCpu
-            val reducerCpu = (metrics.reducerJobTimeAcc.value.toDouble / config.numReducers) / 1e9
+            def phase(name: String, totalAcc: Long, inAcc: Long, outAcc: Long, nodes: Double) =
+              PhaseTime(name, inAcc / nodes / 1e9, (totalAcc - inAcc - outAcc) / nodes / 1e9, outAcc / nodes / 1e9)
+            val phases = Seq(
+              phase("HIST",  metrics.histTimeAcc.value,  metrics.histInAcc.value,  metrics.histOutAcc.value,  config.numWeavers.toDouble),
+              phase("ALLOC", metrics.allocTimeAcc.value, metrics.allocInAcc.value, metrics.allocOutAcc.value, config.numWeavers.toDouble))
+            val reducerPhase = phase("REDUCER", metrics.reducerJobTimeAcc.value, metrics.reducerInAcc.value, metrics.reducerOutAcc.value, config.numReducers.toDouble)
             val totalSec = totalWallClock / 1e9
             // Calculate Hardware Time
             val hwGCSec   = hwListener.totalGCTime / 1000.0
@@ -415,8 +453,8 @@ object WeaveJobs {
             if (!isWarmup) {
               val idx = rep - 1 - warmupReps
               // CPU Time
-              histCpuList(idx) = histCpu; allocCpuList(idx) = allocCpu; weaveCpuList(idx) = weaveCpu
-              reducerCpuList(idx) = reducerCpu; totalWallClockList(idx) = totalSec
+              phasesList(idx) = phases; reducerPhaseList(idx) = reducerPhase
+              totalWallClockList(idx) = totalSec
               // Hardware Time
               hwGCTimeList(idx) = hwGCSec; hwShuffleReadList(idx) = hwReadMB; hwShuffleWriteList(idx) = hwWriteMB
               hwFetchWaitList(idx) = hwFetchSec; hwWriteTimeList(idx) = hwWriteTimeSec
@@ -424,11 +462,11 @@ object WeaveJobs {
             }
 
             // Print and Save single repetition metrics
-            WeavePrintResult.printMetrics(repStr, histCpu, allocCpu, weaveCpu, reducerCpu, totalSec, 
+            WeavePrintResult.printMetrics(repStr, phases, reducerPhase, totalSec, 
                                           hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec, 
                                           hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
             WeaveSaveResult.saveMetricsCsv(config, currentFileName, repStr, 
-                                           histCpu, allocCpu, weaveCpu, reducerCpu, totalSec, 
+                                           phases, reducerPhase, totalSec, 
                                            hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec,
                                            hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
             
@@ -460,10 +498,8 @@ object WeaveJobs {
             else totalWallClockList.zipWithIndex.sortBy(_._1).apply((n - 1) / 2)._2
           }
           // CPU Time
-          val medianHistCpu = histCpuList(medianIdx)
-          val medianAllocCpu = allocCpuList(medianIdx)
-          val medianWeaveCpu = weaveCpuList(medianIdx)
-          val medianReducerCpu = reducerCpuList(medianIdx)
+          val medianPhases = phasesList(medianIdx)
+          val medianReducerPhase = reducerPhaseList(medianIdx)
           val medianTotalWallClock = totalWallClockList(medianIdx)
           // Hardware Time
           val medHwGC = hwGCTimeList(medianIdx)
@@ -477,8 +513,8 @@ object WeaveJobs {
 
           // Print and Save Median metrics
           val dummyConfig = WeaveConfig.load(isPrint = false)
-          WeavePrintResult.printMedianMetrics(dummyConfig, measuredReps, medianHistCpu, medianAllocCpu, medianWeaveCpu, medianReducerCpu, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
-          WeaveSaveResult.saveMetricsCsv(dummyConfig, currentFileName, "Median", medianHistCpu, medianAllocCpu, medianWeaveCpu, medianReducerCpu, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
+          WeavePrintResult.printMedianMetrics(dummyConfig, measuredReps, medianPhases, medianReducerPhase, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
+          WeaveSaveResult.saveMetricsCsv(dummyConfig, currentFileName, "Median", medianPhases, medianReducerPhase, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
           
         } // End of outer numWorkers loop
       } // End of ReducerJobs loop
