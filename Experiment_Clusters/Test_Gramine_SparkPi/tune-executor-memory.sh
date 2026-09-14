@@ -67,7 +67,12 @@ for h in "${HEAPS[@]}"; do
     t0=$(date +%s.%N)
 
     for ((i = 0; i < CONCURRENCY; i++)); do
+        # Same executor flags as spark.executor.extraJavaOptions in
+        # run-sparkpi.sh. ActiveProcessorCount changes the answer: without it
+        # the JVM sizes its GC thread pools for all 160 host CPUs, and with
+        # 4 x 32G enclaves on JDK 17 the ceiling drops from 29g to 22g.
         gramine-sgx "$MANIFEST" \
+            -XX:ActiveProcessorCount=2 \
             -Xms"${h}"g -Xmx"${h}"g -XX:+AlwaysPreTouch \
             -XX:MaxMetaspaceSize=512m \
             -XX:CompressedClassSpaceSize=512m \

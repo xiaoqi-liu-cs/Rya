@@ -114,7 +114,17 @@ ARGS=(
     --conf "spark.scheduler.minRegisteredResourcesRatio=1.0"
     --conf "spark.scheduler.maxRegisteredResourcesWaitingTime=600s"
     # Executor JVM flags, passed here rather than in spark-defaults.conf.
-    --conf "spark.executor.extraJavaOptions=-XX:+UseG1GC -XX:MaxMetaspaceSize=512m -XX:CompressedClassSpaceSize=512m -XX:ReservedCodeCacheSize=256m -XX:MaxDirectMemorySize=2g --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED -Dlog4j.configuration=file:/opt/rya/spark-log4j.properties"
+    #
+    # -XX:ActiveProcessorCount=2: inside Gramine the JVM sees all 160 host CPUs
+    # and sizes G1's worker, marking and refinement pools for them, about 230
+    # threads. Their stacks and native allocations take up the fixed enclave
+    # address space: with 4 x 32G enclaves on JDK 17 the largest heap that
+    # started was 22g without this flag and 29g with it (tune-executor-memory.sh;
+    # below that ceiling the JVM failed with "Could not allocate compressed class
+    # space"). Each executor runs one task (spark.executor.cores=1), so two CPUs
+    # cover the task thread plus GC and JIT. Keep it identical in every arm and
+    # every mode, native included, and in tune-executor-memory.sh.
+    --conf "spark.executor.extraJavaOptions=-XX:ActiveProcessorCount=2 -XX:+UseG1GC -XX:MaxMetaspaceSize=512m -XX:CompressedClassSpaceSize=512m -XX:ReservedCodeCacheSize=256m -XX:MaxDirectMemorySize=2g --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED -Dlog4j.configuration=file:/opt/rya/spark-log4j.properties"
     "$EXAMPLES_JAR" "$PARTITIONS"
 )
 
