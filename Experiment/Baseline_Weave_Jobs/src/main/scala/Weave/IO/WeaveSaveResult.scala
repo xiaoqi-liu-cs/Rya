@@ -59,8 +59,11 @@ object WeaveSaveResult {
     }
 
     config.jobType.toLowerCase match {
-      // Master-side assembly from the reducers' RDD, the same flow as saveMedian.
-      case "histogram" => saveHistogram(NonObliviousJobsFunctions.mergeHistogram(jobResultRDD.filter(_._1 != Int.MaxValue).collect()))
+      // BETA = 1: the histogram was taken from the HIST phase. Otherwise assemble it on the master from the
+      // reducers' RDD, the same flow as saveMedian.
+      case "histogram" =>
+        if (finalCollectedData.nonEmpty) saveHistogram(finalCollectedData)
+        else saveHistogram(NonObliviousJobsFunctions.mergeHistogram(jobResultRDD.filter(_._1 != Int.MaxValue).collect()))
       case "globalsort" | "" | "none" => saveRecords(jobResultRDD, originalHeader, numFields)
       case "median" => saveMedian(jobResultRDD, originalHeader)
       case "invertedindex" => saveInvertedIndex(jobResultRDD, numFields)

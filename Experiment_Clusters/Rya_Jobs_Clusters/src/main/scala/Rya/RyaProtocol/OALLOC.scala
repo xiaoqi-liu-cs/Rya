@@ -25,62 +25,25 @@ object OALLOC {
       dbgIn: org.apache.spark.util.LongAccumulator = null
   ): Array[(Array[Int], Array[Array[String]])] = {
   
-    // Calculate precise 'nw' implicitly from local histogram sum
-    val nw = localHistogram.sum
     val nr_global = math.ceil(alpha * nGlobalTotal / numReducers).toInt
-    
-    // ===========================================================================================
-    // [OALLOC Phase 1] Compute Next-Fit, get last_key, D_Arr, and real_counts (Optional).
-    var (nr_global_final, last_key, d_Arr, _) = computeNextFit(localHistogram, globalHistogram, numReducers, nr_global)
 
     // ===========================================================================================
-    // [OALLOC Phase 2] Padding Dummies to L_w based on D_Arr & last_key
-    // Deterministic Exact Padding for Power-of-2 Bounds
-    // We calculate EXACTLY how many dummies this specific Weaver needs to generate.
-    val gen_dummies = new Array[Int](numReducers)
-    // Variables (C_tot, N, W) are PUBLIC metadata. No secret keys or records are accessed here.
-    val C_tot = numReducers.toLong * nr_global.toLong
-    val N = nGlobalTotal.toLong
-    val W = numWeavers.toLong
+    // [OALLOC Phase 1] Next-Fit over the global histogram: last_key, and this weaver's real_counts.
+    val (last_key, real_counts) = computeNextFit(localHistogram, globalHistogram, numReducers, numWeavers, nr_global)
 
-    // 1. Compute dummy start index for this wIdx by accumulating D_i for all Weavers before it
-    // This loop depends strictly on `wIdx` (a public spatial identifier).
-    // The sizes `C_i` and `n_i` are computed using public Round-Robin distribution formulas.
-    // Since the loop execution count and mathematical operations are independent of the underlying 
-    // secret dataset, an adversary observing the CPU instruction trace learns nothing about the real data.
-    var dummy_start_idx = 0L
-    for (i <- 0 until wIdx) {
-        val C_i = C_tot / W + (if (i < C_tot % W) 1L else 0L)
-        val n_i = N / W + (if (i < N % W) 1L else 0L) // Round-Robin determinism guarantees this!
-        dummy_start_idx += (C_i - n_i)
-    }
-
-    // 2. Compute exact dummies needed for THIS Weaver
-    // `my_dummy_count` dictates the exact number of dummy records 
-    // to append. Calculated using public constants (wIdx, C_tot, N, W)
-    val my_C = C_tot / W + (if (wIdx < C_tot % W) 1L else 0L)
-    val my_n = N / W + (if (wIdx < N % W) 1L else 0L)
-    val my_dummy_count = my_C - my_n
-
-    // 3. Map my_dummy_count to the correct reducers using the global d_Arr dummy demands
-    var current_global_dummy = 0L
-    for (j <- 0 until numReducers) {
-        val d_val = d_Arr(j).toLong
-        val d_start = current_global_dummy
-        val d_end = current_global_dummy + d_val
-
-        // Find intersection of [d_start, d_end) and [dummy_start_idx, dummy_start_idx + my_dummy_count)
-        val overlap_start = math.max(d_start, dummy_start_idx)
-        val overlap_end = math.min(d_end, dummy_start_idx + my_dummy_count)
-        val overlap = math.max(0L, overlap_end - overlap_start).toInt
-
-        gen_dummies(j) = overlap
-        current_global_dummy += d_val
-    }
+    // ===========================================================================================
+    // [OALLOC Phase 2] Pad every weaver -> reducer pair to a PUBLIC quota.
+    // This weaver sends exactly pairQuota(w, j) pairs to reducer j, real or dummy, so the traffic matrix
+    // depends only on (N, alpha, r, w). Summed over the weavers a reducer still receives nr_global pairs,
+    // and summed over the reducers this weaver still holds exactly C_tot / w, so the total stays alpha * N.
+    // (The paper tosses a 1/w coin per dummy instead, which balances the pairs only in expectation and
+    // makes every total random.)
+    val quotas = Array.tabulate(numReducers)(j => pairQuota(nr_global, numWeavers, wIdx, j))
+    val gen_dummies = Array.tabulate(numReducers)(j => quotas(j) - real_counts(j))
+    requireQuotaFits(gen_dummies, quotas, wIdx)
 
     // Allocate exact memory (SoA)
-    // By design, N_total will EXACTLY equal my_C (e.g., exactly 2^21), completely eradicating any +x spillover!
-    val N_total = my_C.toInt
+    val N_total = quotas.sum
     var L_w_meta = new Array[Long](N_total)
     var L_w_records = new Array[Array[String]](N_total)
     
@@ -230,14 +193,18 @@ object OALLOC {
   }
 
   // Abort with an actionable message when the configured alpha is too small.
-  def requireAlphaFits(globalHistogram: Array[Int], numReducers: Int, nr_global: Int): Unit = {
+  def requireAlphaFits(globalHistogram: Array[Int], numReducers: Int, numWeavers: Int, nr_global: Int): Unit = {
     val n_global = globalHistogram.sum
     if (n_global <= 0 || globalHistogram.isEmpty) return
 
     val maxFreq = globalHistogram.max
-    if (nr_global >= maxFreq && checkFit(globalHistogram, numReducers, nr_global)) return
+    val capacity = nextFitCapacity(nr_global, numWeavers)
+    if (capacity >= maxFreq && checkFit(globalHistogram, numReducers, capacity)) return
 
-    val neededNr = minFeasibleNr(globalHistogram, numReducers)
+    // Smallest n_r whose Next-Fit capacity (n_r minus the per-pair reserve) is large enough.
+    val neededCapacity = minFeasibleNr(globalHistogram, numReducers)
+    var neededNr = neededCapacity
+    while (nextFitCapacity(neededNr, numWeavers) < neededCapacity) neededNr += neededCapacity - nextFitCapacity(neededNr, numWeavers)
     val currentAlpha = (nr_global.toDouble * numReducers) / n_global
     val neededAlpha = (neededNr.toDouble * numReducers) / n_global
     // Round the recommendation UP to 2 decimals so pasting it back is guaranteed
@@ -245,10 +212,10 @@ object OALLOC {
     val recommended = math.ceil(neededAlpha * 100.0) / 100.0
 
     val reason =
-      if (nr_global < maxFreq)
-        f"the most frequent key has $maxFreq values, which alone exceeds n_r = $nr_global"
+      if (capacity < maxFreq)
+        f"the most frequent key has $maxFreq values, which alone exceeds the Next-Fit capacity $capacity"
       else
-        f"Next-Fit needs more than numReducers = $numReducers bins at n_r = $nr_global"
+        f"Next-Fit needs more than numReducers = $numReducers bins at capacity $capacity"
 
     throw new IllegalArgumentException(
       f"%n" +
@@ -259,8 +226,8 @@ object OALLOC {
       f"        n             : $n_global%n" +
       f"        numReducers   : $numReducers%n" +
       f"        max h(k)      : $maxFreq%n" +
-      f"        current ALPHA : $currentAlpha%.4f   ->  n_r = $nr_global%n" +
-      f"        minimum ALPHA : $neededAlpha%.4f   ->  n_r = $neededNr%n" +
+      f"        current ALPHA : $currentAlpha%.4f   ->  n_r = $nr_global, Next-Fit capacity = $capacity%n" +
+      f"        minimum ALPHA : $neededAlpha%.4f   ->  n_r = $neededNr, Next-Fit capacity = $neededCapacity%n" +
       f"%n" +
       f"        Set ALPHA to at least $recommended%.2f in run_Rya_Jobs.sh (or -DALPHA)%n" +
       f"        and re-run.%n" +
@@ -268,31 +235,65 @@ object OALLOC {
   }
 
   // ======================================================================================================
+  // [Per-Pair Padding] Everything here depends only on PUBLIC sizes (n_r, numWeavers, w, j).
+  // ======================================================================================================
+
+  // How many pairs weaver w sends to reducer j: floor(n_r / w), plus 1 for the (n_r mod w) weavers in a
+  // cyclic window that starts at j * (n_r mod w). The windows of consecutive reducers tile the weavers in
+  // order, so each reducer's quotas sum to n_r, and each weaver's quotas sum to exactly its share of
+  // C_tot = r * n_r (C_tot / w, plus 1 for the first C_tot mod w weavers).
+  def pairQuota(nr: Int, numWeavers: Int, w: Int, j: Int): Int = {
+    val extra = nr % numWeavers
+    nr / numWeavers + (if (Math.floorMod(w - j * extra, numWeavers) < extra) 1 else 0)
+  }
+
+  // Next-Fit fills a reducer with real pairs only up to this capacity, so that no weaver's share of a
+  // reducer's reals exceeds its quota. The mapper shuffle deals pairs out round-robin, so a weaver's share
+  // of a reducer's L reals deviates from L / w by about sqrt(L/w * (1 - 1/w)) <= sqrt(n_r/w * (1 - 1/w)).
+  // PAIR_SLACK_SIGMAS of these deviations are reserved on every pair.
+  val PAIR_SLACK_SIGMAS = 6.0
+  def nextFitCapacity(nr: Int, numWeavers: Int): Int = {
+    val sigma = math.sqrt(nr.toDouble / numWeavers * (1.0 - 1.0 / numWeavers))
+    nr - numWeavers * math.ceil(PAIR_SLACK_SIGMAS * sigma).toInt
+  }
+
+  // A weaver holding more reals for a reducer than its quota cannot pad that pair down to the quota.
+  // It takes a deviation beyond the reserve above, so this only guards against pathological input orders.
+  def requireQuotaFits(gen_dummies: Array[Int], quotas: Array[Int], wIdx: Int): Unit = {
+    val j = gen_dummies.indexWhere(_ < 0)
+    if (j >= 0) throw new IllegalStateException(
+      s"weaver $wIdx holds ${quotas(j) - gen_dummies(j)} real pairs for reducer $j, more than its quota of " +
+      s"${quotas(j)}. Raise PAIR_SLACK_SIGMAS in OALLOC.scala (or ALPHA) and re-run.")
+  }
+
+  // ======================================================================================================
   // [Next Fit Strategy Calculation]
+  // Returns last_key (the largest key of every reducer) and real_counts (THIS weaver's reals per reducer).
   def computeNextFit(
       localHistogram: Array[Int],
       globalHistogram: Array[Int],
       numReducers: Int,
+      numWeavers: Int,
       nr_global: Int
-  ): (Int, Array[Int], Array[Int], Array[Int]) = {
+  ): (Array[Int], Array[Int]) = {
     // ======================================================================================================
     // Check whether the configured alpha works for this input. If it does not,
     // stop and tell the user which alpha to use, instead of silently raising
     // nr_global behind their back: the run would then no longer be the run they
     // asked for, and its numbers are not comparable to any other.
-    requireAlphaFits(globalHistogram, numReducers, nr_global)
+    requireAlphaFits(globalHistogram, numReducers, numWeavers, nr_global)
 
-    val adjustedNrGlobal = nr_global
+    // Next-Fit packs real pairs up to the capacity left after the per-pair reserve.
+    val adjustedNrGlobal = nextFitCapacity(nr_global, numWeavers)
 
     // ======================================================================================================
     // Start Next-Fit
     val k_len = globalHistogram.length
-    
+
     // We initialize first_key as `k_len + j`. If a reducer gets NO real keys,
     // its dummies will use this virtual key, mapping flawlessly into the extended R_Arr!
     val last_key = Array.tabulate(numReducers)(j => k_len + j)
     val real_counts = Array.fill(numReducers)(0) // Stores Local Counts
-    val d_Arr = Array.fill(numReducers)(adjustedNrGlobal)
 
     var currentReducer = 0
     var currentLoad = 0
@@ -301,45 +302,38 @@ object OALLOC {
     for (i <- 0 until k_len) {
         val freq_global = globalHistogram(i)
         val freq_local = localHistogram(i)
-        
+
         // Weave Algorithm 1 condition: while kv_real[j] + h[k] <= kv_tot
         val spaceDiff = adjustedNrGlobal - (currentLoad + freq_global)
         val freqIsPositive = ((freq_global | -freq_global) >>> 31).toInt
         // If spaceDiff < 0 (meaning currentLoad + freq_global > adjustedNrGlobal), the sign bit will be 1
         val exceeds = ((spaceDiff >>> 31) & 1) & freqIsPositive
-        
+
         // Obliviously jump to next reducer and reset its load
         currentReducer = cMove(exceeds, currentReducer, currentReducer + 1)
         currentLoad = cMove(exceeds, currentLoad, 0)
-        
+
         // Safety Cap: if alpha is too small, dump remaining items to the last reducer
         // to prevent OutOfBounds Exceptions when writing to C_global
         val capDiff = numReducers - 1 - currentReducer
-        val isCapped = ((capDiff >>> 31) & 1) 
+        val isCapped = ((capDiff >>> 31) & 1)
         val cappedReducer = cMove(isCapped, currentReducer, numReducers - 1)
-        
+
         // Overwritte only if the Key exists
         last_key(cappedReducer) = cMove(freqIsPositive, last_key(cappedReducer), i)
-        
+
         currentLoad += freq_global
-        
+
         // Oblivious array update using bitwise masks
         for (j <- 0 until numReducers) {
             val diffJ = j ^ cappedReducer
             val isTarget = 1 - ((diffJ | -diffJ) >>> 31).toInt
-            
-            d_Arr(j) -= isTarget * freq_global
-            // Assuming local freq is passed down or using global freq as substitute
-            real_counts(j) += isTarget * freq_local 
+            // This weaver's reals for reducer j
+            real_counts(j) += isTarget * freq_local
         }
     }
-    
-    for (j <- 0 until numReducers) {
-        // bitwise trick or math.max is fine here
-        d_Arr(j) = math.max(0, d_Arr(j))
-    }
-    
-    (adjustedNrGlobal, last_key, d_Arr, real_counts)
+
+    (last_key, real_counts)
   }
   // ======================================================================================================
 }

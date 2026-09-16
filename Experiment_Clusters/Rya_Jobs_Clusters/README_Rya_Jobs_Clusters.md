@@ -12,28 +12,30 @@ This repository integrates of the **Rya** protocol with Apache Spark. It provide
 * **Step 4: Reducer-side Jobs:**
   Reducers receive the record batches from Weavers, decrypt them, and discard the fake records (DUMMY). Then each reducer will execute the Reducer Jobs and saving the results locally. Our implemented options: `histogram`, `globalsort`, `median`, `invertedindex`, and `pagerank`. Notice that since our main contribution is not Reducer-side Jobs, we are not 100% sure that all the codes are optimized. It's just give you a sense of how Rya + Spark works.
 
-## How to Run the Protocol
-You can easily execute the protocol in different environments using our provided bash scripts. 
+## How to Run the Protocol (cross-node)
+The driver runs on the master; every Rya worker (one weaver + one reducer) is one Spark executor with one core, 4 per worker node, 32 in total. Prerequisites: `Clusters_Setup` 00/01/02 on all nodes, `Test_Gramine_SparkPi/build.sh` on all nodes, and the cluster started with `$SPARK_HOME/sbin/start-all.sh`. It stays up across runs and modes.
+
 1. **Execution Modes (`EXEC_MODE`)**
-   Open `run_Rya_Jobs.sh` and set the `EXEC_MODE` variable (`"native"` for pure Java, `"direct"` for Gramine-direct, or `"sgx"` for Gramine-SGX) to seamlessly switch between environments.
-2. **Critical Memory Configuration**
-   Running a JVM inside SGX requires careful memory tuning to avoid aggressive paging:
-   * **JVM Heap (`XMX_MEM`, `XMS_MEM`)**: Configured in the bash script. This is the memory given to the Scala algorithm.
-   * **SGX Enclave Size (`sgx.enclave_size`)**: Configured in `java.manifest.template`. This is the physical boundary of the SGX enclave (EPC + Swap).
-   * **⚠️ CRITICAL RULE:** `sgx.enclave_size` MUST be larger than `XMX_MEM` (usually by at least 2GB-4GB) to prevent immediate OOM kills by the OS.
-3. Other configurations with **Input, Algorithms(OSORT, OCompact), Spark Partitions (NUM_REDUCERS/NUM_WEAVERS), Rya Parameters (OHIST-k, OALLOC-alpha), JVM, ...** can be easily edited in `run_RyaProtocol.sh`.
+   Set `EXEC_MODE` in the run script: `"native"` (plain JVMs), `"direct"` (Gramine-direct) or `"sgx"` (Gramine-SGX). It applies to the driver **and** all executors; no worker restart is needed to switch.
+2. **Memory**
+   * Driver heap `spark.driver.memory` (96g, 128G driver enclave built by `Makefile`) and executor heap `spark.executor.memory` (25g, 32G executor enclave built by `Test_Gramine_SparkPi/build.sh`) come from `spark-defaults.conf`, written by `Clusters_Setup/01-setup-spark-scala.sh`.
+3. **Input data** must be under `/opt/rya/data/` on the master; the script copies it to the same path on every worker.
+4. Other configurations with **Input, Algorithms(OSORT, OCompact), NUM_WORKERS (= weavers = reducers = executors, ≤ 32), Rya Parameters (OHIST-k, OALLOC-alpha), ...** are edited at the top of the run scripts. The shared launch steps live in `common_Rya_Jobs_Clusters.sh`.
 
 ```bash
-sudo chmod 666 /dev/sgx_enclave
-chmod +x run_Rya_Jobs.sh
-./run_Rya_Jobs.sh
+./TEST_Rya_Jobs_Clusters.sh                 # quick test: one small file, one repetition
+./run_Rya_Jobs_Clusters.sh                  # one experiment
+./run_Rya_Jobs_Clusters_Loops.sh            # several groups of experiments with retries
+# sgx: also prove the executors are in enclaves
+./run_Rya_Jobs_Clusters.sh & ../Test_Gramine_SparkPi/verify-enclaves.sh; wait
 ```
+Each run prints `[Executors] 32 registered, all in runtime '<mode>'` and fails if an executor runs in a different runtime than the driver or sees different algorithm settings. Driver output is saved under `logs/`, metrics in `result_plot/result.csv`.
 
 ## Environment
 To ensure the Rya protocol runs smoothly and avoids reflective access issues or serialization errors, please ensure your environment matches the following verified versions:
 * **Java:** OpenJDK 17 (Required for JPMS `--add-opens` compatibility)
-* **Scala:** 2.12
-* **SBT:** 1.12.5
+* **Scala:** 2.12.15 (the version Spark 3.2.2 is built with; Spark and Scala are `provided` by `$SPARK_HOME/jars`)
+* **SBT:** 1.12.0
 * **Apache Spark:** 3.2.2
 * **TEE:** Gramine SGX (Tested with direct and sgx modes)
 

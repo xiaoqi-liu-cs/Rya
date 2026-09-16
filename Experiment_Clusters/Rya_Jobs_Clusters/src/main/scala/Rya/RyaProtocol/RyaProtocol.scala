@@ -18,7 +18,8 @@ object RyaProtocol {
       numFields: Int,
       numUniqueKeys: Int,
       metrics: RyaMetrics,
-      nGlobalTotal: Int
+      nGlobalTotal: Int,
+      recordBytes: Int   // PUBLIC wire size of every weaver -> reducer pair (FixedLengthRecord)
   )(implicit sc: SparkContext): (RDD[(Int, (Int, Array[String]))], Array[Int]) = {
 
     // ===============================================================================================
@@ -188,7 +189,7 @@ object RyaProtocol {
         // ========================================
         
         // Flatten the SoA partitions back to Tuples for Spark
-        // (ReducerID, (Key, Array[String]))
+        // (ReducerID, (Key, Array[String]) encoded as recordBytes bytes)
         // [TIMING FIX] Materialising the output tuples that the shuffle writer will consume is
         // part of this phase's cost, and Opaque's COLUMNSORT already charges the identical work to
         // its shuffle accumulator (inside permute's flatMap), five times over. Leaving it uncounted
@@ -206,9 +207,9 @@ object RyaProtocol {
           (0 until size by TIMED_CHUNK).iterator.flatMap { off =>
             val tOut = System.nanoTime()
             val len = math.min(TIMED_CHUNK, size - off)
-            val buf = new Array[(Int, (Int, Array[String]))](len)
+            val buf = new Array[(Int, Array[Byte])](len)
             var i = 0
-            while (i < len) { buf(i) = (rIdx, (pKeys(off + i), pRecords(off + i))); i += 1 }
+            while (i < len) { buf(i) = (rIdx, FixedLengthRecord.encode(pKeys(off + i), pRecords(off + i), recordBytes)); i += 1 }
             val dOut = System.nanoTime() - tOut
             metrics.oallocTimeAcc.add(dOut)   // part of the phase total
             metrics.oallocOutAcc.add(dOut)    // and separately attributed to output build
@@ -228,14 +229,15 @@ object RyaProtocol {
     // A: NO. Spark's ShuffleManager is a physical transport mechanism. It leaks data ONLY if the 
     //    network volume varies depending on the underlying data distribution. 
     //    However, in Rya OALLOC, we meticulously shaped the traffic matrix. Because of the
-    //    dummy records padding, every Weaver now holds EXACTLY the same number of records destined 
-    //    for every Reducer. 
+    //    dummy records padding, every Weaver sends EXACTLY pairQuota(w, j) records to every Reducer
+    //    (OALLOC Phase 2), and every record is a byte array of the same length (FixedLengthRecord).
     //    When partitionBy executes, Spark's network layer (Netty) will transfer completely uniform
     //    byte blocks across the cluster. An adversary observing the network switch will see a uniform 
     //    traffic matrix, fully hiding the actual skewed data distribution. 
     //    Therefore, we MUST use partitionBy to invoke the physical network Stage boundary, while 
     //    Rya provides the logical security layer on top.
     val finalReducerRDD = oallocResultRDD.partitionBy(new HashPartitioner(config.numReducers))
+      .mapValues(FixedLengthRecord.decode)   // inside the reducer: back to (Key, Array[String])
 
     // Free Memory
     recordsRDD_Shuffled = null

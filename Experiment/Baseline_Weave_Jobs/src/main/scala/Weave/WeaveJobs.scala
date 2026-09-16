@@ -149,6 +149,20 @@ object WeaveJobs {
       println(Console.YELLOW + "[Spark Config] Single-pass Job detected. Using default BlockManager streaming." + Console.RESET)
     }
       
+    // Memory configuration, OFF by default (MANUALLY_SET_SPARK_MEMORY=false -> Spark's own 0.6 / 0.5).
+    // Turn it on only when a run dies with OutOfMemoryError.
+    val manualSparkMemory = sys.props.getOrElse("MANUALLY_SET_SPARK_MEMORY", "false").trim.toLowerCase == "true"
+    if (manualSparkMemory) {
+      sparkConf.set("spark.memory.fraction", sys.props.getOrElse("SPARK_MEMORY_FRACTION", "0.1"))
+      sparkConf.set("spark.memory.storageFraction", sys.props.getOrElse("SPARK_MEMORY_STORAGE_FRACTION", "0.5"))
+    }
+
+    println(Console.YELLOW + s"[Spark Config] MANUALLY_SET_SPARK_MEMORY=$manualSparkMemory " +
+            s"memory.fraction=${sparkConf.get("spark.memory.fraction", "Spark default 0.6")} " +
+            s"storageFraction=${sparkConf.get("spark.memory.storageFraction", "Spark default 0.5")} " +
+            s"local.dir=${sys.props.getOrElse("spark.local.dir", "(default /tmp)")} " +
+            s"maxHeap=${Runtime.getRuntime.maxMemory() / (1024 * 1024)}MB" + Console.RESET)
+
     // Make SparkContext implicit for metrics
     implicit val sc: SparkContext = new SparkContext(sparkConf)
     // Only print warning from Spark
@@ -352,7 +366,7 @@ object WeaveJobs {
             val resTuple = NonObliviousJobsFunctions.runReducerJob(
               config.jobType, finalReducerRDD, metrics, config.numReducers, config.docIDColumnIndex, numFields, nGlobalTotal,
               globalHistogram, config.alpha, config.delta,
-              numUniqueKeys
+              numUniqueKeys, config.beta
             )
             jobResultRDD = resTuple._1
             finalCollectedData = resTuple._2

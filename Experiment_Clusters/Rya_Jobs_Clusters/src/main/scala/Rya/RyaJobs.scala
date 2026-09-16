@@ -11,7 +11,7 @@ import org.apache.spark.rdd.RDD
 // StorageLevel for memory optimization if memory is not enough
 import org.apache.spark.storage.StorageLevel
 // Spark listener to intercept task time metrics
-import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted, StageInfo}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted, SparkListenerTaskEnd, StageInfo}
 
 
 // Custom production-grade interceptor that captures physical hardware metrics safely
@@ -29,6 +29,19 @@ class HardwareListener extends SparkListener {
   var totalDiskBytesSpilled: Long = 0L
   // Time spent serializing task results before sending them over the RPC network
   var totalResultSerializationTime: Long = 0L
+  // Peak JVM heap in use on each executor while its tasks ran, sampled every
+  // spark.executor.metrics.pollingInterval. "In use" includes garbage not collected yet, so it bounds
+  // the live data from above rather than measuring it.
+  val peakHeapByExecutor = scala.collection.mutable.HashMap.empty[String, Long]
+
+  override def onTaskEnd(taskEnd: SparkListenerTaskEnd): Unit = {
+    val m = taskEnd.taskExecutorMetrics
+    if (m != null) {
+      val heap = m.getMetricValue("JVMHeapMemory")
+      val id = taskEnd.taskInfo.executorId
+      if (heap > peakHeapByExecutor.getOrElse(id, 0L)) peakHeapByExecutor(id) = heap
+    }
+  }
 
   override def onStageCompleted(stageCompleted: SparkListenerStageCompleted): Unit = {
     val metrics = stageCompleted.stageInfo.taskMetrics
@@ -133,8 +146,10 @@ object RyaJobs {
       if (v == null || v.trim.isEmpty) "false" else v.trim.toLowerCase
     }
     val sparkConf = new SparkConf()
-      .setAppName(s"Weave-Jobs-$tmpJobType-Workers-$numWorkers")
-      .setMaster(s"local[$tmpSparkCores]")
+      .setAppName(s"Rya-Jobs-$tmpJobType-Workers-$numWorkers")
+      // Cross-node runs get spark.master (spark://<master>:7077) from SparkSubmit, and setMaster
+      // would override it. local[N] remains the fallback for a single-machine `java -jar` run.
+      .setIfMissing("spark.master", s"local[$tmpSparkCores]")
       // Critical Spark Reliability Configurations for massive loops
       .set("spark.ui.enabled", "false") // Prevent Spark Web UI from leaking massive DAG history in memory
       .set("spark.network.timeout", "1200s") // Prevent Netty Shuffle Fetch Deadlocks during heavy GC
@@ -181,7 +196,22 @@ object RyaJobs {
     } else {
       println(Console.YELLOW + "[Spark Config] Single-pass Job detected. Using default BlockManager streaming." + Console.RESET)
     }
-      
+
+    // Cross-node: one Rya worker (weaver + reducer) = one executor = one enclave.
+    if (!sparkConf.get("spark.master").startsWith("local")) {
+      // Every executor has exactly one core (spark.executor.cores=1 in spark-defaults.conf), so
+      // capping the application at numWorkers cores launches exactly numWorkers executors.
+      sparkConf.set("spark.cores.max", numWorkers.toString)
+      // Block in the SparkContext constructor until ALL of them have registered. The default ratio
+      // (0) starts as soon as the first one arrives, and an SGX executor needs minutes to build its
+      // enclave, so every run would otherwise start with a different number of workers.
+      sparkConf.set("spark.scheduler.minRegisteredResourcesRatio", "1.0")
+      sparkConf.set("spark.scheduler.maxRegisteredResourcesWaitingTime", "3600s")
+      // Sample executor memory every second, so each task reports its peak heap (HardwareListener).
+      // The default (0) samples only at heartbeats, every 100 s here, and misses the peaks.
+      sparkConf.set("spark.executor.metrics.pollingInterval", "1s")
+    }
+
     // Make SparkContext implicit for metrics
     implicit val sc: SparkContext = new SparkContext(sparkConf)
     // Only print warning from Spark
@@ -190,7 +220,58 @@ object RyaJobs {
     // return sparkContext
     sc
   }
-  
+
+  // ===============================================================================================
+  // Cross-node only: check the executors of a new SparkContext, then warm up their JIT
+  // ===============================================================================================
+  // The runtime this JVM is in: Gramine mounts /dev/attestation, and only inside an SGX enclave does
+  // it contain attestation_type.
+  def runtimeMode(): String =
+    if (new File("/dev/attestation/attestation_type").exists) "sgx"
+    else if (new File("/dev/attestation").exists) "direct"
+    else "native"
+
+  // System properties that are read INSIDE the executors. Executors only get them through
+  // spark.executor.extraJavaOptions, and a missing one does not fail: it silently selects the
+  // default algorithm.
+  val ExecutorSideProps = Seq("OSORT_ALGO", "BITONIC_BLOCK_KB", "OCOMPACT_ALGO", "OSHUFFLE_ALGO", "OHIST_METHOD")
+
+  def prepareExecutors(numWorkers: Int)(implicit sc: SparkContext): Unit = {
+    if (sc.isLocal) return
+
+    // getExecutorInfos lists the driver as well.
+    val registered = sc.statusTracker.getExecutorInfos.length - 1
+    require(registered == numWorkers,
+      s"only $registered of $numWorkers executors registered within spark.scheduler.maxRegisteredResourcesWaitingTime")
+
+    // runJITWarmup must run where OHIST and OALLOC run. In local mode that is this JVM (see main);
+    // across nodes it is every executor, a fresh JVM for every SparkContext. One task per executor:
+    // each has a single core and all tasks are offered at once.
+    val propKeys = ExecutorSideProps
+    val reports = sc.parallelize(0 until numWorkers, numWorkers).mapPartitions { _ =>
+      runJITWarmup(4, 4, 1.5, 2)
+      val env = org.apache.spark.SparkEnv.get
+      Iterator((env.executorId, env.blockManager.blockManagerId.host, runtimeMode(),
+                propKeys.map(k => s"$k=${sys.props.getOrElse(k, "")}").mkString(" ")))
+    }.collect()
+
+    val driverMode = runtimeMode()
+    val driverProps = propKeys.map(k => s"$k=${sys.props.getOrElse(k, "")}").mkString(" ")
+    val wrongMode = reports.filter(_._3 != driverMode)
+    val wrongProps = reports.filter(_._4 != driverProps)
+    require(wrongMode.isEmpty, s"executors not in driver's runtime '$driverMode': " +
+      wrongMode.map(r => s"${r._2}/exec${r._1}=${r._3}").mkString(", "))
+    require(wrongProps.isEmpty, s"executor algorithm properties differ from the driver ($driverProps): " +
+      wrongProps.map(r => s"${r._2}/exec${r._1}: ${r._4}").mkString(", "))
+
+    val warmed = reports.map(_._1).distinct.length
+    val perHost = reports.groupBy(_._2).toSeq.sortBy(_._1).map { case (h, rs) => s"$h x${rs.length}" }.mkString(" | ")
+    println(Console.GREEN + s"[Executors] $registered registered, all in runtime '$driverMode', algorithm properties match the driver" + Console.RESET)
+    println(s"[Executors] JIT warm-up on $warmed executors: $perHost")
+    if (warmed != numWorkers)
+      println(Console.RED + s"[Warning] warm-up reached $warmed of $numWorkers executors" + Console.RESET)
+  }
+
   
   // ===============================================================================================
   // Main function with Loop Logic: InputFiles(ReducerJobs(NumWorkers(Repetitions)))
@@ -199,6 +280,10 @@ object RyaJobs {
     val dateFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
     println(Console.GREEN + s"\n>>> RYA-SPARK-JOBS Started at: ${LocalDateTime.now().format(dateFormatter)}" + Console.RESET)
     println("=========================================================================")
+    // The loader that sees RyaJobs.jar. Under `java -jar` it is the system class loader; under
+    // SparkSubmit it is the child loader SparkSubmit put the JAR in, and the system loader cannot
+    // see Rya classes. Restored after every sc.stop() (see Teardown).
+    val appClassLoader = Thread.currentThread().getContextClassLoader
 
     // Parse comma-separated strings for INPUT_FILES, and map with INPUT_DIRECTORY to get exact path
     val inputDir = sys.props.getOrElse("INPUT_DIRECTORY", "")
@@ -236,6 +321,8 @@ object RyaJobs {
     
     // ===============================================================================================
     // JVM Warmup, NumWeaver = NumReducer = 4, Alpha = 1.5, NumFields = 2
+    // Warms THIS JVM, which only runs OHIST/OALLOC in local mode. Across nodes the executors are
+    // warmed separately after every new SparkContext (prepareExecutors).
     // ===============================================================================================
     runJITWarmup(4, 4, 1.5, 2)
     
@@ -301,6 +388,8 @@ object RyaJobs {
 			// ===============================================================================================
 			// [Spark: Initialize Spark Context]
             implicit val sc: SparkContext = initSparkContext(numWorkers)
+            // Cross-node: all numWorkers executors up, in the driver's runtime, JIT warmed (no-op locally)
+            prepareExecutors(numWorkers)
 	    
 			// =================================
 			// Distributed Loading Initial Data
@@ -327,6 +416,10 @@ object RyaJobs {
 
             // Load base Rya Config (will be dynamically reloaded for each InputFile, numWorkers and ReducerJob)
 			val config = RyaConfig.load(nGlobalTotal, numUniqueKeys, isPrint = true)
+            // PUBLIC wire size of every weaver -> reducer pair: the largest encoded record, or OALLOC's dummy.
+            val recordBytes = math.max(recordsRDD.map(r => FixedLengthRecord.size(r._2)).max(),
+                                       FixedLengthRecord.size(Array.fill(numFields)("DUMMY")))
+            println(s"[Config] RECORD_BYTES         : $recordBytes   (every weaver -> reducer pair is padded to this size)\n")
 	    
             // If checkCorrectness is enabled, we collect the Int Keys to the Driver for further checkCorrectness.
             var inKeys: Array[Int] = null
@@ -368,7 +461,7 @@ object RyaJobs {
             println(s"\n[Step 1] Executing RYA Protocol ...")
             
             // Note: finalReducerRDD_Raw contains Tuple: (ReducerID, (Key, RecordArray))
-            var (finalReducerRDD_Raw, globalHistogram) = RyaProtocol.runRya(recordsRDD, config, numFields, numUniqueKeys, metrics, nGlobalTotal)
+            var (finalReducerRDD_Raw, globalHistogram) = RyaProtocol.runRya(recordsRDD, config, numFields, numUniqueKeys, metrics, nGlobalTotal, recordBytes)
             // By extracting only the .values, we transform the structure to RDD[(Int, Array[String])]: (Key, RecordArray)
             var finalReducerRDD = finalReducerRDD_Raw.values
             
@@ -513,6 +606,11 @@ object RyaJobs {
             PrintResult.printMetrics(repStr, phases, reducerPhase, totalSec, 
                                      hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec, 
                                      hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
+            if (hwListener.peakHeapByExecutor.nonEmpty) {
+              val peaks = hwListener.peakHeapByExecutor.values.map(_ / 1024.0 / 1024.0 / 1024.0)
+              println(f"[5] EXECUTOR JVM HEAP (peak in use since loading, incl. uncollected garbage): " +
+                      f"max ${peaks.max}%.2f GB, mean ${peaks.sum / peaks.size}%.2f GB over ${peaks.size} executors")
+            }
             SaveResult.saveMetricsCsv(config, currentFileName, repStr, phases, reducerPhase, totalSec, 
                                       hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec,
                                       hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
@@ -529,7 +627,9 @@ object RyaJobs {
             sc.stop()
             // Spark's Tungsten engine dynamically generates classes. The Thread ContextClassLoader 
             // keeps references to these massive Native Metaspace objects. We MUST reset it.
-            Thread.currentThread().setContextClassLoader(ClassLoader.getSystemClassLoader)
+            // Reset to the loader main() started with, not the system loader: under SparkSubmit
+            // only that one can load Rya classes for the next SparkContext.
+            Thread.currentThread().setContextClassLoader(appClassLoader)
             finalCollectedData = Array.empty
             globalHistogram = null
             // This is vital for Netty to close TCP sockets and for OS to reclaim Kryo Direct Memory.

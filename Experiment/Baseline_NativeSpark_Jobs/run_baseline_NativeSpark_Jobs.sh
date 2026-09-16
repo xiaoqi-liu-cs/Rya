@@ -73,8 +73,16 @@ export SLEEPING_TIME="20000"       # Milliseconds, here "3000" -> 3s
 # JVM Memory Override
 # Can't be equal or larger than the actual memory size of your VM
 # Our experiment was conducted on a powerful Server, if Xmx is small, then it's easy to get Java OOM
-export XMX_MEM="96G" # Max
-export XMS_MEM="6G" # Initial
+export XMX_MEM="12G" # Max
+export XMS_MEM="2G"  # Initial
+# A task materialises its whole partition as Java objects, so the heap must hold roughly
+# Spark's default 0.6 0.5 will assign 60% of the total memory to Spark, leaving only 40% for remaining algorithms.
+# We can manually assign the max memory for Spark, like 0.1->10%, leaving 90% of memory for remaining algorithms.
+# Keep "false" to use Spark's own defaults (memory.fraction 0.6, storageFraction 0.5). 
+# Set it to "true" ONLY when a run dies with OutOfMemoryError.
+export MANUALLY_SET_SPARK_MEMORY="false"
+export SPARK_MEMORY_FRACTION="0.1"
+export SPARK_MEMORY_STORAGE_FRACTION="0.5"
 # --------------------------------------------------------
 
 
@@ -126,7 +134,9 @@ mkdir -p "$PWD/result_plot"
 # enclave for the SGX run. Only a $PWD under /mnt/ is redirected, and SPARK_TMP_DIR overrides both.
 if [ -z "${SPARK_TMP_DIR:-}" ]; then
   case "$PWD" in
-    /mnt/*) SPARK_TMP_DIR="/tmp/spark_tmp_$(id -u)"
+    # NOT /tmp: under WSL /tmp is a tmpfs, i.e. RAM, so shuffle blocks written there are
+    # taken out of the same memory the JVM heap needs. $HOME is on the real disk.
+    /mnt/*) SPARK_TMP_DIR="$HOME/spark_tmp_$(id -u)"
             echo "[!] \$PWD is on a /mnt passthrough (9p). Using $SPARK_TMP_DIR for spark.local.dir;"
             echo "    set SPARK_TMP_DIR yourself to override." ;;
     *)      SPARK_TMP_DIR="$PWD/spark_tmp" ;;
@@ -134,6 +144,12 @@ if [ -z "${SPARK_TMP_DIR:-}" ]; then
 fi
 export SPARK_TMP_DIR
 mkdir -p "$SPARK_TMP_DIR"
+# Shuffle blocks written to a RAM-backed filesystem compete with the JVM heap for the same memory.
+SPARK_TMP_FSTYPE=$(df --output=fstype "$SPARK_TMP_DIR" | tail -1)
+case "$SPARK_TMP_FSTYPE" in
+  tmpfs|ramfs) echo "[!] $SPARK_TMP_DIR is on $SPARK_TMP_FSTYPE (RAM). Shuffle spill will eat RAM;"
+               echo "    point SPARK_TMP_DIR at a real disk." ;;
+esac
 
 # ===================================================================
 # Start Running Experiment
@@ -215,6 +231,9 @@ $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -DKEY_COLUMN_NAMES="$KEY_COLUMN_NAMES" \
     -DNUM_WORKERS="$NUM_WORKERS" \
     -DSPARK_COMPRESSION="$SPARK_COMPRESSION" \
+    -DMANUALLY_SET_SPARK_MEMORY="$MANUALLY_SET_SPARK_MEMORY" \
+    -DSPARK_MEMORY_FRACTION="$SPARK_MEMORY_FRACTION" \
+    -DSPARK_MEMORY_STORAGE_FRACTION="$SPARK_MEMORY_STORAGE_FRACTION" \
     -DSTORE_IN_CACHE="$STORE_IN_CACHE" \
     -DCHECK_CORRECTNESS="$CHECK_CORRECTNESS" \
     -DSAVE_RESULT="$SAVE_RESULT" \

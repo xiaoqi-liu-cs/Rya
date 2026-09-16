@@ -26,13 +26,22 @@ object NonObliviousJobsFunctions {
       globalHistogram: scala.collection.Map[Int, Int],
       alpha: Double,
       delta: Double,
-      numUniqueKeys: Int
+      numUniqueKeys: Int,
+      beta: Double
   )(implicit sc: SparkContext): (RDD[(Int, Array[String])], Array[(Int, Array[String])]) = {
     jobType.toLowerCase match {
     
       case "histogram" =>
-        val jobResultRDD = runHistogram(finalReducerRDD, metrics)
-        (jobResultRDD, Array.empty[(Int, Array[String])])
+        if (beta == 1.0) {
+          // With BETA = 1 the HIST phase already holds the exact global histogram, as Rya's OHIST does.
+          // Answer from it on the driver and return an empty RDD, so ALLOC and the reducers never run.
+          val collectedArr = runHistogramFromHIST(globalHistogram, metrics, numReducers)
+          (sc.emptyRDD[(Int, Array[String])], collectedArr)
+        } else {
+          // A sampled histogram (BETA < 1) is only an estimate, so the counts must come from the reducers.
+          val jobResultRDD = runHistogram(finalReducerRDD, metrics)
+          (jobResultRDD, Array.empty[(Int, Array[String])])
+        }
     
       case "globalsort" =>
         val jobResultRDD = runGlobalSort(finalReducerRDD, metrics, numReducers)
@@ -63,6 +72,24 @@ object NonObliviousJobsFunctions {
         println(Console.RED + s"Unknown Job Type: $jobType. Skip Reducer-Side Job!" + Console.RESET)
         (finalReducerRDD, Array.empty[(Int, Array[String])])
     }
+  }
+
+  // ===============================================================================================
+  // Job: Histogram from the HIST phase (BETA = 1), the counterpart of Rya's runHistogram.
+  // The reducers compute nothing: the driver turns the exact global histogram into result rows.
+  // ===============================================================================================
+  def runHistogramFromHIST(globalHistogram: scala.collection.Map[Int, Int], metrics: WeaveMetrics, numReducers: Int): Array[(Int, Array[String])] = {
+    // Capture Driver execution time
+    val startDriver = System.nanoTime()
+    val histData = new Array[(Int, Array[String])](globalHistogram.size)
+    var i = 0
+    for ((key, count) <- globalHistogram) {
+      histData(i) = (key, Array(key.toString, count.toString))
+      i += 1
+    }
+    // Record Driver execution time
+    metrics.reducerJobTimeAcc.add((System.nanoTime() - startDriver) * numReducers)
+    histData
   }
 
   // ===============================================================================================

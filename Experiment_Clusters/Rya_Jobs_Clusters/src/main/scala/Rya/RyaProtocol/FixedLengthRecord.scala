@@ -1,0 +1,61 @@
+package Rya
+
+import java.nio.ByteBuffer
+import java.nio.charset.StandardCharsets.UTF_8
+
+// ===============================================================================================
+// Fixed-length wire format of the weaver -> reducer shuffle.
+//
+// Kryo writes an Array[String] field by field and writes a repeated object only once, so a real
+// NY Taxi record takes ~109 B while OALLOC's dummy (one "DUMMY" object referenced numFields times)
+// takes 40 B, and the byte size of a shuffle block reveals how many dummies it holds. Every pair is
+// therefore shipped as ONE byte array of a PUBLIC length, which Kryo writes as length + bytes, the
+// same for reals and dummies. The reducer decodes it back to (key, Array[String]).
+//
+// Layout: [key: 4 B][numFields: varint]([field length: varint][UTF-8 bytes])*[zero padding]
+// ===============================================================================================
+object FixedLengthRecord {
+
+  /** Encoded size of a record, before padding. */
+  def size(record: Array[String]): Int = {
+    var s = 4 + varIntSize(record.length)
+    for (f <- record) { val n = f.getBytes(UTF_8).length; s += varIntSize(n) + n }
+    s
+  }
+
+  /** (key, record) as exactly `length` bytes. Throws BufferOverflowException if it needs more. */
+  def encode(key: Int, record: Array[String], length: Int): Array[Byte] = {
+    val buf = ByteBuffer.allocate(length)   // zero-filled, so the tail is the padding
+    buf.putInt(key)
+    putVarInt(buf, record.length)
+    for (f <- record) { val b = f.getBytes(UTF_8); putVarInt(buf, b.length); buf.put(b) }
+    buf.array()
+  }
+
+  def decode(bytes: Array[Byte]): (Int, Array[String]) = {
+    val buf = ByteBuffer.wrap(bytes)
+    val key = buf.getInt()
+    val record = Array.fill(getVarInt(buf)) {
+      val n = getVarInt(buf)
+      val f = new String(bytes, buf.position(), n, UTF_8)
+      buf.position(buf.position() + n)
+      f
+    }
+    (key, record)
+  }
+
+  private def varIntSize(v: Int): Int =
+    if (v < (1 << 7)) 1 else if (v < (1 << 14)) 2 else if (v < (1 << 21)) 3 else if (v < (1 << 28)) 4 else 5
+
+  private def putVarInt(buf: ByteBuffer, v: Int): Unit = {
+    var x = v
+    while ((x & ~0x7F) != 0) { buf.put(((x & 0x7F) | 0x80).toByte); x >>>= 7 }
+    buf.put(x.toByte)
+  }
+
+  private def getVarInt(buf: ByteBuffer): Int = {
+    var x = 0; var shift = 0; var b = 0
+    do { b = buf.get(); x |= (b & 0x7F) << shift; shift += 7 } while ((b & 0x80) != 0)
+    x
+  }
+}

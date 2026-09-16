@@ -1,28 +1,34 @@
 #!/bin/bash
 
 # ==============================================================================
-# RYA Protocol Config & Run
+# RYA Protocol Config & Run -- cross-node
+#   driver on the master, NUM_WORKERS executors (= weavers = reducers) on the workers
+#
+# Run on the master, with the Spark cluster already started ($SPARK_HOME/sbin/start-all.sh).
 # ==============================================================================
 
 # =============== [CONFIGURATION SECTION] ================
 # -------------- [Configure Execution Mode] --------------
 # Execution Mode Selection: "native" (no gramine), "direct" (gramine-direct), or "sgx" (gramine-sgx)
+# Applies to the driver on the master AND to every executor on the workers.
 EXEC_MODE="sgx"
 
 # --------------------- [re-build?] ----------------------
-# Only rebuild java .jar, we will always refresh SGX manifest/signature
+# Only rebuild java .jar on the master. It is copied to every node either way,
+# and the driver manifest is only re-signed when its template changes.
 export RE_BUILD="true"
 # --------------------------------------------------------
 
 # ------------------ [Configure Input] -------------------
-# Gramine SGX only supports exact address, no "../../"
-export INPUT_DIRECTORY="/home/cc/Rya/Python_Generate_Data/data_benchmark/"
+# Every node reads its input from its own disk, so the files are copied from the master
+# to the same path on every worker before the run (skipped when already identical).
+# Must be under /opt/rya for direct/sgx: the only data path the enclaves mount.
+export INPUT_DIRECTORY="/opt/rya/data/"
 # Can contain one file or multiple comma-separated files
-export INPUT_FILES="random_2^20Rows_2^14Keys.csv,random_2^22Rows_2^14Keys.csv,random_2^24Rows_2^14Keys.csv,random_2^26Rows_2^14Keys.csv"
+export INPUT_FILES="random_2^20Rows_2^14Keys_2Cols.csv,random_2^22Rows_2^14Keys_2Cols.csv,random_2^24Rows_2^14Keys_2Cols.csv,random_2^26Rows_2^14Keys_2Cols.csv"
 export KEY_COLUMN_NAMES="column0,column0,column0,column0"
 # Real Datasets Example:
-# export INPUT_DIRECTORY="/home/cc/Rya/Datasets/processed_data/"
-# INPUT_FILES="Enron_Exploded_Rya_Input_2^26.csv,yellow_tripdata_20212022_Rya_Input_2^25.csv"
+# INPUT_FILES="Enron_Exploded_Rya_Input_2^26.csv,yellow_tripdata_20152026_Rya_Input_2^25.csv"
 # export KEY_COLUMN_NAMES="Word,pulocationid"
 # For PageRank:
 # INPUT_FILES="pokec-relations_Rya_Input_2^24.csv"
@@ -30,9 +36,9 @@ export KEY_COLUMN_NAMES="column0,column0,column0,column0"
 # --------------------------------------------------------
 
 # ------------- [Configure Spark MapReduce] --------------
-# NUM_REDUCERS = NUM_WEAVERS = SPARK_CORES = NUM_WORKERS
-export NUM_WORKERS="2,4,8"        # Can choose multiple NUM_WORKER to run step by step.
-export SPARK_LOCAL_IP="127.0.0.1" # Resolve Loopback IP Warning
+# NUM_REDUCERS = NUM_WEAVERS = executors = NUM_WORKERS. One core per executor, 4 per worker node,
+# so each value can be at most 32. Can choose multiple NUM_WORKERS to run step by step.
+export NUM_WORKERS="32"
 # --------------------------------------------------------
 
 # ---------------- [Configure Algorithms] ----------------
@@ -70,7 +76,7 @@ export ALPHA="2"                   # Dummy factor for OALLOC
 
 # ------------ [Configure Reducer-side Job] --------------
 # The specific Reducer-side Job to run.
-# Options: "histogram", "globalsort", "median", "invertedindex", "pagerank".  
+# Options: "histogram", "globalsort", "median", "invertedindex", "pagerank".
 # Set REDUCER_JOB="" to skip the Reducer-Side Job, only do Rya MapReduce Shuffle
 export REDUCER_JOBS=",globalsort,median,invertedindex,pagerank" # Can choose multiple REDUCER_JOB to run step by step.
 
@@ -78,10 +84,17 @@ export REDUCER_JOBS=",globalsort,median,invertedindex,pagerank" # Can choose mul
 # Specify which column do you want to consider as docID when processing invertedIndex Job.
 # Must be an integer, the index of the column you want.
 export DOC_ID_COLUMN_INDEX="1" # Only for REDUCER_JOB="invertedindex"
+# Specify which column holds the value whose per-key median the "median" job computes.
+# Must be an INTEGER column (0-based index): a value that does not parse counts as 0, and the
+# median correctness check then fails. NY Taxi: 8 (dolocationid); random_*Cols.csv: 1.
+export VALUE_COLUMN_INDEX="1" # Only for REDUCER_JOB="median"
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------
-# Spark switches its payload compressors on by default (spark.shuffle.compress, spark.shuffle.spill.compress and spark.broadcast.compress), 
+# sgx only: also run ../Test_Gramine_SparkPi/verify-enclaves.sh during the run and append its
+# report to the run's log (needs NUM_WORKERS = 32, i.e. 4 executors on every worker node).
+export VERIFY_ENCLAVES="false"
+# Spark switches its payload compressors on by default (spark.shuffle.compress, spark.shuffle.spill.compress and spark.broadcast.compress),
 # and it compresses a block BEFORE encrypting it, so the ciphertext LENGTH  is not oblivious and depends on key distribution.
 # We therefore keep compression OFF.
 export SPARK_COMPRESSION="false"   # "true" restores Spark default compression.
@@ -89,13 +102,15 @@ export SPARK_COMPRESSION="false"   # "true" restores Spark default compression.
 export STORE_IN_CACHE="false"      # Set to "true" trigger the ".persist(StorageLevel.MEMORY_AND_DISK_SER)" and store the result for futher use.
 # The "STORE_IN_CACHE" will automatically set to be "true" when any of the following 2 is "true".
 export CHECK_CORRECTNESS="false"   # Set to "true" to verify correctness of our algorithm.
-export SAVE_RESULT="false"         # Set to "true" to save the result to Reducer_Results/
+export SAVE_RESULT="false"         # Set to "true" to save the result to Reducer_Results/ (per-reducer files: /opt/rya/results/ on each worker)
 # REPETITIONS - TOTAL number of runs per experiment.
 # The FIRST repetition is a WARM-UP, run #1 is reliably slower.
 # So the median is taken over (REPETITIONS - 1) measured runs:
 #     REPETITIONS=4  ->  1 warm-up + 3 measured, median of 3   <- recommended
 #     REPETITIONS=2  ->  1 warm-up + 1 measured, median = that single run
 #     REPETITIONS=1  ->  no warm-up; the single run IS the measured run
+# Every repetition has its own SparkContext, so in sgx mode each one first waits
+# for all executor enclaves to be created (minutes; not part of the measured time).
 export REPETITIONS="4"
 # Allow system to sleep while release memory between every repetition,
 # otherwise, it's easy to get OOM and killed by system when memory is not enough.
@@ -103,112 +118,33 @@ export SLEEPING_TIME="20000"       # Milliseconds, here "3000" -> 3s
 # --------------------------------------------------------
 
 # ------------------- [Configure JVM] --------------------
-# JVM Memory Override
-# Can't be equal or larger than the actual memory size of your VM
-# Our experiment was conducted on a powerful Server, if Xmx is small, then it's easy to get Java OOM
-export XMX_MEM="96G" # Max
-export XMS_MEM="6G" # Initial
+# Heaps are cluster-wide settings in $SPARK_HOME/conf/spark-defaults.conf
+# (Clusters_Setup/01-setup-spark-scala.sh), identical for every arm:
+#   driver   spark.driver.memory   = 96g  (128G driver enclave on the master)
+#   executor spark.executor.memory = 25g  (32G enclave per executor)
 # --------------------------------------------------------
 
 
 
 # ===================================================================
-# Pre-check all Input Files and Key Column Names before Experiment
-# ===================================================================
-echo -e "\n===================================================================="
-echo "0. Validating Input Files and Key Columns..."
-IFS=',' read -r -a files_array <<< "$INPUT_FILES"
-IFS=',' read -r -a keys_array <<< "$KEY_COLUMN_NAMES"
-
-if [ "${#files_array[@]}" -ne "${#keys_array[@]}" ]; then
-    echo "[Error] The number of INPUT_FILES (${#files_array[@]}) does not match KEY_COLUMN_NAMES (${#keys_array[@]})!"
-    exit 1
-fi
-
-for i in "${!files_array[@]}"; do
-    full_path="${INPUT_DIRECTORY}${files_array[$i]}"
-    key_col="${keys_array[$i]}"
-
-    # Check if file exists
-    if [ ! -f "$full_path" ]; then
-        echo "[Error] File does not exist: $full_path"
-        exit 1
-    fi
-
-    # Read the first line (header) and strip carriage returns (\r)
-    header=$(head -n 1 "$full_path" | tr -d '\r')
-    
-    # Check if the key column exists in the header
-    if [[ "$header" != *"$key_col"* ]]; then
-        echo "[Error] Key column '$key_col' not found in the header of $full_path"
-        echo "        Actual Header: $header"
-        exit 1
-    fi
-    echo "  [✓] Validated: ${files_array[$i]} (Key Column: $key_col)"
-done
-echo "All Input Files validated successfully."
-echo "===================================================================="
-
-# Make sure these working directory exist for SGX mount.
-mkdir -p "$PWD/Reducer_Results"
-mkdir -p "$PWD/result_plot"
-# spark.local.dir is where Spark writes every shuffle block. It has to live on a LOCAL Linux
-# filesystem. Under WSL2 a $PWD beneath /mnt/ is a 9p passthrough to the Windows filesystem, and
-# Spark's shuffle is a many-small-writes workload, which is the worst case for 9p.
-# The default stays $PWD/spark_tmp because the Gramine manifest mounts that directory into the
-# enclave for the SGX run. Only a $PWD under /mnt/ is redirected, and SPARK_TMP_DIR overrides both.
-if [ -z "${SPARK_TMP_DIR:-}" ]; then
-  case "$PWD" in
-    /mnt/*) SPARK_TMP_DIR="/tmp/spark_tmp_$(id -u)"
-            echo "[!] \$PWD is on a /mnt passthrough (9p). Using $SPARK_TMP_DIR for spark.local.dir;"
-            echo "    set SPARK_TMP_DIR yourself to override." ;;
-    *)      SPARK_TMP_DIR="$PWD/spark_tmp" ;;
-  esac
-fi
-export SPARK_TMP_DIR
-mkdir -p "$SPARK_TMP_DIR"
-
-# ===================================================================
 # Start Running Experiment
 # ===================================================================
+source "$(dirname "${BASH_SOURCE[0]}")/cmds_Rya_Jobs_Clusters.sh"
+
 echo -e "\n===================================================================="
-echo "1. Building the Fat Jar (via sbt-assembly)..."
-JAR_PATH="target/scala-2.12/RyaJobs.jar" # Note: Jar name relies on build.sbt settings
-if [ "$RE_BUILD" == "true" ]; then
-    echo "[RE_BUILD] Rebuilding Scala Fat Jar..."
-    sbt -batch clean 'set assembly / mainClass := Some("Rya.RyaJobs")' assembly < /dev/null
-    # stdin redirected: sbt puts the terminal into raw/non-blocking mode and does not
-    # always restore it, which can make the shell's own read of this script fail with
-    # "error reading input file: No data available" on the next line.
-else
-    echo "[RE_BUILD=false] Skip rebuilding existing jar."
-fi
-if [ ! -f "$JAR_PATH" ]; then
-    echo "[Error] Fat Jar build missing: $JAR_PATH"
-    exit 1
-fi
-if ! jar tf "$JAR_PATH" >/dev/null 2>&1; then
-    echo "[Error] Jar invalid, need rebuild!"
-    exit 1
-fi
+echo "0. Checking the Cluster, then Copying Input Files to All Workers..."
+check_cluster "$NUM_WORKERS"
+sync_inputs "$INPUT_FILES" "$KEY_COLUMN_NAMES"
 echo "===================================================================="
 
 echo -e "\n===================================================================="
-echo "2. Preparing Environment: Mode = ${EXEC_MODE^^} (via Makefile)..."
-if [ "$EXEC_MODE" == "sgx" ]; then
-    echo "Building Gramine SGX Signature..."
-    make clean
-    make SGX=1
-    RUN_CMD="gramine-sgx"
-elif [ "$EXEC_MODE" == "direct" ]; then
-    echo "Building Gramine Direct Manifest..."
-    make clean
-    make SGX=0
-    RUN_CMD="gramine-direct"
-else
-    echo "Native Java Execution (No Gramine needed)..."
-    RUN_CMD=""
-fi
+echo "1. Building RyaJobs.jar and Copying it to All Nodes..."
+build_and_distribute_jar
+echo "===================================================================="
+
+echo -e "\n===================================================================="
+echo "2. Preparing Environment: Mode = ${EXEC_MODE^^}..."
+prepare_mode
 echo "===================================================================="
 
 echo -e "\n===================================================================="
@@ -218,50 +154,13 @@ echo "Input Directory: $INPUT_DIRECTORY"
 echo "Input Files: $INPUT_FILES"
 echo "Key Column Names: $KEY_COLUMN_NAMES"
 echo ""
-echo "JVM Memory: Xmx (Max): $XMX_MEM, Xms (Initial): $XMS_MEM"
-echo "Command Runner: ${RUN_CMD:-"Native Java (no gramine)"}"
+echo "Driver: ${DRIVER_CMD[*]} on $MASTER_IP, heap $DRIVER_MEM"
+echo "Executors: RYA_ENCLAVE_MODE=$EXECUTOR_MODE on ${#WORKERS[@]} worker nodes"
 echo ""
 echo "# ------------------- [Rya Configure] ---------------------"
-echo "Number of Workers (Weavers, Reducers, Spark Cores): $NUM_WORKERS"
+echo "Number of Workers (Weavers, Reducers, Executors): $NUM_WORKERS"
 echo "Reducer Jobs: ${REDUCER_JOBS:-"Skip Reducer Jobs (Only Rya MapReduce Shuffle)"}"
 echo "alpha: $ALPHA"
 echo -e "====================================================================\n"
 
-# Run the RyaJobs.jar by "-jar $JAR_PATH".
-# --XX for JVM Native Memory and GC constraints to prevent SGX EPC malloc failures.
-# --add-opens to mute Kryo/Spark reflective access warnings.
-# -Dlog4j to mute Spark "rm -f" warnings.
-# spark.local.dir indicates the working dir of spark in TEE.
-$RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
-    -XX:+UseG1GC \
-    -XX:MaxMetaspaceSize=512m \
-    -XX:ReservedCodeCacheSize=256m \
-    -XX:MaxDirectMemorySize=8G \
-    --add-opens=java.base/java.nio=ALL-UNNAMED \
-    --add-opens=java.base/sun.nio.ch=ALL-UNNAMED \
-    --add-opens=java.base/java.lang.invoke=ALL-UNNAMED \
-    --add-opens=java.base/java.util=ALL-UNNAMED \
-    --add-opens=java.base/java.lang=ALL-UNNAMED \
-    -Dlog4j.configuration="file:$PWD/spark-log4j.properties" \
-    -Dspark.local.dir="$SPARK_TMP_DIR" \
-    -DINPUT_DIRECTORY="$INPUT_DIRECTORY" \
-    -DINPUT_FILES="$INPUT_FILES" \
-    -DKEY_COLUMN_NAMES="$KEY_COLUMN_NAMES" \
-    -DOSORT_ALGO="$OSORT_ALGO" \
-    -DBITONIC_BLOCK_KB="$BITONIC_BLOCK_KB" \
-    -DOCOMPACT_ALGO="$OCOMPACT_ALGO" \
-    -DOHIST_METHOD="$OHIST_METHOD" \
-    -DOSHUFFLE_ALGO="$OSHUFFLE_ALGO" \
-    -DNUM_WORKERS="$NUM_WORKERS" \
-    -DBATCH_SIZE="$BATCH_SIZE" \
-    -DALPHA="$ALPHA" \
-    -DSPARK_COMPRESSION="$SPARK_COMPRESSION" \
-    -DSTORE_IN_CACHE="$STORE_IN_CACHE" \
-    -DCHECK_CORRECTNESS="$CHECK_CORRECTNESS" \
-    -DSAVE_RESULT="$SAVE_RESULT" \
-    -DREPETITIONS="$REPETITIONS" \
-    -DSLEEPING_TIME="$SLEEPING_TIME" \
-    -DREDUCER_JOBS="$REDUCER_JOBS" \
-    -DDOC_ID_COLUMN_INDEX="$DOC_ID_COLUMN_INDEX" \
-    -jar "$JAR_PATH"
-
+run_rya "$INPUT_FILES" "$KEY_COLUMN_NAMES" "$REDUCER_JOBS" "$NUM_WORKERS"

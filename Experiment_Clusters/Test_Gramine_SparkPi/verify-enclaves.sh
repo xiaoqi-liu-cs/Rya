@@ -55,7 +55,7 @@ echo "executors=$total in_enclave=$enclaved"
 # at a fixed sleep routinely catches one node with its enclaves up and the
 # other with none - which looks exactly like a real failure and is not.
 EXPECTED="${1:-4}"
-TIMEOUT="${2:-420}"
+TIMEOUT="${2:-6000}"
 
 echo "waiting for $EXPECTED executors per node, up to ${TIMEOUT}s"
 echo "(four 32 GiB enclaves take roughly 160-280s to create)"

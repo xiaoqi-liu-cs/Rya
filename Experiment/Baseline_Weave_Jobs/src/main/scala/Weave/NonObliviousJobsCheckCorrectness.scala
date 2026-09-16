@@ -14,7 +14,12 @@ object NonObliviousJobsCheckCorrectness {
   def runCheckCorrectness(jobType: String, jobResultRDD: RDD[(Int, Array[String])], finalCollectedData: Array[(Int, Array[String])], inKeys: Array[Int], inRecords: Array[Array[String]] = null): Unit = {
 
     jobType.toLowerCase match {
-      case "histogram" => checkHistogramRDD(jobResultRDD, inKeys)
+      case "histogram" =>
+        // BETA = 1 answers from the HIST phase (a driver-side array); otherwise the reducers' RDD holds the result.
+        if (finalCollectedData.nonEmpty) {
+          println("\n      [Check Correctness] Validating Histogram Result (taken from the HIST phase, BETA = 1)...")
+          checkHistogramCounts(finalCollectedData.filter(_._1 != Int.MaxValue), inKeys)
+        } else checkHistogramRDD(jobResultRDD, inKeys)
       case "globalsort" => checkGlobalSort(jobResultRDD, inKeys)
       case "median" => checkMedian(jobResultRDD, inKeys, inRecords)
       case "invertedindex" => checkInvertedIndex(jobResultRDD, inKeys)
@@ -29,25 +34,6 @@ object NonObliviousJobsCheckCorrectness {
         println(Console.YELLOW + s"Job Type is empty. Skipping Reducer Job CheckCorrectness!" + Console.RESET)
       case _ => 
         println(Console.RED + s"No correctness check defined for this job. Skip!" + Console.RESET)
-    }
-  }
-
-  // ===============================================================================================
-  // Check Correctness for Histogram
-  // ===============================================================================================
-  def checkHistogram(finalCollectedData: Array[(Int, Array[String])], inKeys: Array[Int]): Unit = {
-    println("\n      [Check Correctness] Validating Histogram Result...")
-    // The sum of all counts should exactly match the number of original real records (inKeys.length)
-    val expectedTotalWords = inKeys.length
-    
-    // Sum all counts from the results: record._2(1) is the count
-    // Array index 1 holds the count in our modified Tuple format
-    val actualTotalWords = finalCollectedData.map(_._2(1).toInt).sum
-    
-    if (expectedTotalWords == actualTotalWords) {
-      println(Console.GREEN + s"      [✓] Histogram Check Passed: Total counted words ($actualTotalWords) matches original!" + Console.RESET)
-    } else {
-      println(Console.RED + s"      [X] Histogram Check FAILED: Expected sum $expectedTotalWords, got $actualTotalWords." + Console.RESET)
     }
   }
   
@@ -65,7 +51,12 @@ object NonObliviousJobsCheckCorrectness {
     val collected = jobResultRDD.collect()
     val realOut = collected.filter(_._1 != Int.MaxValue)
     println(f"      Output envelope: ${collected.length} slots, ${realOut.length} real, ${collected.length - realOut.length} dummy")
+    checkHistogramCounts(realOut, inKeys)
+  }
 
+  // Checks 1-3 on the real (key, Array(key, count)) rows. Shared by the reducers' RDD and by the
+  // driver-side array that BETA = 1 takes from the HIST phase.
+  def checkHistogramCounts(realOut: Array[(Int, Array[String])], inKeys: Array[Int]): Unit = {
     // Check 1: the counts sum to the number of original real records.
     val actualTotal = realOut.map(_._2(1).toLong).sum
     if (actualTotal == inKeys.length.toLong)

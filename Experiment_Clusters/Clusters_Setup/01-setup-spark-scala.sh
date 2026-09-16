@@ -138,6 +138,24 @@ fi
 
 echo "=== Rya setup 1/2 | $(hostname) | $ROLE $LOCAL_IP | master $MASTER_IP | Spark $SPARK_VERSION ==="
 
+# --- RPC authentication secret -----------------------------------------------
+# Every arm sets spark.network.crypto.enabled (AES on RPC and shuffle traffic),
+# which requires spark.authenticate. A standalone cluster has no way to hand out
+# a per-application secret, so the Master, every Worker and every driver must
+# share one: a driver cannot even register with a Master that does not
+# authenticate, and executors get the secret from the Worker that launches them.
+# Generated once on the master; sync_workers carries it to the workers with the
+# rest of this folder. Keep it out of git.
+SECRET_FILE="${SCRIPT_DIR}/spark-auth.secret"
+if [[ ! -s "$SECRET_FILE" ]]; then
+    [[ "$ROLE" == "master" ]] || {
+        echo "ERROR: $SECRET_FILE not found. Run this script on the master first, then sync_workers." >&2
+        exit 1
+    }
+    (umask 077; openssl rand -hex 32 > "$SECRET_FILE")
+fi
+AUTH_SECRET="$(cat "$SECRET_FILE")"
+
 # --- Shell environment -------------------------------------------------------
 # The block is deleted and rewritten on every run, never appended only when
 # absent. An append-if-absent guard keys on the marker, so a node that already
@@ -210,6 +228,10 @@ spark.executor.cores        ${EXECUTOR_CORES}
 spark.local.dir             /var/tmp/spark-local
 
 spark.serializer            org.apache.spark.serializer.KryoSerializer
+
+# Read by the Master and Worker daemons too; see "RPC authentication secret".
+spark.authenticate          true
+spark.authenticate.secret   ${AUTH_SECRET}
 
 # Event logging must stay OFF for anything that runs inside an enclave.
 # Spark asks Hadoop to chmod the log file; with no native-hadoop library
