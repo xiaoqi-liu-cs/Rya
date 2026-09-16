@@ -1,19 +1,19 @@
-package Rya
+package NativeSpark
 
 import org.apache.spark.rdd.RDD
 import org.apache.spark.TaskContext
 import java.io.File
 
-object SaveResult {
+object NativeSparkSaveResult {
 
   // ===============================================================================================
   // Save execution times and metrics to CSV
   // ===============================================================================================
-  // Columns: every phase contributes IN / CPU / OUT / TOTAL, in that order, so that a spreadsheet
-  // can compare the CPU columns of the four baselines directly. NOTE: the header changed when the
+  // Columns: every phase contributes IN / CPU / OUT / TOTAL, in that order, so a spreadsheet can
+  // compare the CPU columns of the four baselines directly. NOTE: the header changed when the
   // breakdown was introduced - delete an old ./result_plot/result.csv before the first new run,
   // otherwise the rows will not line up with the header already in the file.
-  def saveMetricsCsv(config: RyaConfig, currentFileName: String, repStr: String,
+  def saveMetricsCsv(config: NativeSparkConfig, currentFileName: String, repStr: String,
                      phases: Seq[PhaseTime], reducer: PhaseTime, totalWallClock: Double,
                      jvmGCTime: Double, shuffleReadMB: Double, shuffleWriteMB: Double,
                      fetchWaitTime: Double, writeTime: Double,
@@ -26,14 +26,14 @@ object SaveResult {
     val all = phases :+ reducer
     if (needsHeader) {
       val phaseCols = all.map(p => s"${p.name}_IN(s),${p.name}_CPU(s),${p.name}_OUT(s),${p.name}_TOTAL(s)").mkString(",")
-      fwCsv.write("Baseline,OSORT_ALGO,InputFile,ReducerJob,NumWorkers,Alpha,Repetition," + phaseCols +
+      fwCsv.write("Baseline,SortMode,InputFile,ReducerJob,NumWorkers,Param,Repetition," + phaseCols +
                   ",PROTOCOL_CPU(s),ALL_PHASE_CPU(s),TOTAL_TIME(s),JVM_GC_TIME(s),SHUFFLE_READ_WAIT(s),SHUFFLE_WRITE_DISK(s),SHUFFLE_READ(MB),SHUFFLE_WRITE(MB),MEM_SPILL(MB),DISK_SPILL(MB),SERIALIZATION(s)\n")
     }
 
     val phaseVals = all.map(p => s"${p.in},${p.cpu},${p.out},${p.total}").mkString(",")
     val protocolCpu = phases.map(_.cpu).sum
     val allCpu = protocolCpu + reducer.cpu
-    fwCsv.write(s"Rya,${config.osortAlgo},$currentFileName,${config.jobType},${config.numWeavers},${config.alpha},$repStr," +
+    fwCsv.write(s"NativeSpark,-,$currentFileName,${config.jobType},${config.numReducers},-,$repStr," +
                 s"$phaseVals,$protocolCpu,$allCpu,$totalWallClock,$jvmGCTime,$fetchWaitTime,$writeTime,$shuffleReadMB,$shuffleWriteMB,$memSpillMB,$diskSpillMB,$serTimeSec\n")
     fwCsv.close()
   }
@@ -42,13 +42,12 @@ object SaveResult {
   // Dispatcher to dynamically call the correct Save function
   // ===============================================================================================
   def save(
-      config: RyaConfig,
+      config: NativeSparkConfig,
       jobResultRDD: RDD[(Int, Array[String])], 
       finalCollectedData: Array[(Int, Array[String])],
       originalHeader: Array[String],
       numFields: Int
   ): Unit = {
-    if (!config.saveResult) return
 
     println("\n[Step 4.5] Reducer Local Save Executing...")
     
@@ -61,7 +60,8 @@ object SaveResult {
     }
 
     config.jobType.toLowerCase match {
-      case "histogram" => saveHistogram(finalCollectedData)
+      // Master-side assembly from the reducers' RDD, the same flow as saveMedian.
+      case "histogram" => saveHistogram(NativeSparkJobsFunctions.mergeHistogram(jobResultRDD.filter(_._1 != Int.MaxValue).collect()))
       case "globalsort" | "" | "none" => saveRecords(jobResultRDD, originalHeader, numFields)
       case "median" => saveMedian(jobResultRDD, originalHeader)
       case "invertedindex" => saveInvertedIndex(jobResultRDD, numFields)
@@ -71,41 +71,25 @@ object SaveResult {
   }
 
   // ===============================================================================================
-  // Where a reducer writes its own file. That code runs inside an executor, whose working directory
-  // is a per-application directory under $SPARK_HOME/work on its worker node, so "./Reducer_Results"
-  // does not exist there. Cross-node it is a fixed directory on every node under /opt/rya, which the
-  // executor enclave mounts; locally it stays ./Reducer_Results next to the driver's files.
-  // ===============================================================================================
-  private def reducerOutputDir(rdd: RDD[_]): String =
-    if (rdd.sparkContext.isLocal) "./Reducer_Results" else "/opt/rya/results/Reducer_Results"
-
-  // ===============================================================================================
   // Save Records for general cases, each reducer writing its own result
   // ===============================================================================================
   private def saveRecords(rdd: RDD[(Int, Array[String])], header: Array[String], numFields: Int): Unit = {
-    val outDir = reducerOutputDir(rdd)
     rdd.foreachPartition { iter =>
       if (iter.hasNext) {
         val currentReducerId = TaskContext.get().partitionId()
-        new File(outDir).mkdirs()
-        val outputFile = new File(s"$outDir/Reducer_$currentReducerId.csv")
+        val outputFile = new File(s"./Reducer_Results/Reducer_$currentReducerId.csv")
         val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
         
         bw.write(DataLoader.formatCsvRow(header) + "\n")
-        val dummyRowStr = Array.fill(numFields)("DUMMY").mkString(",") + "\n"
         
         while(iter.hasNext) {
           val recordTuple = iter.next()
-          if (recordTuple._1 != Int.MaxValue) { // if !isDummy
-            bw.write(DataLoader.formatCsvRow(recordTuple._2) + "\n")
-          } else {
-            bw.write(dummyRowStr)
-          }
+          bw.write(DataLoader.formatCsvRow(recordTuple._2) + "\n") // === [MODIFIED BY AI] === _3 to _2
         }
         bw.close()
       }
     }
-    println(Console.GREEN + s"      [✓] Saved Distributed Records (Sort/Raw) to $outDir/Reducer_i.csv on each reducer's node" + Console.RESET)
+    println(Console.GREEN + s"      [✓] Saved Distributed Records (Sort/Raw) to ./Reducer_Results/Reducer_i.csv" + Console.RESET)
   }
 
   // ===============================================================================================
@@ -125,7 +109,13 @@ object SaveResult {
     }
   }
   // ===============================================================================================
-  // Median (per key)
+  // MASTER-SIDE ASSEMBLY - Median (per key)
+  //
+  // Every reducer emitted exactly n_r slots so that its output volume carries no information about
+  // how many distinct keys it holds. Of those slots, the real ones each carry the median record of
+  // one group. The master is the first place where the dummies may be dropped, because dropping
+  // them here reveals only the size of the FINAL RESULT (the number of distinct keys in the whole
+  // dataset), which is the output size and is released to the client anyway.
   // ===============================================================================================
   private def saveMedian(rdd: RDD[(Int, Array[String])], header: Array[String]): Unit = {
     if (rdd == null) return
@@ -139,7 +129,13 @@ object SaveResult {
     println(Console.GREEN + s"      [OK] Saved ${medians.length} per-key medians to ${outputFile.getPath}" + Console.RESET)
   }
   // ===============================================================================================
-  // Inverted Index (per key)
+  // MASTER-SIDE ASSEMBLY - Inverted Index (per key)
+  //
+  // The reducers deliver the FLAT stream of <Word, DocID> pairs, already grouped by word: a word's
+  // postings are one contiguous run. Assembling a posting list is therefore a cut, not a
+  // concatenation - the master walks the stream once and starts a new list wherever the word
+  // changes. This is the only place a variable-length list is materialised, and it happens in the
+  // trusted coordinator, so no data-dependent allocation ever occurs inside a reducer enclave.
   // ===============================================================================================
   private def saveInvertedIndex(rdd: RDD[(Int, Array[String])], numFields: Int): Unit = {
     if (rdd == null) return
@@ -158,17 +154,18 @@ object SaveResult {
     println(Console.GREEN + s"      [OK] Assembled ${lists.size} posting lists from ${stream.length} postings -> ${outputFile.getPath}" + Console.RESET)
   }
 
+
+
+
   // ===============================================================================================
   // Save PageRank
   // Runs distributively and pads Dummies to disk to maintain Volume Obliviousness!
   // ===============================================================================================
   private def savePageRank(rdd: RDD[(Int, Array[String])], numFields: Int): Unit = {
-    val outDir = reducerOutputDir(rdd)
     rdd.foreachPartition { iter =>
       if (iter.hasNext) {
         val currentReducerId = TaskContext.get().partitionId()
-        new File(outDir).mkdirs()
-        val outputFile = new File(s"$outDir/PR_Reducer_$currentReducerId.csv")
+        val outputFile = new File(s"./Reducer_Results/PR_Reducer_$currentReducerId.csv")
         val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
         
         val headerArr = Array.fill(numFields)("")
@@ -177,16 +174,11 @@ object SaveResult {
         
         while(iter.hasNext) {
           val r = iter.next()
-          if (r._1 != Int.MaxValue) {
-             bw.write(DataLoader.formatCsvRow(r._2) + "\n")
-          } else {
-             val dummyRowStr = Array.fill(numFields)("DUMMY").mkString(",")
-             bw.write(dummyRowStr + "\n")
-          }
+          bw.write(DataLoader.formatCsvRow(r._2) + "\n")
         }
         bw.close()
       }
     }
-    println(Console.GREEN + s"      [✓] Saved Distributed PageRank to $outDir/PR_Reducer_i.csv on each reducer's node" + Console.RESET)
+    println(Console.GREEN + s"      [✓] Saved Distributed PageRank to ./Reducer_Results/PR_Reducer_i.csv" + Console.RESET)
   }
 }

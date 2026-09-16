@@ -305,6 +305,10 @@ object OpaqueJobs {
             
             // Load base Opaque Config (will be dynamically reloaded for each InputFile, numWorkers and ReducerJob)
             val config = OpaqueConfig.load(isPrint = true)
+            // PUBLIC wire width of every record column sort ships: the widest record, or a filler row.
+            val recordWidth = math.max(recordsRDD.map(r => FixedLengthText.width(r._2)).max(),
+                                       FixedLengthText.width(Array.fill(numFields)("DUMMY")))
+            println(s"[Config] RECORD_WIDTH         : $recordWidth   (every record column sort ships is padded to this width)\n")
 	    
             // If checkCorrectness is enabled, we collect the Int Keys to the Driver for further checkCorrectness.
             var inKeys: Array[Int] = null
@@ -340,7 +344,7 @@ object OpaqueJobs {
             
             // Note: finalReducerRDD_Raw contains Tuple: (ReducerID, (Key, RecordArray))
             // `layout` is the public column sort geometry (s, r, N).
-            var (finalReducerRDD_Raw, layout) = OpaqueProtocol.runOpaque(recordsRDD, config, numFields, nGlobalTotal, metrics)
+            var (finalReducerRDD_Raw, layout) = OpaqueProtocol.runOpaque(recordsRDD, config, numFields, nGlobalTotal, metrics, recordWidth)
             // By extracting only the .values, we transform the structure to RDD[(Int, Array[String])]: (Key, RecordArray)
             var finalReducerRDD = finalReducerRDD_Raw.values
             

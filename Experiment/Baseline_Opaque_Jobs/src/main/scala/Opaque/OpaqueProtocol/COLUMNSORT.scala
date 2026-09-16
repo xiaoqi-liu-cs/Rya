@@ -205,6 +205,7 @@ object COLUMNSORT {
       recordsRDD: RDD[(Int, Array[String])],
       layout: Layout,
       numFields: Int,
+      recordWidth: Int,
       outNanos: org.apache.spark.util.LongAccumulator,
       inNanos: org.apache.spark.util.LongAccumulator
   ): RDD[(Int, Column)] = {
@@ -213,7 +214,7 @@ object COLUMNSORT {
     // Global index g -> column g/r. zipWithIndex is a deterministic scan, not a shuffle. The row
     // g%r is NOT shipped: step 1 sorts the column immediately and rewrites every slot field.
     val routed = recordsRDD.zipWithIndex().map { case ((key, rec), g) =>
-      ((g / r).toInt, (key, rec))
+      ((g / r).toInt, (key, FixedLengthText.encode(rec, recordWidth)))
     }.partitionBy(new ColumnPartitioner(s))
 
     routed.mapPartitionsWithIndex({ (col, iter) =>
@@ -223,7 +224,7 @@ object COLUMNSORT {
       // layout.realCountOf(col), a public function of N and r.
       val meta = new Array[Long](r)
       val recs = new Array[Array[String]](r)
-      val dummyRec = Array.fill(numFields)("DUMMY")
+      val dummyRec = FixedLengthText.filler(numFields, recordWidth)
       var i = 0
       while (iter.hasNext) {
         val (key, rec) = iter.next()._2
@@ -319,6 +320,7 @@ object COLUMNSORT {
       recordsRDD: RDD[(Int, Array[String])],
       layout: Layout,
       numFields: Int,
+      recordWidth: Int,
       sortNanos: org.apache.spark.util.LongAccumulator,
       shuffleOutNanos: org.apache.spark.util.LongAccumulator,
       shuffleInNanos: org.apache.spark.util.LongAccumulator
@@ -327,7 +329,7 @@ object COLUMNSORT {
     val Layout(s, r, _) = layout
 
     // ---- Step 0: pad the input to s columns of exactly r slots -----------------------------------
-    var cols = pad(recordsRDD, layout, numFields, shuffleOutNanos, shuffleInNanos)
+    var cols = pad(recordsRDD, layout, numFields, recordWidth, shuffleOutNanos, shuffleInNanos)
 
     // ---- Step 1 [sort]: sort each column ---------------------------------------------------------
     cols = sortColumns(cols, sortNanos)
@@ -374,6 +376,7 @@ object COLUMNSORT {
       rdd: RDD[(Int, Column)],
       layout: Layout,
       numFields: Int,
+      recordWidth: Int,
       outNanos: org.apache.spark.util.LongAccumulator,
       inNanos: org.apache.spark.util.LongAccumulator
   ): RDD[(Int, Column)] = {
@@ -397,7 +400,7 @@ object COLUMNSORT {
       val t0 = System.nanoTime()
       val meta = new Array[Long](r)
       val recs = new Array[Array[String]](r)
-      val fillerRec = Array.fill(numFields)("DUMMY")
+      val fillerRec = FixedLengthText.filler(numFields, recordWidth)
       // Pre-fill the two filler blocks. Both are at fixed, public positions: the top h slots of
       // column 0 become -inf and the bottom h slots of column s become +inf.
       var i = 0
@@ -475,7 +478,7 @@ object COLUMNSORT {
       val tSort = System.nanoTime()
       INTRASORT.sort(meta, recs)
       sortNanos.add(System.nanoTime() - tSort)
-      Iterator.range(0, r).map(j => (reducerId, ((meta(j) >> 32).toInt, recs(j))))
+      Iterator.range(0, r).map(j => (reducerId, ((meta(j) >> 32).toInt, FixedLengthText.decode(recs(j)))))
     }, preservesPartitioning = true)
   }
 
@@ -546,7 +549,7 @@ object COLUMNSORT {
         recs(slot) = rec
       }
       inNanos.add(System.nanoTime() - t0)
-      Iterator.range(0, r).map(j => (reducerId, ((meta(j) >> 32).toInt, recs(j))))
+      Iterator.range(0, r).map(j => (reducerId, ((meta(j) >> 32).toInt, FixedLengthText.decode(recs(j)))))
     }, preservesPartitioning = true)
   }
 }

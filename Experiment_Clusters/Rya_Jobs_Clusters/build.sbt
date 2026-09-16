@@ -10,12 +10,12 @@ val sparkVersion = "3.2.2"
 // $SPARK_HOME/jars on the classpath of the driver and of every executor.
 libraryDependencies += "org.apache.spark" %% "spark-core" % sparkVersion % "provided"
 
-Compile / mainClass := Some("Rya.RyaJobs")
+Compile / mainClass := Some("Rya.RyaJobsClusters")
 fork := true
 outputStrategy := Some(StdoutOutput)
 
 // --- Assembly Jar Settings ---
-assembly / mainClass := Some("Rya.RyaJobs")
+assembly / mainClass := Some("Rya.RyaJobsClusters")
 assembly / assemblyJarName := "RyaJobs.jar"
 // Leave Scala out of the JAR for the same reason Spark is "provided".
 assembly / assemblyOption ~= (_.withIncludeScala(false))

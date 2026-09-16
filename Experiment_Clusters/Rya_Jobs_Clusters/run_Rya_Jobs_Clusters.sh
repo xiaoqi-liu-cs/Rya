@@ -98,6 +98,14 @@ export VERIFY_ENCLAVES="false"
 # and it compresses a block BEFORE encrypting it, so the ciphertext LENGTH  is not oblivious and depends on key distribution.
 # We therefore keep compression OFF.
 export SPARK_COMPRESSION="false"   # "true" restores Spark default compression.
+# Spark's default 0.6 / 0.5 assigns 60% of the heap to Spark's own storage/execution pools, leaving
+# only 40% for the algorithm's own arrays (a task materialises its whole partition as Java objects).
+# We can manually assign the max memory for Spark, like 0.1 -> 10%, leaving 90% for the algorithm.
+# Keep "false" to use Spark's own defaults (memory.fraction 0.6, storageFraction 0.5).
+# Set it to "true" ONLY when a run dies with OutOfMemoryError.
+export MANUALLY_SET_SPARK_MEMORY="false"
+export SPARK_MEMORY_FRACTION="0.1"
+export SPARK_MEMORY_STORAGE_FRACTION="0.5"
 # Better to set these 3 to be "false" to avoid ".persist(StorageLevel.MEMORY_AND_DISK_SER)" when doing performence comparison
 export STORE_IN_CACHE="false"      # Set to "true" trigger the ".persist(StorageLevel.MEMORY_AND_DISK_SER)" and store the result for futher use.
 # The "STORE_IN_CACHE" will automatically set to be "true" when any of the following 2 is "true".

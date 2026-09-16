@@ -14,7 +14,8 @@ object OpaqueProtocol {
       config: OpaqueConfig,
       numFields: Int,
       nGlobalTotal: Int,
-      metrics: OpaqueMetrics
+      metrics: OpaqueMetrics,
+      recordWidth: Int   // PUBLIC wire width of every record column sort ships (FixedLengthText)
   )(implicit sc: SparkContext): (RDD[(Int, (Int, Array[String]))], COLUMNSORT.Layout) = {
 
     // ===============================================================================================
@@ -42,7 +43,7 @@ object OpaqueProtocol {
     //    adversary watching the network switch sees byte-identical volumes for every dataset of the
     //    same size. This is the "exactly equal" network volume guarantee that Weave's paper
     //    attributes to Opaque.
-    val finalReducerRDD = COLUMNSORT.run(recordsRDD, layout, numFields, metrics.sortTimeAcc, metrics.shuffleOutAcc, metrics.shuffleInAcc)
+    val finalReducerRDD = COLUMNSORT.run(recordsRDD, layout, numFields, recordWidth, metrics.sortTimeAcc, metrics.shuffleOutAcc, metrics.shuffleInAcc)
 
     // Back to OpaqueJobs for Reducer-Side computation.
     (finalReducerRDD, layout)

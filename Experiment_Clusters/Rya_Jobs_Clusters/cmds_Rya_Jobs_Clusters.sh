@@ -215,11 +215,14 @@ run_rya() {
         -DSLEEPING_TIME="$SLEEPING_TIME"
         -DDOC_ID_COLUMN_INDEX="$DOC_ID_COLUMN_INDEX"
         -DVALUE_COLUMN_INDEX="$VALUE_COLUMN_INDEX"
+        -DMANUALLY_SET_SPARK_MEMORY="$MANUALLY_SET_SPARK_MEMORY"
+        -DSPARK_MEMORY_FRACTION="$SPARK_MEMORY_FRACTION"
+        -DSPARK_MEMORY_STORAGE_FRACTION="$SPARK_MEMORY_STORAGE_FRACTION"
         # SparkSubmit is invoked as a class, not through the spark-submit shell script: that
         # script forks java, and the enclave does not allow forks.
         org.apache.spark.deploy.SparkSubmit
         --master "spark://$MASTER_IP:7077"
-        --class Rya.RyaJobs
+        --class Rya.RyaJobsClusters
         --conf "spark.driver.host=$LOCAL_IP"
         --conf "spark.driver.bindAddress=$LOCAL_IP"
         --conf "spark.executorEnv.RYA_ENCLAVE_MODE=$EXECUTOR_MODE"
@@ -239,15 +242,17 @@ run_rya() {
     echo "  driver log: $RYA_DIR/$log"
 
     # sgx: also prove from the workers' side that every executor is an enclave. verify-enclaves.sh
-    # polls until 4 executors per node exist, so it is only meaningful when this run's first
-    # NUM_WORKERS uses every executor slot of the cluster; its report is appended to the log.
-    local verify_pid="" verify_out="$log.verify"
+    # polls until the given number of executors per node exist, so it is only meaningful when this
+    # run's first NUM_WORKERS uses every executor slot of the cluster (4 per node normally, fewer when
+    # the Worker daemons were started with fewer instances); its report is appended to the log.
+    local verify_pid="" verify_out="$log.verify" slots
     if [[ "$EXEC_MODE" == sgx && "$VERIFY_ENCLAVES" == true ]]; then
-        if (( ${4%%,*} == ${#WORKERS[@]} * 4 )); then
-            ../Test_Gramine_SparkPi/verify-enclaves.sh 4 > "$verify_out" 2>&1 &
+        slots="$(curl -s "http://$MASTER_IP:8080/json/" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cores"])')"
+        if (( ${4%%,*} == slots && slots % ${#WORKERS[@]} == 0 )); then
+            ../Test_Gramine_SparkPi/verify-enclaves.sh $(( slots / ${#WORKERS[@]} )) > "$verify_out" 2>&1 &
             verify_pid=$!
         else
-            echo "  verify-enclaves skipped: NUM_WORKERS ${4%%,*} does not fill all ${#WORKERS[@]} x 4 executor slots"
+            echo "  verify-enclaves skipped: NUM_WORKERS ${4%%,*} does not fill all $slots executor slots"
         fi
     fi
     # MALLOC_ARENA_MAX=4: the driver must stay inside its 128G enclave for the WHOLE run, across every

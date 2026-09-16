@@ -81,7 +81,7 @@ class RyaMetrics()(implicit sc: SparkContext) extends Serializable {
   val reducerOutAcc = sc.longAccumulator("Rya_ReducerJob_Out")
 }
 
-object RyaJobs {
+object RyaJobsClusters {
   
   // ===============================================================================================
   // Explicit GC enforcer to reset memory state between heavy experiments
@@ -213,6 +213,19 @@ object RyaJobs {
     }
 
     // Make SparkContext implicit for metrics
+    // Memory configuration, OFF by default (MANUALLY_SET_SPARK_MEMORY=false -> Spark's own 0.6 / 0.5).
+    // Turn it on only when a run dies with OutOfMemoryError.
+    val manualSparkMemory = sys.props.getOrElse("MANUALLY_SET_SPARK_MEMORY", "false").trim.toLowerCase == "true"
+    if (manualSparkMemory) {
+      sparkConf.set("spark.memory.fraction", sys.props.getOrElse("SPARK_MEMORY_FRACTION", "0.1"))
+      sparkConf.set("spark.memory.storageFraction", sys.props.getOrElse("SPARK_MEMORY_STORAGE_FRACTION", "0.5"))
+    }
+
+    println(Console.YELLOW + s"[Spark Config] MANUALLY_SET_SPARK_MEMORY=$manualSparkMemory " +
+            s"memory.fraction=${sparkConf.get("spark.memory.fraction", "Spark default 0.6")} " +
+            s"storageFraction=${sparkConf.get("spark.memory.storageFraction", "Spark default 0.5")} " +
+            s"maxHeap=${Runtime.getRuntime.maxMemory() / (1024 * 1024)}MB" + Console.RESET)
+
     implicit val sc: SparkContext = new SparkContext(sparkConf)
     // Only print warning from Spark
     sc.setLogLevel("WARN")
@@ -559,7 +572,7 @@ object RyaJobs {
             if (config.saveResult) {
               println("\n[Save Result] Each Reducer Saving Reducer-Job Result Locally ...")
               val saveResultSec = System.nanoTime()
-              SaveResult.save(config, jobResultRDD, finalCollectedData, originalHeader, numFields)
+              SaveResultClusters.save(config, jobResultRDD, finalCollectedData, originalHeader, numFields)
               println(f"      Finish in ${(System.nanoTime() - saveResultSec)/1e9}%.4f s.")
             }
             
@@ -611,7 +624,7 @@ object RyaJobs {
               println(f"[5] EXECUTOR JVM HEAP (peak in use since loading, incl. uncollected garbage): " +
                       f"max ${peaks.max}%.2f GB, mean ${peaks.sum / peaks.size}%.2f GB over ${peaks.size} executors")
             }
-            SaveResult.saveMetricsCsv(config, currentFileName, repStr, phases, reducerPhase, totalSec, 
+            SaveResultClusters.saveMetricsCsv(config, currentFileName, repStr, phases, reducerPhase, totalSec, 
                                       hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec,
                                       hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
             
@@ -662,7 +675,7 @@ object RyaJobs {
           // Print and Save Median metrics
           val dummyConfig = RyaConfig.load(100, 10, isPrint = false)
           PrintResult.printMedianMetrics(dummyConfig, measuredReps, medianPhases, medianReducerPhase, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
-          SaveResult.saveMetricsCsv(dummyConfig, currentFileName, "Median", medianPhases, medianReducerPhase, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
+          SaveResultClusters.saveMetricsCsv(dummyConfig, currentFileName, "Median", medianPhases, medianReducerPhase, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
         
         } // End of outer numWorkers loop
       } // End of ReducerJobs loop

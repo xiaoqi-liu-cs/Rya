@@ -94,16 +94,16 @@ export REPETITIONS="4"
 export SLEEPING_TIME="20000"       # Milliseconds, here "3000" -> 3s
 # --------------------------------------------------------
 
-# ------------------- [Configure JVM] --------------------
+# ------------------ [Configure Memory] ------------------
 # JVM Memory Override
 # Can't be equal or larger than the actual memory size of your VM
 # Our experiment was conducted on a powerful Server, if Xmx is small, then it's easy to get Java OOM
-export XMX_MEM="12G" # Max
-export XMS_MEM="2G"  # Initial
-# A task materialises its whole partition as Java objects, so the heap must hold roughly
-# Spark's default 0.6 0.5 will assign 60% of the total memory to Spark, leaving only 40% for remaining algorithms.
-# We can manually assign the max memory for Spark, like 0.1->10%, leaving 90% of memory for remaining algorithms.
-# Keep "false" to use Spark's own defaults (memory.fraction 0.6, storageFraction 0.5). 
+export XMX_MEM="96G" # Max
+export XMS_MEM="6G"  # Initial
+# Spark's default 0.6 / 0.5 assigns 60% of the heap to Spark's own storage/execution pools, leaving
+# only 40% for the algorithm's own arrays (a task materialises its whole partition as Java objects).
+# We can manually assign the max memory for Spark, like 0.1 -> 10%, leaving 90% for the algorithm.
+# Keep "false" to use Spark's own defaults (memory.fraction 0.6, storageFraction 0.5).
 # Set it to "true" ONLY when a run dies with OutOfMemoryError.
 export MANUALLY_SET_SPARK_MEMORY="false"
 export SPARK_MEMORY_FRACTION="0.1"
@@ -260,14 +260,14 @@ $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -DOM_SIZE_RECORDS="$OM_SIZE_RECORDS" \
     -DBITONIC_BLOCK_KB="$BITONIC_BLOCK_KB" \
     -DSPARK_COMPRESSION="$SPARK_COMPRESSION" \
-    -DMANUALLY_SET_SPARK_MEMORY="$MANUALLY_SET_SPARK_MEMORY" \
-    -DSPARK_MEMORY_FRACTION="$SPARK_MEMORY_FRACTION" \
-    -DSPARK_MEMORY_STORAGE_FRACTION="$SPARK_MEMORY_STORAGE_FRACTION" \
     -DSTORE_IN_CACHE="$STORE_IN_CACHE" \
     -DCHECK_CORRECTNESS="$CHECK_CORRECTNESS" \
     -DSAVE_RESULT="$SAVE_RESULT" \
     -DREPETITIONS="$REPETITIONS" \
     -DSLEEPING_TIME="$SLEEPING_TIME" \
     -DREDUCER_JOBS="$REDUCER_JOBS" \
+	-DMANUALLY_SET_SPARK_MEMORY="$MANUALLY_SET_SPARK_MEMORY" \
+    -DSPARK_MEMORY_FRACTION="$SPARK_MEMORY_FRACTION" \
+    -DSPARK_MEMORY_STORAGE_FRACTION="$SPARK_MEMORY_STORAGE_FRACTION" \
     -jar "$JAR_PATH"
 

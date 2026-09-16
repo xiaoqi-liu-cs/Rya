@@ -92,6 +92,10 @@ export ALPHA="2"                   # Dummy factor for OALLOC
 # Specify which column do you want to consider as docID when processing invertedIndex Job.
 # Must be an integer, the index of the column you want.
 export DOC_ID_COLUMN_INDEX="1" # Only for REDUCER_JOB="invertedindex"
+# Specify which column holds the value whose per-key median the "median" job computes.
+# Must be an INTEGER column (0-based index): a value that does not parse counts as 0, and the
+# median correctness check then fails. NY Taxi: 8 (dolocationid); random_*Cols.csv: 1.
+export VALUE_COLUMN_INDEX="1" # Only for REDUCER_JOB="median"
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------
@@ -116,12 +120,20 @@ export REPETITIONS="4"
 export SLEEPING_TIME="20000"       # Milliseconds, here "3000" -> 3s
 # --------------------------------------------------------
 
-# ------------------- [Configure JVM] --------------------
+# ------------------ [Configure Memory] ------------------
 # JVM Memory Override
 # Can't be equal or larger than the actual memory size of your VM
 # Our experiment was conducted on a powerful Server, if Xmx is small, then it's easy to get Java OOM
 export XMX_MEM="96G" # Max
 export XMS_MEM="6G" # Initial
+# Spark's default 0.6 / 0.5 assigns 60% of the heap to Spark's own storage/execution pools, leaving
+# only 40% for the algorithm's own arrays (a task materialises its whole partition as Java objects).
+# We can manually assign the max memory for Spark, like 0.1 -> 10%, leaving 90% for the algorithm.
+# Keep "false" to use Spark's own defaults (memory.fraction 0.6, storageFraction 0.5).
+# Set it to "true" ONLY when a run dies with OutOfMemoryError.
+export MANUALLY_SET_SPARK_MEMORY="false"
+export SPARK_MEMORY_FRACTION="0.1"
+export SPARK_MEMORY_STORAGE_FRACTION="0.5"
 # --------------------------------------------------------
 
 
@@ -306,6 +318,10 @@ for g in 1 2 3 4 5; do
             -DSLEEPING_TIME="$SLEEPING_TIME" \
             -DREDUCER_JOBS="$CURRENT_GROUP_JOBS" \
             -DDOC_ID_COLUMN_INDEX="$DOC_ID_COLUMN_INDEX" \
+            -DVALUE_COLUMN_INDEX="$VALUE_COLUMN_INDEX" \
+            -DMANUALLY_SET_SPARK_MEMORY="$MANUALLY_SET_SPARK_MEMORY" \
+            -DSPARK_MEMORY_FRACTION="$SPARK_MEMORY_FRACTION" \
+            -DSPARK_MEMORY_STORAGE_FRACTION="$SPARK_MEMORY_STORAGE_FRACTION" \
             -jar "$JAR_PATH"
             
         EXIT_CODE=$?

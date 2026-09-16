@@ -301,6 +301,10 @@ object WeaveJobs {
             
             // Load base Weave Config (will be dynamically reloaded for each InputFile, numWorkers and ReducerJob)
 			val config = WeaveConfig.load(isPrint = true)
+            // PUBLIC wire size of every weaver -> reducer pair: the largest encoded record, or ALLOC's dummy.
+            val recordBytes = math.max(recordsRDD.map(r => FixedLengthRecord.size(r._2)).max(),
+                                       FixedLengthRecord.size(Array.fill(numFields)("DUMMY")))
+            println(s"[Config] RECORD_BYTES         : $recordBytes   (every weaver -> reducer pair is padded to this size)\n")
 
             // Weave's per-key median emits min(k, n) slots per reducer, the same public length as Rya
             // k = number of distinct keys, computed exactly as RyaJobs computes numUniqueKeys
@@ -343,7 +347,7 @@ object WeaveJobs {
             println(s"\n[Step 1] Executing WEAVE Protocol ...")
             
             // Note: finalReducerRDD_Raw contains Tuple: (ReducerID, (Key, RecordArray))
-            var (finalReducerRDD_Raw, globalHistogram) = WeaveProtocol.runWeave(recordsRDD, config, numFields, nGlobalTotal, metrics)
+            var (finalReducerRDD_Raw, globalHistogram) = WeaveProtocol.runWeave(recordsRDD, config, numFields, nGlobalTotal, metrics, recordBytes)
             // By extracting only the .values, we transform the structure to RDD[(Int, Array[String])]: (Key, RecordArray)
             var finalReducerRDD = finalReducerRDD_Raw.values
             

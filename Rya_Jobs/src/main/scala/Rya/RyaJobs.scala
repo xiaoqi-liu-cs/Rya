@@ -183,6 +183,19 @@ object RyaJobs {
     }
       
     // Make SparkContext implicit for metrics
+    // Memory configuration, OFF by default (MANUALLY_SET_SPARK_MEMORY=false -> Spark's own 0.6 / 0.5).
+    // Turn it on only when a run dies with OutOfMemoryError.
+    val manualSparkMemory = sys.props.getOrElse("MANUALLY_SET_SPARK_MEMORY", "false").trim.toLowerCase == "true"
+    if (manualSparkMemory) {
+      sparkConf.set("spark.memory.fraction", sys.props.getOrElse("SPARK_MEMORY_FRACTION", "0.1"))
+      sparkConf.set("spark.memory.storageFraction", sys.props.getOrElse("SPARK_MEMORY_STORAGE_FRACTION", "0.5"))
+    }
+
+    println(Console.YELLOW + s"[Spark Config] MANUALLY_SET_SPARK_MEMORY=$manualSparkMemory " +
+            s"memory.fraction=${sparkConf.get("spark.memory.fraction", "Spark default 0.6")} " +
+            s"storageFraction=${sparkConf.get("spark.memory.storageFraction", "Spark default 0.5")} " +
+            s"maxHeap=${Runtime.getRuntime.maxMemory() / (1024 * 1024)}MB" + Console.RESET)
+
     implicit val sc: SparkContext = new SparkContext(sparkConf)
     // Only print warning from Spark
     sc.setLogLevel("WARN")
@@ -327,6 +340,10 @@ object RyaJobs {
 
             // Load base Rya Config (will be dynamically reloaded for each InputFile, numWorkers and ReducerJob)
 			val config = RyaConfig.load(nGlobalTotal, numUniqueKeys, isPrint = true)
+            // PUBLIC wire size of every weaver -> reducer pair: the largest encoded record, or OALLOC's dummy.
+            val recordBytes = math.max(recordsRDD.map(r => FixedLengthRecord.size(r._2)).max(),
+                                       FixedLengthRecord.size(Array.fill(numFields)("DUMMY")))
+            println(s"[Config] RECORD_BYTES         : $recordBytes   (every weaver -> reducer pair is padded to this size)\n")
 	    
             // If checkCorrectness is enabled, we collect the Int Keys to the Driver for further checkCorrectness.
             var inKeys: Array[Int] = null
@@ -368,7 +385,7 @@ object RyaJobs {
             println(s"\n[Step 1] Executing RYA Protocol ...")
             
             // Note: finalReducerRDD_Raw contains Tuple: (ReducerID, (Key, RecordArray))
-            var (finalReducerRDD_Raw, globalHistogram) = RyaProtocol.runRya(recordsRDD, config, numFields, numUniqueKeys, metrics, nGlobalTotal)
+            var (finalReducerRDD_Raw, globalHistogram) = RyaProtocol.runRya(recordsRDD, config, numFields, numUniqueKeys, metrics, nGlobalTotal, recordBytes)
             // By extracting only the .values, we transform the structure to RDD[(Int, Array[String])]: (Key, RecordArray)
             var finalReducerRDD = finalReducerRDD_Raw.values
             

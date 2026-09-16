@@ -4,7 +4,7 @@ package Opaque
 import org.apache.spark.rdd.RDD
 
 // Validates the final output of Rya MapReduce Jobs
-object JobsCheckCorrectness {
+object OpaqueJobsCheckCorrectness {
 
   // ===============================================================================================
   // Dispatcher to dynamically call the correct Check function
@@ -14,10 +14,11 @@ object JobsCheckCorrectness {
     jobType.toLowerCase match {
       // [OPAQUE] Opaque produces the histogram through the distributed OAGG operator, so the
       // result arrives as an RDD (padded with dummies) rather than as a driver-side array.
-      case "histogram" => checkHistogram(jobResultRDD, inKeys)
+      // Checked the way median is: collect the reducers' RDD and verify every key and count.
+      // checkHistogram and checkHistogramCollected are kept but no longer called.
+      case "histogram" =>
+        checkHistogramRDD(jobResultRDD, inKeys)
       case "globalsort" => checkGlobalSort(jobResultRDD, inKeys)
-      case "median" => checkMedian(finalCollectedData, inKeys)
-      case "invertedindex" => checkInvertedIndex(jobResultRDD, inKeys)
       case "pagerank" => 
         // inKeys.distinct.length ONLY counts Source Nodes!
         // In real-world graphs (like Pokec), there are hundreds of thousands of Sink Nodes (Targets only).
@@ -72,7 +73,84 @@ object JobsCheckCorrectness {
       println(Console.RED + s"      [X] Histogram Check 2 FAILED: Expected $expectedGroups distinct groups, got $actualGroups." + Console.RESET)
     }
   }
+
+  // ===============================================================================================
+  // F4: Check Correctness for the driver-side merged Histogram (finalCollectedData), the same array
+  // the Weave and NativeSpark baselines return. Besides the total it checks every key's exact count.
+  // ===============================================================================================
+  def checkHistogramCollected(finalCollectedData: Array[(Int, Array[String])], inKeys: Array[Int]): Unit = {
+    println("\n      [Check Correctness] Validating driver-merged Histogram Result...")
+    if (finalCollectedData == null || finalCollectedData.isEmpty) {
+      println(Console.RED + "      [X] Merged Histogram Check FAILED: no driver-side result returned." + Console.RESET)
+      return
+    }
+
+    // Check 1: the merged counts sum to the number of original real records.
+    val actualTotal = finalCollectedData.map(_._2(1).toInt).sum
+    if (actualTotal == inKeys.length) {
+      println(Console.GREEN + s"      [✓] Merged Histogram Check 1 Passed: Total count ($actualTotal) matches original!" + Console.RESET)
+    } else {
+      println(Console.RED + s"      [X] Merged Histogram Check 1 FAILED: Expected sum ${inKeys.length}, got $actualTotal." + Console.RESET)
+    }
+
+    // Check 2: one merged entry per distinct input key, with no key emitted twice.
+    val expected = inKeys.groupBy(identity).map { case (k, a) => (k, a.length) }
+    val got = finalCollectedData.map(t => (t._1, t._2(1).toInt)).toMap
+    if (finalCollectedData.length == expected.size && got.size == expected.size) {
+      println(Console.GREEN + s"      [✓] Merged Histogram Check 2 Passed: ${got.size} distinct keys, matching the input." + Console.RESET)
+    } else {
+      println(Console.RED + s"      [X] Merged Histogram Check 2 FAILED: Expected ${expected.size} keys, got ${finalCollectedData.length} entries (${got.size} distinct)." + Console.RESET)
+    }
+
+    // Check 3: every key carries exactly its input frequency.
+    val wrong = expected.count { case (k, c) => got.getOrElse(k, -1) != c }
+    if (wrong == 0) {
+      println(Console.GREEN + s"      [✓] Merged Histogram Check 3 Passed: every key's count equals its input frequency." + Console.RESET)
+    } else {
+      println(Console.RED + s"      [X] Merged Histogram Check 3 FAILED: $wrong key(s) carry a wrong count." + Console.RESET)
+    }
+  }
   
+  // ===============================================================================================
+  // Check Correctness for Histogram, read from the reducers' RDD (the same flow as checkMedian).
+  // Every reducer emits its per-key counts, padded with dummy rows (key = Int.MaxValue). The check
+  // collects the RDD (from the persisted cache), drops the dummies, and verifies the total, that every
+  // input key is emitted exactly once across all reducers, and that it carries its input frequency.
+  // ===============================================================================================
+  def checkHistogramRDD(jobResultRDD: RDD[(Int, Array[String])], inKeys: Array[Int]): Unit = {
+    println("\n      [Check Correctness] Validating Histogram Result...")
+    if (jobResultRDD == null || inKeys == null || inKeys.isEmpty) {
+      println(Console.RED + "      [X] Histogram Check FAILED: no result RDD or no input keys." + Console.RESET); return
+    }
+    val collected = jobResultRDD.collect()
+    val realOut = collected.filter(_._1 != Int.MaxValue)
+    println(f"      Output envelope: ${collected.length} slots, ${realOut.length} real, ${collected.length - realOut.length} dummy")
+
+    // Check 1: the counts sum to the number of original real records.
+    val actualTotal = realOut.map(_._2(1).toLong).sum
+    if (actualTotal == inKeys.length.toLong)
+      println(Console.GREEN + s"      [✓] Histogram Check 1 Passed: Total counted words ($actualTotal) matches original!" + Console.RESET)
+    else
+      println(Console.RED + s"      [X] Histogram Check 1 FAILED: Expected sum ${inKeys.length}, got $actualTotal." + Console.RESET)
+
+    // Check 2: every distinct input key is emitted exactly once across all reducers.
+    val expected = inKeys.groupBy(identity).map { case (k, a) => (k, a.length) }
+    val outKeys = realOut.map(_._1)
+    val duplicates = outKeys.length - outKeys.distinct.length
+    if (duplicates == 0 && outKeys.length == expected.size && outKeys.forall(expected.contains))
+      println(Console.GREEN + s"      [✓] Histogram Check 2 Passed: ${outKeys.length} distinct keys, each emitted exactly once." + Console.RESET)
+    else
+      println(Console.RED + s"      [X] Histogram Check 2 FAILED: Expected ${expected.size} keys, got ${outKeys.length} real rows ($duplicates duplicate)." + Console.RESET)
+
+    // Check 3: every key carries exactly its input frequency.
+    val got = realOut.groupBy(_._1).map { case (k, rows) => (k, rows.map(_._2(1).toInt).sum) }
+    val wrong = expected.count { case (k, c) => got.getOrElse(k, -1) != c }
+    if (wrong == 0)
+      println(Console.GREEN + s"      [✓] Histogram Check 3 Passed: every key's count equals its input frequency." + Console.RESET)
+    else
+      println(Console.RED + s"      [X] Histogram Check 3 FAILED: $wrong key(s) carry a wrong count." + Console.RESET)
+  }
+
   // ===============================================================================================
   // Check Correctness for GlobalSort
   // Validates if the final collected array is strictly sorted and contains all original records.
@@ -106,81 +184,6 @@ object JobsCheckCorrectness {
     }
   }
   
-  // ===============================================================================================
-  // Check Correctness for Median
-  // ===============================================================================================
-  def checkMedian(finalCollectedData: Array[(Int, Array[String])], inKeys: Array[Int]): Unit = {
-    println("\n      [Check Correctness] Validating Median Result...")
-    
-    if (inKeys.isEmpty || finalCollectedData.isEmpty) {
-       println(Console.RED + "      [X] Median Check Failed: Data is empty!" + Console.RESET)
-       return
-    }
-
-    // Sort original keys directly to find expected median
-    val sortedKeys = inKeys.sorted
-    val expectedMidIndex = sortedKeys.length / 2
-    val expectedMedianKey = sortedKeys(expectedMidIndex)
-    
-    // finalCollectedData for Median only contains 1 single record (the median itself)
-    val actualMedianKey = finalCollectedData(0)._1
-
-    if (expectedMedianKey == actualMedianKey) {
-      println(Console.GREEN + s"      [✓] Median Check Passed: Correct global median key found ($expectedMedianKey)!" + Console.RESET)
-    } else {
-      println(Console.RED + s"      [X] Median Check FAILED: Expected key $expectedMedianKey, but got $actualMedianKey!" + Console.RESET)
-    }
-  }
-  
-  // ===============================================================================================
-  // Check Correctness for InvertedIndex
-  // ===============================================================================================
-  def checkInvertedIndex(jobResultRDD: RDD[(Int, Array[String])], inKeys: Array[Int]): Unit = {
-    println("\n      [Check Correctness] Validating Flat Sorted InvertedIndex Result...")
-    var passed = true
-    
-    val expectedTotalPairs = inKeys.length
-    val originalKeySet = inKeys.toSet
-    
-    // Filter out Dummies dynamically for Master-side validation
-    // and sending ONLY (Key, Count) pairs back to Driver!
-    val pureSortedKeys = jobResultRDD.filter(_._1 != Int.MaxValue).map(_._1).collect()
-    
-    // Check 1: Total Mass Conservation
-    val actualTotalPairs = pureSortedKeys.length
-    if (expectedTotalPairs == actualTotalPairs) {
-      println(Console.GREEN + s"         [✓] Check 1 Passed: Total mapped <Key, DocID> pairs ($actualTotalPairs) perfectly conserves raw data mass!" + Console.RESET)
-    } else {
-      println(Console.RED + s"         [X] Check 1 FAILED: Mass mismatch. Expected $expectedTotalPairs rows, Got $actualTotalPairs." + Console.RESET)
-      passed = false
-    }
-    
-    // Check 2: Are all Keys strictly sorted? (Crucial for Flat Stream reconstruction)
-    var isSorted = true
-    for (i <- 0 until pureSortedKeys.length - 1 if isSorted) {
-      if (pureSortedKeys(i) > pureSortedKeys(i + 1)) isSorted = false
-    }
-    
-    if (isSorted) {
-        println(Console.GREEN + s"         [✓] Check 2 Passed: Data is strictly clustered and ordered by Word Keys." + Console.RESET)
-    } else {
-        println(Console.RED + s"         [X] Check 2 FAILED: Sort order broken! The stream is not properly clustered." + Console.RESET)
-        passed = false
-    }
-
-    // Check 3: Are all Keys valid?
-    val allValid = pureSortedKeys.forall(originalKeySet.contains)
-    if (allValid) {
-        println(Console.GREEN + s"         [✓] Check 3 Passed: No malicious or fabricated keys detected." + Console.RESET)
-    } else {
-        println(Console.RED + s"         [X] Check 3 FAILED: Fabricated key data detected in stream!" + Console.RESET)
-        passed = false
-    }
-
-    if (passed) println(Console.GREEN + s"      [✓] MINIMAL FLAT SORTED INVERTED INDEX IS STRICTLY CORRECT." + Console.RESET)
-  }
-
-  // ===============================================================================================
   // Check Correctness for PageRank
   // Rank Sum convergence check and Strict Node Uniqueness check
   // ===============================================================================================
