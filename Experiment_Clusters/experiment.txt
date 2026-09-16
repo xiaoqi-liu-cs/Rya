@@ -1,0 +1,108 @@
+===============================================================================
+===============================================================================
+
+一、实验配置
+内容								master	worker	原因
+JDK / Spark / Gramine / SGX 等环境		✅		✅		executor 在每台 worker 本地启动，必须自带完整运行时
+spark-defaults.conf 里的认证密钥		✅		✅		9 台必须相同，见 3
+executor enclave (/opt/rya/manifests/)	❌		✅		每台 worker 自己跑 build.sh（含本机 IP、本机签名，不能拷贝）
+driver enclave (rya-driver.manifest.sgx)	✅		❌		run 脚本在 master 上自动 make
+编译 JAR (sbt						✅		❌		只在 master 编译
+JAR (/opt/rya/jars/RyaJobs.jar)			✅		✅		run 脚本自动分发，见 1
+数据集 (/opt/rya/data/)				✅		✅		run 脚本自动分发，见 2
+
+        1. JAR 必须在所有节点的相同路径、字节完全相同。
+        只在 master 编译再分发，32 个 executor 跑的就是同一份代码。driver 以 local:/opt/rya/jars/RyaJobs.jar 提交，每个 executor 从自己的本地磁盘加载。
+
+        2. 数据集也必须在所有节点的相同路径。
+        Spark 读 file:///... 时，每个 task 在自己所在节点的本地磁盘上打开这个路径；master 上的 driver 也要读它（表头和切分）。缺一台就 FileNotFoundException。
+        direct / sgx 模式下必须放在 /opt/rya/ 下：enclave 只挂载了这个数据目录。
+        数据集只在 master 下载，run 脚本启动前会用 rsync 把本次 INPUT_FILES 复制到 8 台 worker，大小和修改时间都相同的文件会跳过。
+        数据变大（例如 50 GB）时：不能"每台只放自己那几份 split"：Spark 的读取 task 可能被调度到任意一台 executor，每台都必须能读到完整文件。
+
+        3. 认证密钥。Rya（以及每个 baseline）开启了 spark.network.crypto.enabled（RPC 和 shuffle 的 AES 加密），它要求 spark.authenticate=true。
+        standalone 模式下 Master、每个 Worker 和 driver 必须共用同一个密钥，否则 driver 连不上 Master，executor 也拿不到密钥。
+        01-setup-spark-scala.sh 在 master 上生成 Clusters_Setup/spark-auth.secret，sync_workers 把它带到 worker，再由各台的 01 写进 spark-defaults.conf。
+
+
+二、部署（只做一次）
+
+        # 1) master：生成密钥并写配置，同步到 worker，worker 再写配置
+cd $EC/Clusters_Setup && ./01-setup-spark-scala.sh | grep SUMMARY
+sync_workers
+on_workers "cd $EC/Clusters_Setup && ./01-setup-spark-scala.sh | grep SUMMARY"
+chmod +x $EC/Rya_Jobs_Clusters/*.sh; on_workers "chmod +x $EC/Rya_Jobs_Clusters/*.sh"
+
+        # 2) 重启集群，让 Master 和 Worker 读到新的 spark-defaults.conf
+$SPARK_HOME/sbin/stop-all.sh; sleep 5; $SPARK_HOME/sbin/start-all.sh
+sleep 20; curl -s http://10.52.2.195:8080/json/ | python3 -c "import json,sys; d=json.load(sys.stdin); print('alive workers:', d['aliveworkers'], ' cores:', d['cores'])"
+grep -h "authentication" $SPARK_HOME/logs/*Master*.out | tail -1
+        应看到 alive workers: 32  cores: 32，以及 authentication enabled
+
+        # 3) 数据：见四（真实数据）。合成数据只需在 master 上：
+cp ~/Rya/Python_Generate_Data/data_benchmark/random_2^24Rows_2^14Keys_2Cols.csv /opt/rya/data/
+
+
+三、运行
+
+        Spark 集群（Master + 32 个 Worker 进程）用 start-all.sh 启动一次后一直开着，run 脚本不会启动或停止它。
+        真正的 32 个 Rya worker（executor）由 Spark 为每个 SparkContext 自动启动、结束时自动关闭；
+        native / direct / sgx 通过 spark.executorEnv.RYA_ENCLAVE_MODE 按次传给 executor，切换模式不需要重启 Worker！！
+        只有改了 spark-env.sh / spark-defaults.conf（重跑 01）之后，或者 Master/Worker 本身状态异常时，才需要 stop-all.sh + start-all.sh。
+
+cd $EC/Rya_Jobs_Clusters
+./run_Rya_Jobs_Clusters.sh				# 一个实验
+./run_Rya_Jobs_Clusters_Loops.sh		# 多组实验（见 四）
+
+        每次运行都应看到：
+          [✓] cluster / input / RyaJobs.jar / mode 四行检查
+          [Executors] 32 registered, all in runtime 'sgx', algorithm properties match the driver
+          [Executors] JIT warm-up on 32 executors: 10.52.0.24 x4 | ... （8 台各 4 个）
+        executor 的运行环境和 driver 不一致、或算法参数没传到 executor 时，程序会直接报错退出，不会带着错误配置跑完。
+        sgx 模式下（VERIFY_ENCLAVES="true"，默认）verify-enclaves.sh 会自动在后台一起跑，报告追加在同一个 log 末尾，
+        应看到 8 台各 "OK: all 4 executors are inside enclaves." 和 "All executors verified inside enclaves."
+        结果：result_plot/result.csv
+        每次运行得到一个 log：logs/<mode>_w<workers>_<数据集>_<job>_<月日-时分>.log.txt，最后一行是 DRIVER EXIT CODE
+
+        sgx 的启动时间：
+        driver 128G enclave：约 7 分钟，每启动一次 driver 一次
+        32 个 executor enclave：约 2.5 分钟，每个 SparkContext 一次（每个 job、每次 repetition 各一次）
+        同一文件 shuffle-only 的 TOTAL WALL CLOCK：native 31 s，direct 47 s，sgx 138 s
+
+        中途要停：
+        pkill -f '[r]un_Rya_Jobs_Clusters'							# 先停脚本，避免它继续下一组
+        pkill -9 -f '[S]parkSubmit'								# master 上的 driver
+        on_workers "pkill -9 -f '[C]oarseGrainedExecutorBackend'"		# worker 上残留的 executor
+
+
+四、真实数据集
+
+        1. 大小（container "NY Taxi"，共 50 GB，全部放得下）
+           yellow_tripdata_20152026_Rya_Input_2^20 ~ 2^26 : 0.1 / 0.4 / 1.5 / 3.1 / 6.1 GB
+           yellow_tripdata_20152026_Rya_Input_2^27 / 2^28 : 12.3 / 24.5 GB（每行约 98 字节，20 列，key = pulocationid，264 个 key）
+           Enron_Exploded_Rya_Input_2^26 : 3.0 GB（key = Word）      pokec-relations_Rya_Input_2^24 : 0.2 GB（key = source_node）
+
+        2. 下载：只在 master（推荐）
+           每台都必须在 /opt/rya/data 有同样的文件（见 一.2）：
+           master 下一次，再走内网复制，文件逐字节相同。实测：下载 4 分钟，复制到 8 台 6 分钟。
+
+           # 登录（设备码流程：打开打印出来的链接批准；链接只有几分钟有效）
+ccauth login
+mkdir -p ~/.config/openstack
+ccauth clouds-yaml --all-sites --project-id b1efa5bedced42d189f4df66a59257c5 --output ~/.config/openstack/clouds.yaml
+export OS_CLOUD=tacc; openstack container list
+
+           # 下载到 ~/Rya/Datasets/processed_data（swift 装在 ~/.local/bin）
+export PATH=$HOME/.local/bin:$PATH
+cd ~/Rya/Datasets/chameleon_container && ./download_from_container.sh
+
+           # 硬链接进 /opt/rya/data（同一块盘，不占额外空间，processed_data 里的文件也保留）
+ln -f ~/Rya/Datasets/processed_data/*.csv /opt/rya/data/
+
+           # 复制到 8 台 worker（8 台并行），再核对大小
+for w in $(cat $WORKERS_TXT); do rsync -a /opt/rya/data/ $w:/opt/rya/data/ & done; wait
+du -sb /opt/rya/data; on_workers "du -sb /opt/rya/data"                # 9 台数字应完全相同
+           （不做这一步也可以：run 脚本启动前会自动 rsync 本次用到的文件，只是第一次运行会先等复制完。）
+
+        3. 直接运行就行了：sgx，32 workers，run_Rya_Jobs_Clusters_Loops.sh
+
