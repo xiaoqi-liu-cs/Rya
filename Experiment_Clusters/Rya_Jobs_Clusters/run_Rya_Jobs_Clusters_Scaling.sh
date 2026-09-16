@@ -8,7 +8,7 @@
 # Master would place 8 or 16 executors over 32 slots. At the end, also after an error or Ctrl-C, the
 # nodes are put back to SPARK_WORKER_INSTANCES from spark-env.sh.
 #
-# Results: result_plot/result_scaling.csv, plotted by result_plot/plot_Rya_Scaling.py.
+# Results: result_plot/result_scaling.csv.
 # Options that are not explained here are explained in run_Rya_Jobs_Clusters.sh.
 # ==============================================================================
 
@@ -108,5 +108,4 @@ for k in $EXECUTORS_PER_NODE; do
 done
 
 mv result_plot/result.csv result_plot/result_scaling.csv
-python3 result_plot/plot_Rya_Scaling.py result_plot/result_scaling.csv \
-    || echo "  [!] Plotting failed (python3 -m pip install --user matplotlib), the CSV is result_plot/result_scaling.csv"
+echo -e "\nDone. The three steps are in result_plot/result_scaling.csv (one Median row per dataset and worker count)."

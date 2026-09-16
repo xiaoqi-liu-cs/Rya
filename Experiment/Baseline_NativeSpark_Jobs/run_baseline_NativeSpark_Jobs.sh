@@ -45,6 +45,10 @@ export REDUCER_JOBS=",histogram,globalsort,median,invertedindex,pagerank" # Can 
 # Specify which column do you want to consider as docID when processing invertedIndex Job.
 # Must be an integer, the index of the column you want.
 export DOC_ID_COLUMN_INDEX="1" # Only for REDUCER_JOB="invertedindex"
+# Specify which column holds the value whose per-key median the "median" job computes.
+# Must be an INTEGER column (0-based index): a value that does not parse counts as 0, and the
+# median correctness check then fails. NY Taxi: 8 (dolocationid); random_*Cols.csv: 1.
+export VALUE_COLUMN_INDEX="1" # Only for REDUCER_JOB="median"
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------
@@ -238,6 +242,7 @@ $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -DSLEEPING_TIME="$SLEEPING_TIME" \
     -DREDUCER_JOBS="$REDUCER_JOBS" \
     -DDOC_ID_COLUMN_INDEX="$DOC_ID_COLUMN_INDEX" \
+    -DVALUE_COLUMN_INDEX="$VALUE_COLUMN_INDEX" \
 	-DMANUALLY_SET_SPARK_MEMORY="$MANUALLY_SET_SPARK_MEMORY" \
     -DSPARK_MEMORY_FRACTION="$SPARK_MEMORY_FRACTION" \
     -DSPARK_MEMORY_STORAGE_FRACTION="$SPARK_MEMORY_STORAGE_FRACTION" \
