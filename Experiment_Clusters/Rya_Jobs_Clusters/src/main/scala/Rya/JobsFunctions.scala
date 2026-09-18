@@ -15,7 +15,7 @@ object JobsFunctions {
   // ===============================================================================================
   def runReducerJob(
       jobType: String,
-      finalReducerRDD: RDD[(Int, Array[String])],
+      finalReducerRDD: RDD[(Int, Array[Byte])],
       metrics: RyaMetrics,
       numReducers: Int,
       nGlobalTotal: Int,
@@ -23,46 +23,74 @@ object JobsFunctions {
       alpha: Double,
       docIDColumnIndex: Int,
       numFields: Int
-  )(implicit sc: SparkContext): (RDD[(Int, Array[String])], Array[(Int, Array[String])]) = {
+  )(implicit sc: SparkContext): (RDD[_], RDD[(Int, Array[String])], Array[(Int, Array[String])]) = {
+    // Every job returns
+    //   _1  the RDD the run triggers and times,
+    //   _2  the same result as (key, record), for printing, checking and saving. Where _1 still holds
+    //       FixedLengthRecord bytes, _2 decodes them lazily: only the untimed steps after the run
+    //       ever build the Array[String] records.
+    //   _3  results the trusted driver computed itself (histogram, pagerank).
+    def decoded(rdd: RDD[(Int, Array[Byte])]): RDD[(Int, Array[String])] = rdd.mapValues(FixedLengthRecord.record)
+    val noRecords = Array.empty[(Int, Array[String])]
+
     jobType.toLowerCase match {
-    
+
       case "histogram" =>
         // Instant execution on Trusted Driver.
         val collectedArr = runHistogram(globalHistogram, metrics, numReducers)
-        (sc.emptyRDD[(Int, Array[String])], collectedArr)
-        
+        val empty = sc.emptyRDD[(Int, Array[String])]
+        (empty, empty, collectedArr)
+
       case "globalsort" =>
-        val jobResultRDD = runGlobalSort(finalReducerRDD, metrics)
-        // Since Rya Next-Fit assigns smaller keys to smaller Reducer IDs, the collected array 
+        val sorted = runGlobalSort(finalReducerRDD, metrics)
+        // Since Rya Next-Fit assigns smaller keys to smaller Reducer IDs, the collected array
         // is NATURALLY globally sorted (If beta = 1!!). No driver-side merge is mathematically needed.
-        (jobResultRDD, Array.empty[(Int, Array[String])])
+        (sorted, decoded(sorted), noRecords)
 
       case "median" =>
         // Rya's OHIST is exact (there is no beta sampling), so the histogram length IS the public
         // key-universe size; -DNUM_UNIQUE_KEYS overrides it when the universe is declared.
         val kBound = if (publicKeyBound > 0) publicKeyBound else globalHistogram.length
-        val jobResultRDD = runMedian(finalReducerRDD, metrics, numFields, kBound)
-        (jobResultRDD, Array.empty[(Int, Array[String])])
+        val medians = runMedian(finalReducerRDD, metrics, numFields, kBound)
+        (medians, medians, noRecords)
 
       case "invertedindex" =>
-        val jobResultRDD = runInvertedIndex(finalReducerRDD, metrics, docIDColumnIndex)
-        (jobResultRDD, Array.empty[(Int, Array[String])])
+        val postings = runInvertedIndex(finalReducerRDD, metrics, docIDColumnIndex)
+        (postings, postings, noRecords)
 
       case "pagerank" =>
-        val numIter = sys.props.getOrElse("PR_ITER", "10").toInt 
+        val numIter = sys.props.getOrElse("PR_ITER", "10").toInt
         println(s"[PageRank] Executing $numIter Broadcast-Iterations...")
         val (jobResultRDD, collectedArr) = runPageRankFull(finalReducerRDD, metrics, numIter, numFields, numReducers)
-        (jobResultRDD, collectedArr)
+        (jobResultRDD, jobResultRDD, collectedArr)
 
       case "" | "none" =>
         println(Console.YELLOW + s"Job Type is empty. Skipping Reducer-Side Job!" + Console.RESET)
-        (finalReducerRDD, Array.empty[(Int, Array[String])])
+        (finalReducerRDD, decoded(finalReducerRDD), noRecords)
 
       case _ =>
         println(Console.RED + s"Unknown Job Type: $jobType. Skip Reducer-Side Job!" + Console.RESET)
-        (finalReducerRDD, Array.empty[(Int, Array[String])])
+        (finalReducerRDD, decoded(finalReducerRDD), noRecords)
     }
   }
+
+  // Emits the n slots of a reducer job in fixed chunks, as Spark pulls them, instead of first
+  // building a second n-element array of tuples next to the job's own arrays. The slots, their
+  // order and the work per slot are the same; building a chunk is charged to the job's output time
+  // and to its total, exactly what the full array used to be charged.
+  private final val EMIT_CHUNK = 65536
+  private def emitInChunks[V](n: Int, metrics: RyaMetrics)(slot: Int => (Int, V)): Iterator[(Int, V)] =
+    (0 until n by EMIT_CHUNK).iterator.flatMap { off =>
+      val t = System.nanoTime()
+      val len = math.min(EMIT_CHUNK, n - off)
+      val buf = new Array[(Int, V)](len)
+      var i = 0
+      while (i < len) { buf(i) = slot(off + i); i += 1 }
+      val d = System.nanoTime() - t
+      metrics.reducerOutAcc.add(d)
+      metrics.reducerJobTimeAcc.add(d)
+      buf.iterator
+    }
 
   // ===============================================================================================
   // Job: Histogram (100% Oblivious using OHIST Output)
@@ -92,14 +120,15 @@ object JobsFunctions {
   // Since the Dummies will always be at the end of Reducer (lastKey),
   // and we know the real_counts, we can directly pick the first real_counts real elements.
   // ===============================================================================================
-  def runGlobalSort(shuffledRDD: RDD[(Int, Array[String])], metrics: RyaMetrics)(implicit sc: SparkContext): RDD[(Int, Array[String])] = {   
+  def runGlobalSort(shuffledRDD: RDD[(Int, Array[Byte])], metrics: RyaMetrics)(implicit sc: SparkContext): RDD[(Int, Array[Byte])] = {   
     shuffledRDD.mapPartitionsWithIndex { (partIdx, iter) =>
       // Start Record ReducerJob Time
       val start = System.nanoTime()
       
       // Oblivious Streaming! Use buffer only for Netty transfer
       val metaList = scala.collection.mutable.ArrayBuilder.make[Long]()
-      val recordsList = scala.collection.mutable.ArrayBuilder.make[Array[String]]()
+      // The records stay FixedLengthRecord bytes: OSORT moves references and never reads a record.
+      val recordsList = scala.collection.mutable.ArrayBuilder.make[Array[Byte]]()
       
       // ===============================================================================================
       // In Rya (Memory Oblivious), we MUST NEVER use `if (isReal)` to skip Dummies.
@@ -136,29 +165,20 @@ object JobsFunctions {
       // 1. Perform Local Oblivious Sort within the Reducer
       OSORT_Record.runOSORT(meta, records)
       
-      // 2. OBLIVIOUS RETURN: 
+      // 2. OBLIVIOUS RETURN:
       // We MUST NOT filter out Dummies here! It will leak Volume Pattern over the network.
       // We return exactly `n` records. The Dummy records securely sit at the tail.
-      val tOut = System.nanoTime()
-      val result = new Array[(Int, Array[String])](n)
-      
-      for (i <- 0 until n) {
+      metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
+      emitInChunks(n, metrics) { i =>
         val k = (meta(i) >>> 32).toInt
         // Create bitmask: 0xFFFFFFFF if Dummy, 0x00000000 if Real
         val dummyMask = -(((meta(i) >>> 31) & 1L).toInt)
         // Branchless CMOV to recover Int.MaxValue identity
         val finalKey = (Int.MaxValue & dummyMask) | (k & ~dummyMask)
-        result(i) = (finalKey, records(i))
+        val r = records(i)
+        records(i) = null   // handed to Spark: free it as soon as Spark has consumed it
+        (finalKey, r)
       }
-      
-      // Free Memory
-      metrics.reducerOutAcc.add(System.nanoTime() - tOut)
-      meta = null
-      records = null
-
-      // Record ReducerJob Time
-      metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
-      result.iterator
     }
   }
 
@@ -211,7 +231,7 @@ object JobsFunctions {
   // 5. emit exactly K = min(numUniqueKeys, n) records
   // ===============================================================================================
   def runMedian(
-      shuffledRDD: RDD[(Int, Array[String])],
+      shuffledRDD: RDD[(Int, Array[Byte])],
       metrics: RyaMetrics,
       numFields: Int,
       numUniqueKeys: Int
@@ -223,7 +243,7 @@ object JobsFunctions {
 
       // --- pack: reals and dummies alike, no branch on isReal -------------------------------------
       val metaList = scala.collection.mutable.ArrayBuilder.make[Long]()
-      val recordsList = scala.collection.mutable.ArrayBuilder.make[Array[String]]()
+      val recordsList = scala.collection.mutable.ArrayBuilder.make[Array[Byte]]()
       val tIn = System.nanoTime()
       while (iter.hasNext) {
         val tuple = iter.next()
@@ -231,7 +251,8 @@ object JobsFunctions {
         val diff = key ^ Int.MaxValue
         val isReal = ((diff | -diff) >>> 31) & 1L
         val isDummy = 1L - isReal
-        val v = packValue(if (valueCol < tuple._2.length) tuple._2(valueCol) else "0") * isReal
+        // Only the value column is read out of the FixedLengthRecord; the record itself stays bytes.
+        val v = packValue(FixedLengthRecord.field(tuple._2, valueCol)) * isReal
         metaList += ((key.toLong << 32) | (isDummy << 31) | v)
         recordsList += tuple._2
       }
@@ -286,7 +307,9 @@ object JobsFunctions {
           val p = sel(i)                       // 1 for a real median, 0 for the tail padding
           val k = (meta(i) >>> 32).toInt
           val mask = -p
-          val cand = records(i)
+          // Every one of the outLen slots is decoded, real median or tail padding alike, so the
+          // work per slot does not depend on how many keys this reducer actually holds.
+          val cand = FixedLengthRecord.record(records(i))
           out(i) = ((k & mask) | (Int.MaxValue & ~mask), if (p == 1) cand else dummyTemplate)
           i += 1
         }
@@ -306,7 +329,7 @@ object JobsFunctions {
   //   for every distinct word k:  its posting list, delivered as the contiguous run of
   //                               <Word, DocID> pairs that the sort has already grouped together.
   // ===============================================================================================
-  def runInvertedIndex(shuffledRDD: RDD[(Int, Array[String])], metrics: RyaMetrics, docIDColumnIndex: Int)(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
+  def runInvertedIndex(shuffledRDD: RDD[(Int, Array[Byte])], metrics: RyaMetrics, docIDColumnIndex: Int)(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
     shuffledRDD.mapPartitionsWithIndex { (_, iter) =>
       val start = System.nanoTime()
 
@@ -322,7 +345,9 @@ object JobsFunctions {
         val isReal = ((diff | -diff) >>> 31) & 1L
         val isDummy = 1L - isReal
         metaList += ((key.toLong << 32) | (isDummy << 31))
-        val docIdStr = if (isReal == 1L && docIDColumnIndex < tuple._2.length) tuple._2(docIDColumnIndex) else "DUMMY"
+        // The doc-ID column is read out of every record, real or dummy, before choosing.
+        val docId = FixedLengthRecord.field(tuple._2, docIDColumnIndex)
+        val docIdStr = if (isReal == 1L) docId else "DUMMY"
         recordsList += Array(docIdStr)
       }
       metrics.reducerInAcc.add(System.nanoTime() - tIn)
@@ -336,19 +361,12 @@ object JobsFunctions {
 
       // Emit exactly n pairs, dummies included: the output volume must not depend on how many
       // postings this reducer actually holds.
-      val tOut = System.nanoTime()
-      val result = new Array[(Int, Array[String])](n)
-      var i = 0
-      while (i < n) {
-        result(i) = ((meta(i) >>> 32).toInt, records(i))
-        i += 1
-      }
-
-      metrics.reducerOutAcc.add(System.nanoTime() - tOut)
-      meta = null
-      records = null
       metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
-      result.iterator
+      emitInChunks(n, metrics) { i =>
+        val r = records(i)
+        records(i) = null
+        ((meta(i) >>> 32).toInt, r)
+      }
     }
   }
 
@@ -359,7 +377,7 @@ object JobsFunctions {
   // Uses pre-calculated OutDegree (record(2)) to prevent .split(",") Timing Leakage.
   // ===============================================================================================
   def runPageRankIteration(
-      localGraphRDD: RDD[(Int, Array[String])], 
+      localGraphRDD: RDD[(Int, Array[Byte])], 
       broadcastRanks: Broadcast[scala.collection.mutable.HashMap[Int, Double]],
       metrics: RyaMetrics,
       isFirstIter: Boolean
@@ -404,7 +422,8 @@ object JobsFunctions {
           // Key in high 32 bits, Dummy bit 31, Tag bit 30 = 1
           metaList += ((eKey.toLong << 32) | (isDummy << 31) | (1L << 30))
           
-          val r = tuple._2
+          // PageRank rewrites record slots, so it works on the decoded record (pokec: 3 small fields).
+          val r = FixedLengthRecord.record(tuple._2)
           val rLen = r.length
           
           // Strict Fixed-Length Padding 
@@ -523,7 +542,7 @@ object JobsFunctions {
   // updates Ranks, and broadcasts. Finally, rebuilds full `n` RDD for Oblivious Disk Save.
   // ===============================================================================================
   def runPageRankFull(
-      shuffledRDD: RDD[(Int, Array[String])], 
+      shuffledRDD: RDD[(Int, Array[Byte])], 
       metrics: RyaMetrics, 
       numIter: Int, 
       numFields: Int, 
@@ -541,7 +560,7 @@ object JobsFunctions {
         while(iter.hasNext) {
             val tuple = iter.next()
             sList += (tuple._1)
-            tList += (tuple._2(1))
+            tList += FixedLengthRecord.field(tuple._2, 1)
         }
         
         val sources = sList.result()

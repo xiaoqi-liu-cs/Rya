@@ -134,6 +134,10 @@ export XMS_MEM="6G" # Initial
 export MANUALLY_SET_SPARK_MEMORY="false"
 export SPARK_MEMORY_FRACTION="0.1"
 export SPARK_MEMORY_STORAGE_FRACTION="0.5"
+# MEMORY_MONITOR - "true" prints [5] MEMORY BREAKDOWN at the end of every repetition: a sampler thread in
+# every executor (every 250 ms, -DMEM_PROBE_MS) records where the memory went - Java heap, Spark's pools,
+# Netty, the JVM's reservations and, in sgx, Gramine. Off by default: the thread costs a little CPU.
+export MEMORY_MONITOR="false"
 # --------------------------------------------------------
 
 
@@ -322,6 +326,7 @@ for g in 1 2 3 4 5; do
             -DMANUALLY_SET_SPARK_MEMORY="$MANUALLY_SET_SPARK_MEMORY" \
             -DSPARK_MEMORY_FRACTION="$SPARK_MEMORY_FRACTION" \
             -DSPARK_MEMORY_STORAGE_FRACTION="$SPARK_MEMORY_STORAGE_FRACTION" \
+            -DMEMORY_MONITOR="$MEMORY_MONITOR" \
             -jar "$JAR_PATH"
             
         EXIT_CODE=$?

@@ -13,3 +13,9 @@ ls -lh ~/.config/openstack/clouds.yaml
 查看目前container列表
 export OS_CLOUD=tacc
 openstack container list
+
+
+
+Clusters Setting：
+对所有的workers依次做上面的：
+on_workers "ccauth login"

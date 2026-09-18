@@ -84,7 +84,7 @@ object OAGG {
   // Sec. 5.1.1) instead of to the algorithm - the same assumption the local quicksorts inside
   // COLUMNSORT rely on. The scan itself is data-independent: it touches every row exactly once.
   // ===============================================================================================
-  def stage2(sortedRDD: RDD[(Int, Array[String])], metrics: OpaqueMetrics): Array[Boundary] = {
+  def stage2(sortedRDD: RDD[(Int, Array[Byte])], metrics: OpaqueMetrics): Array[Boundary] = {
     sortedRDD.mapPartitionsWithIndex { (partIdx, iter) =>
       // Timed inside the task like every other reducer job. The read loop is charged to shuffle-in;
       // it also carries the scan, as the read loop of Weave's and NativeSpark's histogram does.
@@ -166,7 +166,7 @@ object OAGG {
   // partition). A group that starts in an earlier partition picks up its prefix from the GPA.
   // ===============================================================================================
   def stage4and5(
-      sortedRDD: RDD[(Int, Array[String])],
+      sortedRDD: RDD[(Int, Array[Byte])],
       gpaBroadcast: org.apache.spark.broadcast.Broadcast[Array[GPA]],
       boundariesBroadcast: org.apache.spark.broadcast.Broadcast[Array[Boundary]],
       metrics: OpaqueMetrics

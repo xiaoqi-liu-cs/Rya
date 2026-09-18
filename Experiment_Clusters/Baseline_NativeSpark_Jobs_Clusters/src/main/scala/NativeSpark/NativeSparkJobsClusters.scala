@@ -1,4 +1,4 @@
-package Opaque
+package NativeSpark
 
 import scala.io.Source
 import java.time.LocalDateTime
@@ -11,7 +11,8 @@ import org.apache.spark.rdd.RDD
 // StorageLevel for memory optimization if memory is not enough
 import org.apache.spark.storage.StorageLevel
 // Spark listener to intercept task time metrics
-import org.apache.spark.scheduler.{SparkListener, SparkListenerStageCompleted, StageInfo}
+import org.apache.spark.scheduler.{SparkListener, SparkListenerExecutorMetricsUpdate, SparkListenerStageCompleted, SparkListenerTaskEnd, StageInfo}
+import org.apache.spark.executor.ExecutorMetrics
 
 
 // Custom production-grade interceptor that captures physical hardware metrics safely
@@ -30,6 +31,35 @@ class HardwareListener extends SparkListener {
   // Time spent serializing task results before sending them over the RPC network
   var totalResultSerializationTime: Long = 0L
 
+  // Peak of every memory metric Spark samples on each executor, per executor. Spark polls them on the
+  // executor itself every spark.executor.metrics.pollingInterval and ships the peak with each
+  // heartbeat, so these are real high-water marks, not values read at a task boundary. "In use"
+  // includes garbage not collected yet, so each bounds the live data from above.
+  val peakMetricsByExecutor = scala.collection.mutable.HashMap.empty[String, Array[Long]]
+
+  private def recordPeaks(execId: String, m: ExecutorMetrics): Unit = {
+    if (m == null || execId == null) return
+    val cur = peakMetricsByExecutor.getOrElseUpdate(execId, new Array[Long](HardwareListener.MEM_METRICS.length))
+    var i = 0
+    while (i < HardwareListener.MEM_METRICS.length) {
+      val v = try m.getMetricValue(HardwareListener.MEM_METRICS(i)) catch { case _: Throwable => 0L }
+      if (v > cur(i)) cur(i) = v
+      i += 1
+    }
+  }
+
+  /** Peak JVM heap in use on each executor, kept for the one-line summary. */
+  def peakHeapByExecutor: scala.collection.Map[String, Long] =
+    peakMetricsByExecutor.map { case (id, v) => (id, v(HardwareListener.HEAP)) }
+
+  override def onTaskEnd(taskEnd: SparkListenerTaskEnd): Unit =
+    recordPeaks(taskEnd.taskInfo.executorId, taskEnd.taskExecutorMetrics)
+
+  // The heartbeat carries the peaks the executor polled between two heartbeats: without this the
+  // report would only ever see the value a metric happened to have when a task finished.
+  override def onExecutorMetricsUpdate(u: SparkListenerExecutorMetricsUpdate): Unit =
+    u.executorUpdates.foreach { case (_, m) => recordPeaks(u.execId, m) }
+
   override def onStageCompleted(stageCompleted: SparkListenerStageCompleted): Unit = {
     val metrics = stageCompleted.stageInfo.taskMetrics
     if (metrics != null) {
@@ -45,25 +75,36 @@ class HardwareListener extends SparkListener {
   }
 }
 
-// Manage time accumulators for Opaque performance tracking.
-class OpaqueMetrics()(implicit sc: SparkContext) extends Serializable {
-  // Column sort is measured as the three parts every baseline reports:
-  //   consume shuffle input : rebuilding a destination column from the shuffle reader
-  //   CPU                   : the four intra-machine sorts of Sec. 5.1.1 (steps 1,3,5,7)
-  //   output build          : constructing the routing tuples the shuffle writer consumes
-  // Opaque performs these five times (one layout round plus the four column-sort rounds), which is
-  // why its in/out columns are large while its CPU column is only the sorts.
-  val sortTimeAcc = sc.longAccumulator("Opaque_ColumnSort_CPU")
-  val shuffleInAcc = sc.longAccumulator("Opaque_ColumnSort_In")
-  val shuffleOutAcc = sc.longAccumulator("Opaque_ColumnSort_Out")
-
-  val reducerJobTimeAcc = sc.longAccumulator("Opaque_ReducerJob_Total")
-  val reducerInAcc = sc.longAccumulator("Opaque_ReducerJob_In")
-  val reducerOutAcc = sc.longAccumulator("Opaque_ReducerJob_Out")
+object HardwareListener {
+  // Spark 3.x ExecutorMetrics, in the order the report prints them. Unknown names degrade to 0.
+  val MEM_METRICS: Array[String] = Array(
+    "JVMHeapMemory",           // 0  whole heap in use
+    "OnHeapStorageMemory",     // 1  Spark's storage pool, inside the heap
+    "OnHeapExecutionMemory",   // 2  Spark's execution pool, inside the heap
+    "OnHeapUnifiedMemory",     // 3  = storage + execution
+    "JVMOffHeapMemory",        // 4  metaspace + code cache + compressed class space
+    "DirectPoolMemory",        // 5  NIO / Netty direct buffers
+    "MappedPoolMemory",        // 6  mmap'd files
+    "MinorGCCount", "MinorGCTime", "MajorGCCount", "MajorGCTime",   // 7 8 9 10
+    "ProcessTreeJVMRSSMemory"  // 11 only with spark.executor.processTreeMetrics.enabled
+  )
+  val HEAP = 0; val STORAGE = 1; val EXECUTION = 2; val UNIFIED = 3
+  val OFFHEAP = 4; val DIRECT = 5; val MAPPED = 6
+  val MINOR_GC_N = 7; val MINOR_GC_MS = 8; val MAJOR_GC_N = 9; val MAJOR_GC_MS = 10
+  val RSS = 11
 }
 
-object OpaqueJobs {
+// Manage time accumulators for Weave performance tracking.
+class NativeSparkMetrics()(implicit sc: SparkContext) extends Serializable {
+  // Measured as three disjoint parts (consume shuffle input / CPU / output build), the same shape
+  // the oblivious baselines report, so the CPU columns line up. This arm has no protocol phase.
+  val reducerJobTimeAcc = sc.longAccumulator("NativeSpark_ReducerJob_Total")
+  val reducerInAcc = sc.longAccumulator("NativeSpark_ReducerJob_In")
+  val reducerOutAcc = sc.longAccumulator("NativeSpark_ReducerJob_Out")
+}
 
+object NativeSparkJobsClusters {
+  
   // ===============================================================================================
   // Explicit GC enforcer to reset memory state between heavy experiments
   // ===============================================================================================
@@ -100,8 +141,10 @@ object OpaqueJobs {
       if (v == null || v.trim.isEmpty) "false" else v.trim.toLowerCase
     }
     val sparkConf = new SparkConf()
-      .setAppName(s"Opaque-Jobs-$tmpJobType-Workers-$numWorkers")
-      .setMaster(s"local[$tmpSparkCores]")
+      .setAppName(s"Weave-Jobs-$tmpJobType-Workers-$numWorkers")
+      // Cross-node runs get spark.master (spark://<master>:7077) from SparkSubmit, and setMaster
+      // would override it. local[N] remains the fallback for a single-machine `java -jar` run.
+      .setIfMissing("spark.master", s"local[$tmpSparkCores]")
       // Critical Spark Reliability Configurations for massive loops
       .set("spark.ui.enabled", "false") // Prevent Spark Web UI from leaking massive DAG history in memory
       .set("spark.network.timeout", "1200s") // Prevent Netty Shuffle Fetch Deadlocks during heavy GC
@@ -149,6 +192,21 @@ object OpaqueJobs {
       println(Console.YELLOW + "[Spark Config] Single-pass Job detected. Using default BlockManager streaming." + Console.RESET)
     }
       
+    // Cross-node: one NativeSpark worker = one executor = one enclave.
+    if (!sparkConf.get("spark.master").startsWith("local")) {
+      // Every executor has exactly one core (spark.executor.cores=1 in spark-defaults.conf), so
+      // capping the application at numWorkers cores launches exactly numWorkers executors.
+      sparkConf.set("spark.cores.max", numWorkers.toString)
+      // Block in the SparkContext constructor until ALL of them have registered. The default ratio
+      // (0) starts as soon as the first one arrives, and an SGX executor needs minutes to build its
+      // enclave, so every run would otherwise start with a different number of workers.
+      sparkConf.set("spark.scheduler.minRegisteredResourcesRatio", "1.0")
+      sparkConf.set("spark.scheduler.maxRegisteredResourcesWaitingTime", "3600s")
+      // Sample executor memory every second, so each task reports its peak heap (HardwareListener).
+      // The default (0) samples only at heartbeats, every 100 s here, and misses the peaks.
+      sparkConf.set("spark.executor.metrics.pollingInterval", "1s")
+    }
+
     // Memory configuration, OFF by default (MANUALLY_SET_SPARK_MEMORY=false -> Spark's own 0.6 / 0.5).
     // Turn it on only when a run dies with OutOfMemoryError.
     val manualSparkMemory = sys.props.getOrElse("MANUALLY_SET_SPARK_MEMORY", "false").trim.toLowerCase == "true"
@@ -171,14 +229,169 @@ object OpaqueJobs {
     // return sparkContext
     sc
   }
+
   
+  // ===============================================================================================
+  // Where the executor's memory went
+  //
+  // Two independent sources, because neither sees the whole picture:
+  //   EnclaveMemoryProbe       - one consistent sample per executor, taken when its heap was fullest, from
+  //                              the JVM's MXBeans and from /proc. Inside Gramine /proc is the
+  //                              enclave's own, so this is the only way to see what is NOT Java heap.
+  //   Spark's ExecutorMetrics  - the only place the two Spark memory pools (storage / execution, both
+  //                              INSIDE the heap) can be read from; each is that metric's own peak.
+  // The first block adds up exactly to its first line; the second block lists peaks that need not
+  // have happened at the same moment and are therefore not subtracted from each other.
+  // ===============================================================================================
+  def printMemoryBreakdown(hw: HardwareListener, numWorkers: Int)(implicit sc: SparkContext): Unit = {
+    if (!EnclaveMemoryProbe.enabled) return   // -DMEMORY_MONITOR=true
+    val G = 1024.0 * 1024.0 * 1024.0
+    val P = EnclaveMemoryProbe
+    // Spark reports the driver as an executor too; in local mode it is the only one.
+    val metrics = hw.peakMetricsByExecutor.filter { case (id, _) => sc.isLocal || id != "driver" }.values.toArray
+    if (metrics.isEmpty) return
+
+    // One task per executor picks up that executor's samples (single-core executors, so numWorkers
+    // tasks land one per executor); an executor that died leaves its row out.
+    val probes: Array[Array[Long]] =
+      // The closure names the object itself: capturing the local alias P would ship the object
+      // module, which is not Serializable.
+      try if (sc.isLocal) Array(EnclaveMemoryProbe.snapshot())
+          else sc.parallelize(0 until numWorkers, numWorkers)
+                 .mapPartitions(_ => Iterator((org.apache.spark.SparkEnv.get.executorId, EnclaveMemoryProbe.snapshot())))
+                 .collect().groupBy(_._1).values.map(_.head._2).toArray   // one row per executor
+      catch { case t: Throwable => println(s"      [mem] memory probe unavailable: $t"); Array.empty }
+
+    def fmt(vs: Array[Long]): String =
+      if (vs.isEmpty) "        n/a"
+      else f"${vs.min / G}%6.2f /${vs.sum.toDouble / vs.length / G}%6.2f /${vs.max / G}%6.2f"
+    // Values the executor could read (-1 = not available there).
+    def col(i: Int) = fmt(metrics.map(_(i)).filter(_ >= 0))
+    def at(v: Array[Long], i: Int) = v(P.NVALUES + i)
+    // A quantity of the consistent sample; only executors that could read every input take part.
+    def sample(needs: Int*)(f: Array[Long] => Long) =
+      fmt(probes.filter(v => needs.forall(at(v, _) >= 0)).map(f))
+    def row(label: String, value: String, note: String = "") = println(f"        $label%-44s $value%s$note%s")
+
+    val sgx = runtimeMode() != "native"   // driver and executors always share one runtime
+    val hasRss = probes.exists(at(_, P.RSS) >= 0)
+    val threads = if (probes.isEmpty) 0L else probes.map(at(_, P.THREADS)).max
+
+    // Short jobs leave executors without task metrics; the probe reaches every executor.
+    println(f"[5] MEMORY BREAKDOWN per executor (GB: min / mean / max over ${math.max(probes.length, metrics.length)}%d executors)")
+    if (probes.nonEmpty) {
+      val encl = probes.map(at(_, P.TOTAL)).filter(_ > 0)
+      if (sgx && encl.nonEmpty) {
+        // edmm_enable = false: Gramine maps the whole enclave at start-up, and its /proc/meminfo
+        // reports the address space it has handed out, not the pages actually touched. Almost all of
+        // it is reserved by the JVM before the first record is allocated, which is why a larger -Xmx
+        // needs a larger enclave.
+        val used = probes.map(at(_, P.USED)).filter(_ >= 0)
+        println(f"      when its heap was fullest, the ${encl.max / G}%.0f GB enclave had handed out " +
+                f"${fmt(used)}%s   -> ${(encl.max - (if (used.isEmpty) 0L else used.max)) / G}%.2f GB still free")
+        row("JVM heap in use", sample()(at(_, P.HEAP)))
+        row("JVM heap committed, not in use", sample()(v => at(v, P.HEAP_C) - at(v, P.HEAP)))
+        row("JVM heap reserved (-Xmx), not committed", sample()(v => at(v, P.HEAP_MAX) - at(v, P.HEAP_C)))
+        row("JVM non-heap committed (metaspace/code/class)", sample()(at(_, P.NONHEAP_C)))
+        row("Netty / NIO direct buffers", sample()(at(_, P.DIRECT)))
+        row("reserved by -XX flags, not in use", sample()(v => at(v, P.NATIVE_RES) - at(v, P.NONHEAP_C) - at(v, P.DIRECT)),
+            "   (MaxMetaspace + CompressedClassSpace + ReservedCodeCache + MaxDirectMemory)")
+        row("Gramine LibOS, thread stacks, JVM native", sample(P.USED)(v => at(v, P.USED) - at(v, P.HEAP_MAX) - at(v, P.NATIVE_RES)),
+            f"   (the rest; $threads%d threads)")
+      } else if (hasRss) {
+        println(f"      when its heap was fullest, the process was (VmRSS)  ${sample(P.RSS)(at(_, P.RSS))}%s")
+        // Natively a committed page is only resident once touched, and G1 commits far ahead of use,
+        // so "committed" cannot be subtracted from VmRSS. The split is by what is known to be resident.
+        row("JVM heap in use", sample(P.RSS)(at(_, P.HEAP)))
+        row("JVM non-heap committed (metaspace/code/class)", sample(P.RSS)(at(_, P.NONHEAP_C)))
+        row("Netty / NIO direct buffers", sample(P.RSS)(at(_, P.DIRECT)))
+        row("freed heap pages, stacks, GC, JIT", sample(P.RSS)(v => at(v, P.RSS) - at(v, P.HEAP) - at(v, P.NONHEAP_C) - at(v, P.DIRECT)),
+            f"   (the rest; $threads%d threads; G1 had committed ${fmt(probes.filter(at(_, P.RSS) >= 0).map(at(_, P.HEAP_C))).trim}%s)")
+      }
+    }
+    println("      peak of each over the whole run (need not coincide):")
+    row("JVM heap in use", col(HardwareListener.HEAP))
+    row("  Spark storage pool (cached RDD blocks)", col(HardwareListener.STORAGE))
+    row("  Spark execution pool (shuffle / sort)", col(HardwareListener.EXECUTION))
+    row("  the algorithm's own objects", fmt(metrics.map(v => v(HardwareListener.HEAP) - v(HardwareListener.UNIFIED))))
+    row("mmap'd files", col(HardwareListener.MAPPED))
+    if (hasRss) row("process resident (VmRSS)", fmt(probes.map(_(P.RSS)).filter(_ >= 0)))
+    if (!sgx) {
+      val node = probes.map(_(P.USED)).filter(_ >= 0)
+      val total = probes.map(_(P.TOTAL)).filter(_ > 0)
+      if (node.nonEmpty && total.nonEmpty)
+        println(f"      node: ${node.max / G}%.2f of ${total.max / G}%.0f GB of RAM in use at the peak (every executor on it plus the page cache)")
+    }
+    val gc = metrics.map(v => (v(HardwareListener.MINOR_GC_N), v(HardwareListener.MINOR_GC_MS),
+                               v(HardwareListener.MAJOR_GC_N), v(HardwareListener.MAJOR_GC_MS)))
+    if (gc.exists(_._1 > 0))
+      println(f"      GC on the busiest executor: minor ${gc.map(_._1).max}%d x ${gc.map(_._2).max / 1000.0}%.1f s," +
+              f" major ${gc.map(_._3).max}%d x ${gc.map(_._4).max / 1000.0}%.1f s")
+  }
+
+  // ===============================================================================================
+  // Cross-node only: check the executors of a new SparkContext
+  // ===============================================================================================
+  // The runtime this JVM is in: Gramine mounts /dev/attestation, and only inside an SGX enclave does
+  // it contain attestation_type.
+  def runtimeMode(): String =
+    if (new File("/dev/attestation/attestation_type").exists) "sgx"
+    else if (new File("/dev/attestation").exists) "direct"
+    else "native"
+
+  // System properties that are read INSIDE the executors. Executors only get them through
+  // spark.executor.extraJavaOptions, and a missing one does not fail: it silently selects the
+  // default algorithm.
+  val ExecutorSideProps = Seq("MEMORY_MONITOR")
+
+  def prepareExecutors(numWorkers: Int)(implicit sc: SparkContext): Unit = {
+    if (sc.isLocal) return
+
+    // getExecutorInfos lists the driver as well.
+    val registered = sc.statusTracker.getExecutorInfos.length - 1
+    require(registered == numWorkers,
+      s"only $registered of $numWorkers executors registered within spark.scheduler.maxRegisteredResourcesWaitingTime")
+
+    // One task per executor (a fresh JVM for every SparkContext): each has a single core and all tasks
+    // are offered at once.
+    val propKeys = ExecutorSideProps
+    val reports = sc.parallelize(0 until numWorkers, numWorkers).mapPartitions { _ =>
+      // Sample this enclave's memory from now on, so that [5] MEMORY BREAKDOWN sees the peak of
+      // every phase and not just whatever a task boundary happened to catch.
+      EnclaveMemoryProbe.start()
+      val env = org.apache.spark.SparkEnv.get
+      Iterator((env.executorId, env.blockManager.blockManagerId.host, runtimeMode(),
+                propKeys.map(k => s"$k=${sys.props.getOrElse(k, "")}").mkString(" ")))
+    }.collect()
+
+    val driverMode = runtimeMode()
+    val driverProps = propKeys.map(k => s"$k=${sys.props.getOrElse(k, "")}").mkString(" ")
+    val wrongMode = reports.filter(_._3 != driverMode)
+    val wrongProps = reports.filter(_._4 != driverProps)
+    require(wrongMode.isEmpty, s"executors not in driver's runtime '$driverMode': " +
+      wrongMode.map(r => s"${r._2}/exec${r._1}=${r._3}").mkString(", "))
+    require(wrongProps.isEmpty, s"executor algorithm properties differ from the driver ($driverProps): " +
+      wrongProps.map(r => s"${r._2}/exec${r._1}: ${r._4}").mkString(", "))
+
+    val warmed = reports.map(_._1).distinct.length
+    val perHost = reports.groupBy(_._2).toSeq.sortBy(_._1).map { case (h, rs) => s"$h x${rs.length}" }.mkString(" | ")
+    println(Console.GREEN + s"[Executors] $registered registered, all in runtime '$driverMode', algorithm properties match the driver" + Console.RESET)
+    println(s"[Executors] checked $warmed executors: $perHost")
+    if (warmed != numWorkers)
+      println(Console.RED + s"[Warning] the check reached $warmed of $numWorkers executors" + Console.RESET)
+  }
+
   
   // ===============================================================================================
   // Main function with Loop Logic: InputFiles(ReducerJobs(NumWorkers(Repetitions)))
   // ===============================================================================================
   def main(args: Array[String]): Unit = {
+    // The loader that sees NativeSparkJobs.jar. Under `java -jar` it is the system class loader; under
+    // SparkSubmit it is the child loader SparkSubmit put the JAR in, and the system loader cannot
+    // see NativeSpark classes. Restored after every sc.stop() (see Teardown).
+    val appClassLoader = Thread.currentThread().getContextClassLoader
     val dateFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
-    println(Console.GREEN + s"\n>>> OPAQUE-SPARK-JOBS Started at: ${LocalDateTime.now().format(dateFormatter)}" + Console.RESET)
+    println(Console.GREEN + s"\n>>> WEAVE-SPARK-JOBS Started at: ${LocalDateTime.now().format(dateFormatter)}" + Console.RESET)
     println("=========================================================================")
 
     // Parse comma-separated strings for INPUT_FILES, and map with INPUT_DIRECTORY to get exact path
@@ -196,7 +409,7 @@ object OpaqueJobs {
     val reducerJobsList = reducerJobsStr.split(",").map(_.trim.toLowerCase)
     
     // Parse comma-separated strings for NUM_WORKERS
-    val numWorkersStr = sys.props.getOrElse("NUM_WORKERS", sys.props.getOrElse("NUM_REDUCERS", "3"))
+    val numWorkersStr = sys.props.getOrElse("NUM_WORKERS", "3")
     val numWorkersList = numWorkersStr.split(",").map(_.trim.toInt)
     
     // Get repetition and sleepingTime for loop
@@ -236,17 +449,15 @@ object OpaqueJobs {
         // Outer Loop 3 - Iterate over different cluster sizes (NUM_WORKERS)
         for (numWorkers <- numWorkersList) {
           // Dynamically update current NUM_WORKERS
-          // Opaque has no weaver layer: numWorkers is s, the number of column sort partitions,
-          // which is also the number of reducers.
+          sys.props.put("NUM_WEAVERS", numWorkers.toString) // Used as NUM_MAPPERS for Native Spark
           sys.props.put("NUM_REDUCERS", numWorkers.toString)
           sys.props.put("SPARK_CORES", numWorkers.toString)
 
           println(Console.MAGENTA + s"\n\n\n\n\n====================================================================================================================")
-          println(s"   STARTING OPAQUE | FILE = $currentFileName | JOB = ${jobType.toLowerCase} | WORKERS = $numWorkers ")
+          println(s"   STARTING NATIVE SPARK | FILE = $currentFileName | JOB = ${jobType.toLowerCase} | WORKERS = $numWorkers ")
           println(s"====================================================================================================================" + Console.RESET)
 
           // Using Arrays to collect metrics for averaging later
-          // Record CPU time
           val phasesList = new Array[Seq[PhaseTime]](measuredReps)
           val reducerPhaseList = new Array[PhaseTime](measuredReps)
           val totalWallClockList = new Array[Double](measuredReps)
@@ -259,8 +470,6 @@ object OpaqueJobs {
           val hwMemSpillList = new Array[Double](measuredReps)
           val hwDiskSpillList = new Array[Double](measuredReps)
           val hwSerTimeList = new Array[Double](measuredReps)
-          // N is a property of the input file, not of a repetition; kept for the median summary.
-          var lastNGlobalTotal = 0
         
           // Inner Loop 4 Iterate over repetitions
           for (rep <- 1 to repetitions) {
@@ -280,9 +489,11 @@ object OpaqueJobs {
 			// ===============================================================================================
 			// [Spark: Initialize Spark Context]
             implicit val sc: SparkContext = initSparkContext(numWorkers)
+            // Cross-node: all numWorkers executors up and in the driver's runtime (no-op locally)
+            prepareExecutors(numWorkers)
 	    
 			// =================================
-			// Distributed Loading Initial Data
+			// Distributed Loading Initial Datd
 			println(s"\n\n[Step 0] Distributed Loading Records from $currentFileName for Current Job: $jobType & Current Workers: $numWorkers ...\n")
             // Use Spark native textFile to read data in parallel across all workers.
             val rawTextRDD = sc.textFile(currentInputFile)
@@ -298,25 +509,22 @@ object OpaqueJobs {
                 (key, cols)
             }.persist(StorageLevel.MEMORY_AND_DISK_SER) // Persist temporarily for multi-pass calculations
             
-            // Trigger the Distributed Loading
             // Get number of total records
             val nGlobalTotal = recordsRDD.count().toInt
-            lastNGlobalTotal = nGlobalTotal
             
-            // Load base Opaque Config (will be dynamically reloaded for each InputFile, numWorkers and ReducerJob)
-            val config = OpaqueConfig.load(isPrint = true)
-            // PUBLIC wire width of every record column sort ships: the widest record, or a filler row.
-            val recordWidth = math.max(recordsRDD.map(r => FixedLengthText.width(r._2)).max(),
-                                       FixedLengthText.width(Array.fill(numFields)("DUMMY")))
-            println(s"[Config] RECORD_WIDTH         : $recordWidth   (every record column sort ships is padded to this width)\n")
+            // Load base NativeSpark Config (will be dynamically reloaded for each InputFile, numWorkers and ReducerJob)
+			val config = NativeSparkConfig.load(isPrint = true)
 	    
             // If checkCorrectness is enabled, we collect the Int Keys to the Driver for further checkCorrectness.
             var inKeys: Array[Int] = null
+            var inRecords: Array[Array[String]] = null
             if (config.checkCorrectness) {
                 inKeys = recordsRDD.map(_._1).collect()
+                // Only the per-key median needs the input VALUES.
+                if (config.jobType.toLowerCase == "median") inRecords = recordsRDD.map(_._2).collect()
             }
             
-            // Quick Free Memory after loading data, before executing & recording OPAQUE Protocol
+            // Quick Free Memory after loading data, before executing & recording Native Spark Shuffle
             println("          [JVM] Quick Free Memory after loading data.")
             forceGcAndCooldown(4000)
             // =================================
@@ -327,31 +535,41 @@ object OpaqueJobs {
             val startTotalTime = System.nanoTime()
 	    
             // Spark Accumulators to avoid attaching execution times to records
-            val metrics = new OpaqueMetrics()
+            val metrics = new NativeSparkMetrics()
             
             // Instantiate Hardware Listener into current Spark Context
             val hwListener = new HardwareListener()
             sc.addSparkListener(hwListener)
-            
+          
             // Explicit type declaration before assigning
             var jobResultRDD: RDD[(Int, Array[String])] = null
             var finalCollectedData: Array[(Int, Array[String])] = Array.empty
             
             // ===============================================================================================
-            // Step 1: Execute OPAQUE Protocol
+            // Step 1: Execute Native Spark Shuffle (Mapper -> Reducer)
+            // We use native Spark HashPartitioner. 
+            // Unlike Weave, this leaks volume access patterns to the network switch.
             // ===============================================================================================
-            println(s"\n[Step 1] Executing OPAQUE Protocol ...")
-            
-            // Note: finalReducerRDD_Raw contains Tuple: (ReducerID, (Key, RecordArray))
-            // `layout` is the public column sort geometry (s, r, N).
-            var (finalReducerRDD_Raw, layout) = OpaqueProtocol.runOpaque(recordsRDD, config, numFields, nGlobalTotal, metrics, recordWidth)
-            // By extracting only the .values, we transform the structure to RDD[(Int, Array[String])]: (Key, RecordArray)
-            var finalReducerRDD = finalReducerRDD_Raw.values
+            // <<< Record Weave Total (Weave Algorithm + Spark Network Communication) >>>
+            val startSparkShuffle = System.nanoTime()
+
+            println(s"\n[Step 1] Executing Native Spark Shuffle (Mapper -> Reducer) distributed across ${config.numReducers} Reducers...")
+
+            // Dynamic Shuffling Strategy: For jobs we need a globalsort, Spark must use RangePartitioner to shuffle in order.
+            val sparkPartitioner = if (config.jobType == "globalsort" || config.jobType == "median") {
+                println(s"         Detected a Job needs GlobalSort: ${config.jobType}. Shuffling Strategy = RangePartitioner!\n")
+                new org.apache.spark.RangePartitioner(config.numReducers, recordsRDD)
+            } else {
+                println(s"         Default Shuffling Strategy = HashPartitioner.\n")
+                new org.apache.spark.HashPartitioner(config.numReducers)
+            }
+
+            var finalReducerRDD = recordsRDD.partitionBy(sparkPartitioner)
             
             // In industry, DO NOT persist an RDD unless it is strictly consumed by MULTIPLE downstream actions.
-            // finalReducerRDD will be used in checkCorrectness, thus we persist it to prevent recomputations of Opaque Protocol.
+            // finalReducerRDD will be used in checkCorrectness, thus we persist it to prevent recomputations of Weave Protocol.
             if (config.checkCorrectness || config.storeInCache) {
-              println(s"      [Lazy Evaluation] STORE_IN_CACHE=${config.storeInCache}. Persisting result from OPAQUE Protocol 'finalReducerRDD' for further use.")
+              println(s"      [Lazy Evaluation] STORE_IN_CACHE=${config.storeInCache}. Persisting result from WEAVE Protocol 'finalReducerRDD' for further use.")
               // Replaced .cache() with serialized Memory & Disk persist if memory is not enough!
               // .cache() (MEMORY_ONLY) stores deserialized Tuples which inflate by 3x-4x in JVM, causing brutal GC eviction loops.
               // MEMORY_AND_DISK_SER compresses them into tightly packed byte arrays and safely spills to disk!
@@ -364,9 +582,8 @@ object OpaqueJobs {
             // ===============================================================================================
             println(s"\n[Step 2] Executing Reducer-Side Job: ${config.jobType} ...")
             
-            val resTuple = OpaqueJobsFunctions.runReducerJob(
-              config.jobType, finalReducerRDD, metrics, config.numReducers,
-              nGlobalTotal, layout, numFields
+            val resTuple = NativeSparkJobsFunctions.runReducerJob(
+              config.jobType, finalReducerRDD, metrics, config.numReducers, config.docIDColumnIndex, numFields, nGlobalTotal
             )
             jobResultRDD = resTuple._1
             finalCollectedData = resTuple._2
@@ -378,13 +595,13 @@ object OpaqueJobs {
                 jobResultRDD.persist(StorageLevel.MEMORY_AND_DISK_SER)
               }
             }
-          
+            
             
             // ===============================================================================================
             // Trigger the above 2 operations
             // ===============================================================================================
-            // We force Spark to execute all transformations above (OPAQUE Protocol + Reducer Job). 
-            println(s"\n      [Lazy Evaluation] Triggering OPAQUE Protocol + Reducer Job ...")
+            // We force Spark to execute all transformations above (WEAVE Protocol + Reducer Job). 
+            println(s"\n      [Lazy Evaluation] Triggering WEAVE Protocol + Reducer Job ...")
             if (jobResultRDD != null) jobResultRDD.count()
             
             // <<<<< THE MASTER CLOCK STOPS: End-to-End Execution Finished >>>>>
@@ -393,40 +610,41 @@ object OpaqueJobs {
 
             // Using Thread.sleep(2000) guarantees the asynchronous SparkListener threads have enough time to flush the final GC and Shuffle metrics
             Thread.sleep(2000)
-            
-            
+
+
             // ===============================================================================================
             // Step 3: CheckCorrectness & SaveResult
             // ===============================================================================================
-            // --- Check Correctness for OPAQUE & REDUCER JOB ---
+            // --- Check Correctness for NATIVE SPARK & REDUCER JOB ---
             if (config.checkCorrectness && inKeys != null) {
               // ============================
-              // Check Correctness for OPAQUE
-              println(s"\n[Check Correctness 1] Checking Opaque Column Sort Result ...")
+              // Check Correctness for NATIVE SPARK
+              println("      [Check Correctness 1] Checking Native Spark Shuffle Result ...")
               val startCheckCorrectnessSec1 = System.nanoTime()
-              // We ONLY need Keys and isDummy for checking correctness.
-              // Stripping out the massive Array[String] BEFORE collecting to driver
+              // We ONLY need Keys for checking correctness.
+              // Native Spark finalReducerRDD type is RDD[(Int, Array[String])] where _1 is the Key
               val verificationRDD = finalReducerRDD.map(_._1)
               var finalPartitions = verificationRDD.glom().collect()
               
-              OpaqueCheckCorrectness.checkColumnSort(finalPartitions, inKeys, layout)
+              NativeSparkCheckCorrectness.checkALLOC(finalPartitions, inKeys)
               
               // Free temp check arrays
               for (rIdx <- 0 until config.numReducers) finalPartitions(rIdx) = null 
               finalPartitions = null
               println(f"      Finish in ${(System.nanoTime() - startCheckCorrectnessSec1)/1e9}%.4f s.")
-              
+
               // ============================
               // Print Reducer Job Result
               println("\n[Print Result] Print Reducer Job Result ...")
-              OpaquePrintResult.printJobResults(config.jobType, jobResultRDD, finalCollectedData)
+              NativeSparkPrintResult.printJobResults(config.jobType, jobResultRDD, finalCollectedData)
 
               // ============================
               // Check Correctness for Reducer Job
               println(s"\n[Check Correctness 2] Checking Reducer Job Result ...")
               val startCheckCorrectnessSec2 = System.nanoTime()
-              OpaqueJobsCheckCorrectness.runCheckCorrectness(config.jobType, jobResultRDD, finalCollectedData, inKeys)
+              NativeSparkJobsCheckCorrectness.runCheckCorrectness(config.jobType, jobResultRDD, finalCollectedData, inKeys, inRecords)
               inKeys = null
+              inRecords = null
               println(f"      Finish in ${(System.nanoTime() - startCheckCorrectnessSec2)/1e9}%.4f s.")
             }
             
@@ -434,23 +652,19 @@ object OpaqueJobs {
             if (config.saveResult) {
               println("\n[Save Result] Each Reducer Saving Reducer-Job Result Locally ...")
               val saveResultSec = System.nanoTime()
-              OpaqueSaveResult.save(config, jobResultRDD, finalCollectedData, originalHeader, numFields)
+              NativeSparkSaveResultClusters.save(config, jobResultRDD, finalCollectedData, originalHeader, numFields)
               println(f"      Finish in ${(System.nanoTime() - saveResultSec)/1e9}%.4f s.")
             }
-          
             
+
             // ===============================================================================================
             // Step 4: Performance Metrics Timing
             // ===============================================================================================
             // Calculate CPU Time
             def phase(name: String, totalAcc: Long, inAcc: Long, outAcc: Long, nodes: Double) =
               PhaseTime(name, inAcc / nodes / 1e9, (totalAcc - inAcc - outAcc) / nodes / 1e9, outAcc / nodes / 1e9)
-            // COLUMNSORT's CPU column is the four intra-machine sorts; its in/out columns are the
-            // five rounds of destination rebuild and routing-tuple construction.
-            val r0 = config.numReducers.toDouble
-            val phases = Seq(PhaseTime("COLSORT",
-              metrics.shuffleInAcc.value / r0 / 1e9, metrics.sortTimeAcc.value / r0 / 1e9, metrics.shuffleOutAcc.value / r0 / 1e9))
-            val reducerPhase = phase("REDUCER", metrics.reducerJobTimeAcc.value, metrics.reducerInAcc.value, metrics.reducerOutAcc.value, r0)
+            val phases = Seq.empty[PhaseTime]   // this arm has no protocol phase
+            val reducerPhase = phase("REDUCER", metrics.reducerJobTimeAcc.value, metrics.reducerInAcc.value, metrics.reducerOutAcc.value, config.numReducers.toDouble)
             val totalSec = totalWallClock / 1e9
             // Calculate Hardware Time
             val hwGCSec   = hwListener.totalGCTime / 1000.0
@@ -462,7 +676,7 @@ object OpaqueJobs {
             val hwDiskSpillMB = hwListener.totalDiskBytesSpilled / 1024.0 / 1024.0
             val hwSerTimeSec = hwListener.totalResultSerializationTime / 1000.0
             
-            // Store for Median Calculation.
+            // Store for Average.
             // The warm-up repetition is skipped here, so the arrays hold exactly the
             // `measuredReps` runs that the median is computed over.
             if (!isWarmup) {
@@ -477,27 +691,28 @@ object OpaqueJobs {
             }
 
             // Print and Save single repetition metrics
-            OpaquePrintResult.printMetrics(repStr, phases, reducerPhase, totalSec,
-                                           hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec,
-                                           hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
-            OpaqueSaveResult.saveMetricsCsv(config, currentFileName, repStr, layout,
-                                            phases, reducerPhase, totalSec,
-                                            hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec,
-                                            hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
+            NativeSparkPrintResult.printMetrics(repStr, phases, reducerPhase, totalSec,
+                                                hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec, 
+                                                hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
+            printMemoryBreakdown(hwListener, numWorkers)
+            NativeSparkSaveResultClusters.saveMetricsCsv(config, currentFileName, repStr, 
+                                                 phases, reducerPhase, totalSec,
+                                                 hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec,
+                                                 hwMemSpillMB, hwDiskSpillMB, hwSerTimeSec)
             
             // Stop Spark and Force GC aggressively at the end of EACH repetition
             println("  [Teardown] Stopping Spark Context for current Repetition...")
             // unpersist the RDDs might cause deadlock in SGX.
             if(jobResultRDD != null) { jobResultRDD = null }
             if(finalReducerRDD != null) { finalReducerRDD = null }
-            if(finalReducerRDD_Raw != null) { finalReducerRDD_Raw = null }
             if(recordsRDD != null) { recordsRDD = null }
             // Destroys the entire SparkContext & BlockManager.
             sc.stop()
-            // Destroys the entire SparkContext & BlockMan
             // Spark's Tungsten engine dynamically generates classes. The Thread ContextClassLoader 
             // keeps references to these massive Native Metaspace objects. We MUST reset it.
-            Thread.currentThread().setContextClassLoader(ClassLoader.getSystemClassLoader)
+            // Reset to the loader main() started with, not the system loader: under SparkSubmit
+            // only that one can load NativeSpark classes for the next SparkContext.
+            Thread.currentThread().setContextClassLoader(appClassLoader)
             finalCollectedData = Array.empty
             // This is vital for Netty to close TCP sockets and for OS to reclaim Kryo Direct Memory.
             forceGcAndCooldown(sleepingTime) // Configure in run.sh
@@ -527,17 +742,16 @@ object OpaqueJobs {
           val medHwSerTime = hwSerTimeList(medianIdx)
 
           // Print and Save Median metrics
-          val dummyConfig = OpaqueConfig.load(isPrint = false)
-          // The layout is a pure function of (N, s), so it is identical across the repetitions of
-          // this cell and can be recomputed here for reporting.
-          val medianLayout = COLUMNSORT.layoutFor(lastNGlobalTotal, dummyConfig.numReducers)
-          OpaquePrintResult.printMedianMetrics(dummyConfig, measuredReps, medianPhases, medianReducerPhase, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
-          OpaqueSaveResult.saveMetricsCsv(dummyConfig, currentFileName, "Median", medianLayout, medianPhases, medianReducerPhase, medianTotalWallClock, medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
-          
+          val dummyConfig = NativeSparkConfig.load(isPrint = false)
+          NativeSparkPrintResult.printMedianMetrics(dummyConfig, measuredReps, medianPhases, medianReducerPhase, medianTotalWallClock,
+                                                    medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
+          NativeSparkSaveResultClusters.saveMetricsCsv(dummyConfig, currentFileName, "Median", medianPhases, medianReducerPhase, medianTotalWallClock,
+                                               medHwGC, medHwRead, medHwWrite, medHwFetch, medHwWriteTime, medHwMemSpill, medHwDiskSpill, medHwSerTime)
+                                               
         } // End of outer numWorkers loop
       } // End of ReducerJobs loop
       println(Console.GREEN + s"\n>>> COMPLETED BENCHMARK FOR FILE = $currentFileName <<<" + Console.RESET)
     } // End of InputFiles list Loop
-    println(Console.GREEN + s"\n>>> OPAQUE-SPARK-JOBS FINISHED SUCCESSFULLY." + Console.RESET)
+    println(Console.GREEN + s"\n>>> RYA-SPARK-JOBS FINISHED SUCCESSFULLY." + Console.RESET)
   }
 }

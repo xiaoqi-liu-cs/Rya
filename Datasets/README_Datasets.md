@@ -175,3 +175,6 @@ python3 get_first_power_of_2_data.py pokec-relations_Rya_Input.csv source_node 2
 ```
 
 This will output a new file (e.g., `Enron_Exploded_Rya_Input_2^26.csv`) that contains exactly 2^26 rows.
+
+
+python3 get_first_power_of_2_data.py yellow_tripdata_20112026_Rya_Input.csv pulocationid 2^30

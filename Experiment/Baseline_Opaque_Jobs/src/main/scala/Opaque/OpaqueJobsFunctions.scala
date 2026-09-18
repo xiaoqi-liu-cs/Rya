@@ -25,31 +25,37 @@ object OpaqueJobsFunctions {
 
 
   // ===============================================================================================
-  // Dispatcher to execute Reducer Job and return (RDD[Tuple], Array[Tuple])
+  // Dispatcher to execute a reducer job.  The first RDD is what the timed run
+  // materialises; the second is a lazily decoded, user-facing view for output
+  // and correctness checks; the array holds small driver-side results.
   // ===============================================================================================
   def runReducerJob(
       jobType: String,
-      finalReducerRDD: RDD[(Int, Array[String])],
+      finalReducerRDD: RDD[(Int, Array[Byte])],
       metrics: OpaqueMetrics,
       numReducers: Int,
       nGlobalTotal: Int,
       layout: COLUMNSORT.Layout,
       numFields: Int
-  )(implicit sc: SparkContext): (RDD[(Int, Array[String])], Array[(Int, Array[String])]) = {
+  )(implicit sc: SparkContext): (RDD[_], RDD[(Int, Array[String])], Array[(Int, Array[String])]) = {
+    def decoded(rdd: RDD[(Int, Array[Byte])]): RDD[(Int, Array[String])] =
+      rdd.mapValues(FixedLengthText.decode)
+    val noRecords = Array.empty[(Int, Array[String])]
+
     jobType.toLowerCase match {
     
       case "histogram" =>
         // [OPAQUE D5] Opaque builds no histogram during the shuffle, so HistogramCount is a real
         // reducer job here: the oblivious aggregation of Sec. 5.2.2, stages 2-5.
         val jobResultRDD = runHistogram(finalReducerRDD, metrics, numReducers)
-        (jobResultRDD, Array.empty[(Int, Array[String])])
+        (jobResultRDD, jobResultRDD, noRecords)
         
       case "globalsort" =>
-        val jobResultRDD = runGlobalSort(finalReducerRDD, metrics)
+        val jobRunRDD = runGlobalSort(finalReducerRDD, metrics)
         // Column sort already leaves the dataset globally sorted in column-major order across the s
         // partitions, so reading the reducers in index order gives the global order directly.
         // No driver-side merge and no reducer-side sort are needed.
-        (jobResultRDD, Array.empty[(Int, Array[String])])
+        (jobRunRDD, decoded(jobRunRDD), noRecords)
 
       case "median" | "invertedindex" =>
         throw new UnsupportedOperationException(
@@ -62,15 +68,15 @@ object OpaqueJobsFunctions {
         val numIter = sys.props.getOrElse("PR_ITER", "10").toInt 
         println(s"[PageRank] Executing $numIter Broadcast-Iterations...")
         val (jobResultRDD, collectedArr) = runPageRankFull(finalReducerRDD, metrics, numIter, numFields, numReducers)
-        (jobResultRDD, collectedArr)
+        (jobResultRDD, jobResultRDD, collectedArr)
 
       case "" | "none" =>
         println(Console.YELLOW + s"Job Type is empty. Skipping Reducer-Side Job!" + Console.RESET)
-        (finalReducerRDD, Array.empty[(Int, Array[String])])
+        (finalReducerRDD, decoded(finalReducerRDD), noRecords)
 
       case _ =>
         println(Console.RED + s"Unknown Job Type: $jobType. Skip Reducer-Side Job!" + Console.RESET)
-        (finalReducerRDD, Array.empty[(Int, Array[String])])
+        (finalReducerRDD, decoded(finalReducerRDD), noRecords)
     }
   }
 
@@ -102,7 +108,7 @@ object OpaqueJobsFunctions {
   // dummy rows to the tail.
   // ===============================================================================================
   def runHistogram(
-      sortedRDD: RDD[(Int, Array[String])],
+      sortedRDD: RDD[(Int, Array[Byte])],
       metrics: OpaqueMetrics,
       numReducers: Int
   )(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
@@ -153,14 +159,17 @@ object OpaqueJobsFunctions {
   // so that the streaming and dummy-handling behaviour is identical between the two arms.
   // Adding Rya's OSORT here would charge Opaque for work its algorithm does not require.
   // ===============================================================================================
-  def runGlobalSort(shuffledRDD: RDD[(Int, Array[String])], metrics: OpaqueMetrics)(implicit sc: SparkContext): RDD[(Int, Array[String])] = {   
+  def runGlobalSort(shuffledRDD: RDD[(Int, Array[Byte])], metrics: OpaqueMetrics)(implicit sc: SparkContext): RDD[(Int, Array[Byte])] = {   
     shuffledRDD.mapPartitionsWithIndex { (partIdx, iter) =>
       // Start Record ReducerJob Time
       val start = System.nanoTime()
       
       // Oblivious Streaming! Use buffer only for Netty transfer
       val metaList = scala.collection.mutable.ArrayBuilder.make[Long]()
-      val recordsList = scala.collection.mutable.ArrayBuilder.make[Array[String]]()
+      // ColumnSort has already made the payload fixed-width bytes.  This job
+      // only streams and re-emits those references, so it must not reconstruct
+      // Array[String] rows in its timed path.
+      val recordsList = scala.collection.mutable.ArrayBuilder.make[Array[Byte]]()
       
       // ===============================================================================================
       // In Rya (Memory Oblivious), we MUST NEVER use `if (isReal)` to skip Dummies.
@@ -201,7 +210,7 @@ object OpaqueJobsFunctions {
       // We MUST NOT filter out Dummies here! It will leak Volume Pattern over the network.
       // We return exactly `n` records. The Dummy records securely sit at the tail.
       val tOut = System.nanoTime()
-      val result = new Array[(Int, Array[String])](n)
+      val result = new Array[(Int, Array[Byte])](n)
       
       for (i <- 0 until n) {
         val k = (meta(i) >>> 32).toInt
@@ -232,7 +241,7 @@ object OpaqueJobsFunctions {
   // Uses pre-calculated OutDegree (record(2)) to prevent .split(",") Timing Leakage.
   // ===============================================================================================
   def runPageRankIteration(
-      localGraphRDD: RDD[(Int, Array[String])], 
+      localGraphRDD: RDD[(Int, Array[Byte])], 
       broadcastRanks: Broadcast[scala.collection.mutable.HashMap[Int, Double]],
       metrics: OpaqueMetrics,
       isFirstIter: Boolean
@@ -277,7 +286,9 @@ object OpaqueJobsFunctions {
           // Key in high 32 bits, Dummy bit 31, Tag bit 30 = 1
           metaList += ((eKey.toLong << 32) | (isDummy << 31) | (1L << 30))
           
-          val r = tuple._2
+          // PageRank changes a small, derived four-field work record.  Decode
+          // only here, after ColumnSort, just as Rya does for this reducer job.
+          val r = FixedLengthText.decode(tuple._2)
           val rLen = r.length
           
           // Strict Fixed-Length Padding 
@@ -435,7 +446,7 @@ object OpaqueJobsFunctions {
   // updates Ranks, and broadcasts. Finally, rebuilds full `n` RDD for Oblivious Disk Save.
   // ===============================================================================================
   def runPageRankFull(
-      shuffledRDD: RDD[(Int, Array[String])], 
+      shuffledRDD: RDD[(Int, Array[Byte])], 
       metrics: OpaqueMetrics, 
       numIter: Int, 
       numFields: Int, 
@@ -443,7 +454,7 @@ object OpaqueJobsFunctions {
   )(implicit sc: SparkContext): (RDD[(Int, Array[String])], Array[(Int, Array[String])]) = {
     
     // === [PAGE RANK LOGIC 0] ===
-    // We extract the source & target from RDD[(Int, (Int, Array[String]))] for each Reducer
+    // We extract only the target field from the fixed-width payload for each reducer.
     // We use standard Java ArrayBuilder. Because column sort ensures EVERY partition has exactly `r` slots,
     // the ArrayBuilder in every TEE will execute the EXACT same number of insertions and trigger the EXACT same capacity expansions.
     var compactGraph = shuffledRDD.mapPartitions { iter =>
@@ -453,7 +464,7 @@ object OpaqueJobsFunctions {
         while(iter.hasNext) {
             val tuple = iter.next()
             sList += (tuple._1)
-            tList += (tuple._2(1))
+            tList += FixedLengthText.field(tuple._2, 1)
         }
         
         val sources = sList.result()
@@ -647,4 +658,3 @@ object OpaqueJobsFunctions {
     (finalResultRDD, collectedArr)
   }
 }
-

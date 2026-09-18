@@ -5,7 +5,7 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.TaskContext
 import java.io.File
 
-object OpaqueSaveResult {
+object OpaqueSaveResultClusters {
 
   // ===============================================================================================
   // Save execution times and metrics to CSV
@@ -75,11 +75,21 @@ object OpaqueSaveResult {
   // ===============================================================================================
   // Save Records for general cases, each reducer writing its own result
   // ===============================================================================================
+  // Where a reducer writes its own file. That code runs inside an executor, whose working directory
+  // is a per-application directory under $SPARK_HOME/work on its worker node, so "./Reducer_Results"
+  // does not exist there. Cross-node it is a fixed directory on every node under /opt/rya, which the
+  // executor enclave mounts; locally it stays ./Reducer_Results next to the driver's files.
+  // ===============================================================================================
+  private def reducerOutputDir(rdd: RDD[_]): String =
+    if (rdd.sparkContext.isLocal) "./Reducer_Results" else "/opt/rya/results/Reducer_Results"
+
+  // ===============================================================================================
   private def saveRecords(rdd: RDD[(Int, Array[String])], header: Array[String], numFields: Int): Unit = {
+    val outDir = reducerOutputDir(rdd)
     rdd.foreachPartition { iter =>
       if (iter.hasNext) {
         val currentReducerId = TaskContext.get().partitionId()
-        val outputFile = new File(s"./Reducer_Results/Reducer_$currentReducerId.csv")
+        val outputFile = { new File(outDir).mkdirs(); new File(s"$outDir/Reducer_$currentReducerId.csv") }
         val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
         
         bw.write(DataLoader.formatCsvRow(header) + "\n")
@@ -96,7 +106,7 @@ object OpaqueSaveResult {
         bw.close()
       }
     }
-    println(Console.GREEN + s"      [✓] Saved Distributed Records (Sort/Raw) to ./Reducer_Results/Reducer_i.csv" + Console.RESET)
+    println(Console.GREEN + s"      [✓] Saved Distributed Records (Sort/Raw) to $outDir/Reducer_i.csv on each reducer\'s node" + Console.RESET)
   }
 
   // ===============================================================================================
@@ -106,10 +116,11 @@ object OpaqueSaveResult {
   // ===============================================================================================
   private def saveHistogramRDD(rdd: RDD[(Int, Array[String])]): Unit = {
     if (rdd == null) return
+    val outDir = reducerOutputDir(rdd)
     rdd.foreachPartition { iter =>
       if (iter.hasNext) {
         val currentReducerId = TaskContext.get().partitionId()
-        val outputFile = new File(s"./Reducer_Results/Histogram_Reducer_$currentReducerId.csv")
+        val outputFile = { new File(outDir).mkdirs(); new File(s"$outDir/Histogram_Reducer_$currentReducerId.csv") }
         val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
         bw.write("Word,Count\n")
         while (iter.hasNext) {
@@ -120,7 +131,7 @@ object OpaqueSaveResult {
         bw.close()
       }
     }
-    println(Console.GREEN + s"      [OK] Saved Distributed Histogram to ./Reducer_Results/Histogram_Reducer_i.csv" + Console.RESET)
+    println(Console.GREEN + s"      [OK] Saved Distributed Histogram to $outDir/Histogram_Reducer_i.csv on each reducer\'s node" + Console.RESET)
   }
 
   // ===============================================================================================
@@ -160,10 +171,11 @@ object OpaqueSaveResult {
   // ===============================================================================================
   // Utilizes DataLoader.formatCsvRow to securely quote commas inside docIDs!
   private def saveInvertedIndex(rdd: RDD[(Int, Array[String])], numFields: Int): Unit = {
+    val outDir = reducerOutputDir(rdd)
     rdd.foreachPartition { iter =>
       if (iter.hasNext) {
         val currentReducerId = TaskContext.get().partitionId()
-        val outputFile = new File(s"./Reducer_Results/InvIdx_Reducer_$currentReducerId.csv")
+        val outputFile = { new File(outDir).mkdirs(); new File(s"$outDir/InvIdx_Reducer_$currentReducerId.csv") }
         val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
         
         // Exact 2 columns for header
@@ -183,17 +195,18 @@ object OpaqueSaveResult {
         bw.close()
       }
     }
-    println(Console.GREEN + s"      [✓] Saved Distributed InvertedIndex to ./Reducer_Results/InvIdx_Reducer_i.csv" + Console.RESET)
+    println(Console.GREEN + s"      [✓] Saved Distributed InvertedIndex to $outDir/InvIdx_Reducer_i.csv on each reducer\'s node" + Console.RESET)
   }
   // ===============================================================================================
   // Save PageRank
   // Runs distributively and pads Dummies to disk to maintain Volume Obliviousness!
   // ===============================================================================================
   private def savePageRank(rdd: RDD[(Int, Array[String])], numFields: Int): Unit = {
+    val outDir = reducerOutputDir(rdd)
     rdd.foreachPartition { iter =>
       if (iter.hasNext) {
         val currentReducerId = TaskContext.get().partitionId()
-        val outputFile = new File(s"./Reducer_Results/PR_Reducer_$currentReducerId.csv")
+        val outputFile = { new File(outDir).mkdirs(); new File(s"$outDir/PR_Reducer_$currentReducerId.csv") }
         val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
         
         val headerArr = Array.fill(numFields)("")
@@ -212,6 +225,6 @@ object OpaqueSaveResult {
         bw.close()
       }
     }
-    println(Console.GREEN + s"      [✓] Saved Distributed PageRank to ./Reducer_Results/PR_Reducer_i.csv" + Console.RESET)
+    println(Console.GREEN + s"      [✓] Saved Distributed PageRank to $outDir/PR_Reducer_i.csv on each reducer\'s node" + Console.RESET)
   }
 }

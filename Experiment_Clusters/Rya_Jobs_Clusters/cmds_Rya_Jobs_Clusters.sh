@@ -177,6 +177,7 @@ run_rya() {
         -DOCOMPACT_ALGO="$OCOMPACT_ALGO"
         -DOSHUFFLE_ALGO="$OSHUFFLE_ALGO"
         -DOHIST_METHOD="$OHIST_METHOD"
+        -DMEMORY_MONITOR="${MEMORY_MONITOR:-false}"
     )
     # Executor JVM: the flags measured with Test_Gramine_SparkPi/tune-executor-memory.sh, identical in
     # every mode and every arm. -XX:ActiveProcessorCount=2: under Gramine the JVM sees all 160 host

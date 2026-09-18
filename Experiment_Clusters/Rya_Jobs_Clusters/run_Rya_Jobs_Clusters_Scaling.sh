@@ -46,6 +46,10 @@ export SPARK_COMPRESSION="false"
 export MANUALLY_SET_SPARK_MEMORY="false"
 export SPARK_MEMORY_FRACTION="0.1"
 export SPARK_MEMORY_STORAGE_FRACTION="0.5"
+# MEMORY_MONITOR - "true" prints [5] MEMORY BREAKDOWN at the end of every repetition: a sampler thread in
+# every executor (every 250 ms, -DMEM_PROBE_MS) records where the memory went - Java heap, Spark's pools,
+# Netty, the JVM's reservations and, in sgx, Gramine. Off by default: the thread costs a little CPU.
+export MEMORY_MONITOR="false"
 export STORE_IN_CACHE="false"
 export CHECK_CORRECTNESS="false"
 export SAVE_RESULT="false"

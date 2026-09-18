@@ -12,13 +12,15 @@ object WeaveProtocol {
   // Start Weave Protocol
   // ===============================================================================================
   def runWeave(
-      recordsRDD: RDD[(Int, Array[String])],
+      // FixedLengthRecord bytes are built before WeaveProtocol starts, so the
+      // random shuffle, histogram, and allocator never retain Array[String] rows.
+      recordsRDD: RDD[(Int, Array[Byte])],
       config: WeaveConfig,
       numFields: Int,
       nGlobalTotal: Int,
       metrics: WeaveMetrics,
       recordBytes: Int   // PUBLIC wire size of every weaver -> reducer pair (FixedLengthRecord)
-  )(implicit sc: SparkContext): (RDD[(Int, (Int, Array[String]))], scala.collection.Map[Int, Int]) = {
+  )(implicit sc: SparkContext): (RDD[(Int, Array[Byte])], scala.collection.Map[Int, Int]) = {
 
     // ===============================================================================================
     // Step 1: Random Shuffle (Mapper -> Weavers)
@@ -31,12 +33,12 @@ object WeaveProtocol {
     // Highly OPTIMIZED low memory overhead for SGX
     var recordsRDD_Shuffled = recordsRDD.zipWithIndex().mapPartitionsWithIndex { (mIdx, iter) =>
       val chunkSize = 100000 // Process 100k records at a time to prevent JVM OOM
-      val buffer = new Array[(Int, (Int, Array[String]))](chunkSize)
+      val buffer = new Array[(Int, (Int, Array[Byte]))](chunkSize)
       val rand = new scala.util.Random(42 ^ mIdx)
       
       // We return a CUSTOM Iterator. Spark will only pull data 
       // from this iterator when the final Action (like .count) is called.
-      new Iterator[(Int, (Int, Array[String]))] {
+      new Iterator[(Int, (Int, Array[Byte]))] {
         var bufferSize = 0 // How many valid items are currently in the buffer
         var bufferPtr = 0  // The pointer to the next item we should emit
         
@@ -78,7 +80,7 @@ object WeaveProtocol {
         }
 
         // Spark calls next() to actually grab the data tuple.
-        override def next(): (Int, (Int, Array[String])) = {
+        override def next(): (Int, (Int, Array[Byte])) = {
           if (!hasNext) throw new NoSuchElementException("End of Iterator")
           
           // Grab the next shuffled item from our buffer
@@ -92,7 +94,7 @@ object WeaveProtocol {
       }
     }.partitionBy(new org.apache.spark.HashPartitioner(config.numWeavers))
     // partitionBy retains the targetWeaver ID in the tuple. We MUST drop it here so downstream
-    // RDD becomes strictly RDD[(Int, Array[String])] (Key, Record). 
+    // RDD becomes strictly RDD[(Int, Array[Byte])] (Key, fixed-length record).
     // preservesPartitioning=true ensures Spark doesn't accidentally trigger another shuffle.
     .mapPartitions(_.map(_._2), preservesPartitioning = true)
     // Stream it in memory.
@@ -161,6 +163,11 @@ object WeaveProtocol {
     val scaledGlobalHistogram = rawGlobalHistogram.map { case (k, v) => k -> (v / config.beta).toInt }.toMap
     // [Spark: Broadcast the global histograms for ALLOC]
     val globalHistogramBroadcast = sc.broadcast(scaledGlobalHistogram)
+
+    // HIST has materialised recordsRDD_Shuffled.  The caller created the input
+    // cache before this protocol specifically to release the parsed String cache;
+    // release that earlier byte cache before the allocator builds its large SoA.
+    recordsRDD.unpersist(blocking = false)
     
 
     // ===============================================================================================
@@ -186,8 +193,7 @@ object WeaveProtocol {
         )
         
         // Direct allocation using Scala ArrayBuilder
-        var reducerKeys = Array.fill(config.numReducers)(scala.collection.mutable.ArrayBuilder.make[Int]())
-        var reducerRecords = Array.fill(config.numReducers)(scala.collection.mutable.ArrayBuilder.make[Array[String]]())
+        var reducerRecords = Array.fill(config.numReducers)(scala.collection.mutable.ArrayBuilder.make[Array[Byte]]())
         
         // 2. Populate real items
         // Process records directly from the iterator.
@@ -198,14 +204,14 @@ object WeaveProtocol {
           val record = tuple._2
           // If key was completely missed by 1% sampling, fallback to hash-based routing safely
           val targetReducer = assignmentMap.getOrElse(key, math.abs(key.hashCode) % config.numReducers)
-          reducerKeys(targetReducer) += key
           reducerRecords(targetReducer) += record
         }
         metrics.allocInAcc.add(System.nanoTime() - tIn)
         
         // 3. Populate Dummy items using a shared reference
-        // Optimization 3.3: sharedDummyRecordStr is globally allocated outside the loop
-        val sharedDummyRecordStr = Array.fill(numFields)("DUMMY")
+        // The dummy is already in the same fixed-length byte representation as
+        // a real input record, matching Rya's OALLOC representation.
+        val sharedDummyRecord = FixedLengthRecord.encode(Int.MaxValue, Array.fill(numFields)("DUMMY"), recordBytes)
         val w_prob = 1.0 / config.numWeavers
         // Seeded random for deterministic coin flips if necessary, or just standard random
         val rand = new scala.util.Random(config.globalSeed ^ wIdx)
@@ -215,8 +221,7 @@ object WeaveProtocol {
           for (_ <- 0 until d_val) {
             if (rand.nextDouble() < w_prob) {
               // Use Int.MinValue as the universal identifier for Dummies
-              reducerKeys(r) += Int.MaxValue
-              reducerRecords(r) += sharedDummyRecordStr // Inject Dummy Element for balanced network traffic
+              reducerRecords(r) += sharedDummyRecord // Inject Dummy Element for balanced network traffic
             }
           }
         }
@@ -234,24 +239,22 @@ object WeaveProtocol {
         // never held more than one tuple) and so System.nanoTime is amortised over 65536 elements
         // instead of being called per element, where it would dominate the work it measures.
         val TIMED_CHUNK = 65536
-        reducerKeys.indices.iterator.flatMap { rIdx =>
-          val keysArr = reducerKeys(rIdx).result()
+        reducerRecords.indices.iterator.flatMap { rIdx =>
           val recordsArr = reducerRecords(rIdx).result()
-          val size = keysArr.length
+          val size = recordsArr.length
 
           // Free Memory
-          reducerKeys(rIdx).clear()
           reducerRecords(rIdx).clear()
-          reducerKeys(rIdx) = null
           reducerRecords(rIdx) = null
 
-          // (ReducerID, (Key, Array[String]) encoded as recordBytes bytes)
+          // (ReducerID, FixedLengthRecord bytes); no String -> bytes conversion
+          // remains inside the allocator.
           (0 until size by TIMED_CHUNK).iterator.flatMap { off =>
             val tOut = System.nanoTime()
             val len = math.min(TIMED_CHUNK, size - off)
             val buf = new Array[(Int, Array[Byte])](len)
             var i = 0
-            while (i < len) { buf(i) = (rIdx, FixedLengthRecord.encode(keysArr(off + i), recordsArr(off + i), recordBytes)); i += 1 }
+            while (i < len) { buf(i) = (rIdx, recordsArr(off + i)); i += 1 }
             val dOut = System.nanoTime() - tOut
             metrics.allocTimeAcc.add(dOut)   // part of the phase total
             metrics.allocOutAcc.add(dOut)    // and separately attributed to output build
@@ -280,8 +283,11 @@ object WeaveProtocol {
     //    traffic matrix, fully hiding the actual skewed data distribution. 
     //    Therefore, we MUST use partitionBy to invoke the physical network Stage boundary, while 
     //    Weave provides the logical security layer on top.
+    // Inside the reducer every pair stays the fixed-length byte array it arrived as, keyed by the key
+    // read from its fixed offset (the same as Rya): decoded only where a job reads a field or a result
+    // is shown, so a reducer never holds all its records as Array[String] (~1 KB each for NY Taxi).
     val finalReducerRDD = allocResultRDD.partitionBy(new HashPartitioner(config.numReducers))
-      .mapValues(FixedLengthRecord.decode)   // inside the reducer: back to (Key, Array[String])
+      .mapPartitions(_.map { case (_, bytes) => (FixedLengthRecord.key(bytes), bytes) }, preservesPartitioning = true)
 
     // Free Memory
     recordsRDD_Shuffled = null

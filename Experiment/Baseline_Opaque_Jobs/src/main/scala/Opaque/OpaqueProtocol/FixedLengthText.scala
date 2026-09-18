@@ -1,49 +1,82 @@
 package Opaque
 
+import java.nio.charset.StandardCharsets.UTF_8
+
 // ===============================================================================================
-// Fixed-length wire format for the records column sort ships.
+// Fixed-length byte format for every original record ColumnSort ships.
 //
-// Kryo writes an Array[String] field by field and writes a repeated object only once, so a real
-// NY Taxi record takes ~109 B while a filler slot (one Array.fill(numFields)("DUMMY") shared by
-// every slot of a column) takes 40 B. A block's byte size then depends on how many of its slots
-// are real, and the arm gets a serialization discount that Rya - which pads every record to a
-// public length (FixedLengthRecord) - does not get.
-//
-// Every record is therefore carried as ONE ASCII line of a PUBLIC length: the fields joined by ','
-// and padded with spaces. Kryo writes it as one bulk string, the same number of bytes for a real
-// record and for a filler. The array stays an Array[String], so column sort, the oblivious sorts
-// and the reducer jobs are unchanged; decode() restores the fields at the end of column sort.
+// A Scala Array[String] is a graph of per-field String objects.  Keeping that graph through the
+// five ColumnSort shuffle/build rounds dominates enclave memory, even when its serialized form is
+// padded.  We instead encode the fields once, before OpaqueProtocol, into one UTF-8 byte array of a
+// public width.  ColumnSort and INTRASORT then move only byte-array references; field strings are
+// materialised only at the result boundary or for a reducer operation that actually needs a field.
 // ===============================================================================================
 object FixedLengthText {
 
-  private final val SEP = ','
+  private final val SEP: Byte = ','.toByte
+  private final val PAD: Byte = ' '.toByte
 
-  /** Encoded width of a record: the fields joined by ','. Fields never contain ',' (DataLoader splits on it). */
+  /** Encoded UTF-8 width of a record: its fields joined by ',' bytes. */
   def width(record: Array[String]): Int = {
     var w = if (record.isEmpty) 0 else record.length - 1
     var i = 0
-    while (i < record.length) { w += record(i).length; i += 1 }
+    while (i < record.length) { w += record(i).getBytes(UTF_8).length; i += 1 }
     w
   }
 
-  /** The record as a single line of exactly `w` characters. Throws if the record needs more. */
-  def encode(record: Array[String], w: Int): Array[String] = {
-    val sb = new StringBuilder(w)
+  /** Encodes one record as exactly `w` bytes, padded with spaces at the public tail. */
+  def encode(record: Array[String], w: Int): Array[Byte] = {
+    val out = new Array[Byte](w)
+    var p = 0
     var i = 0
-    while (i < record.length) { if (i > 0) sb.append(SEP); sb.append(record(i)); i += 1 }
-    require(sb.length <= w, s"record needs ${sb.length} characters, RECORD_WIDTH is $w")
-    while (sb.length < w) sb.append(' ')
-    Array(sb.toString)
+    while (i < record.length) {
+      if (i > 0) { require(p < w, s"record needs more than RECORD_WIDTH=$w bytes"); out(p) = SEP; p += 1 }
+      val field = record(i).getBytes(UTF_8)
+      require(p + field.length <= w, s"record needs ${p + field.length} bytes, RECORD_WIDTH is $w")
+      System.arraycopy(field, 0, out, p, field.length)
+      p += field.length
+      i += 1
+    }
+    java.util.Arrays.fill(out, p, w, PAD)
+    out
   }
 
-  /** What every padded slot of a column carries, so that a filler costs exactly what a record costs. */
-  def filler(numFields: Int, w: Int): Array[String] = encode(Array.fill(numFields)("DUMMY"), w)
+  /** What every padded slot carries, so filler and real slots have the same public byte width. */
+  def filler(numFields: Int, w: Int): Array[Byte] = encode(Array.fill(numFields)("DUMMY"), w)
 
-  /** Back to the fields. The padding is trailing spaces, and DataLoader trimmed every field. */
-  def decode(line: Array[String]): Array[String] = {
-    if (line.length != 1) return line   // already decoded, or a record the reducer jobs built themselves
-    var end = line(0).length
-    while (end > 0 && line(0).charAt(end - 1) == ' ') end -= 1
-    line(0).substring(0, end).split(",", -1)
+  /** Reads exactly one field without materialising the other fields. */
+  def field(bytes: Array[Byte], fieldIndex: Int): String = {
+    if (fieldIndex < 0) return ""
+    val end = contentEnd(bytes)
+    var start = 0
+    var current = 0
+    var p = 0
+    while (p < end && current < fieldIndex) {
+      if (bytes(p) == SEP) { current += 1; start = p + 1 }
+      p += 1
+    }
+    if (current != fieldIndex) return ""
+    var fieldEnd = start
+    while (fieldEnd < end && bytes(fieldEnd) != SEP) fieldEnd += 1
+    new String(bytes, start, fieldEnd - start, UTF_8)
+  }
+
+  /** Back to fields at the user-facing result boundary. */
+  def decode(bytes: Array[Byte]): Array[String] = {
+    val end = contentEnd(bytes)
+    new String(bytes, 0, end, UTF_8).split(",", -1)
+  }
+
+  /** Rebuilds a fixed-width row after a reducer changes one field. */
+  def replaceField(bytes: Array[Byte], fieldIndex: Int, value: String): Array[Byte] = {
+    val fields = decode(bytes)
+    if (fieldIndex < 0 || fieldIndex >= fields.length) bytes
+    else { fields(fieldIndex) = value; encode(fields, bytes.length) }
+  }
+
+  private def contentEnd(bytes: Array[Byte]): Int = {
+    var end = bytes.length
+    while (end > 0 && bytes(end - 1) == PAD) end -= 1
+    end
   }
 }

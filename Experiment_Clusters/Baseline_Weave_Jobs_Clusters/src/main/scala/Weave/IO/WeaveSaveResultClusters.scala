@@ -1,10 +1,11 @@
-package NativeSpark
+package Weave
 
+// Spark dependencies
 import org.apache.spark.rdd.RDD
 import org.apache.spark.TaskContext
 import java.io.File
 
-object NativeSparkSaveResult {
+object WeaveSaveResultClusters {
 
   // ===============================================================================================
   // Save execution times and metrics to CSV
@@ -13,7 +14,7 @@ object NativeSparkSaveResult {
   // compare the CPU columns of the four baselines directly. NOTE: the header changed when the
   // breakdown was introduced - delete an old ./result_plot/result.csv before the first new run,
   // otherwise the rows will not line up with the header already in the file.
-  def saveMetricsCsv(config: NativeSparkConfig, currentFileName: String, repStr: String,
+  def saveMetricsCsv(config: WeaveConfig, currentFileName: String, repStr: String,
                      phases: Seq[PhaseTime], reducer: PhaseTime, totalWallClock: Double,
                      jvmGCTime: Double, shuffleReadMB: Double, shuffleWriteMB: Double,
                      fetchWaitTime: Double, writeTime: Double,
@@ -33,7 +34,7 @@ object NativeSparkSaveResult {
     val phaseVals = all.map(p => s"${p.in},${p.cpu},${p.out},${p.total}").mkString(",")
     val protocolCpu = phases.map(_.cpu).sum
     val allCpu = protocolCpu + reducer.cpu
-    fwCsv.write(s"NativeSpark,-,$currentFileName,${config.jobType},${config.numReducers},-,$repStr," +
+    fwCsv.write(s"Weave,-,$currentFileName,${config.jobType},${config.numWeavers},${config.alpha},$repStr," +
                 s"$phaseVals,$protocolCpu,$allCpu,$totalWallClock,$jvmGCTime,$fetchWaitTime,$writeTime,$shuffleReadMB,$shuffleWriteMB,$memSpillMB,$diskSpillMB,$serTimeSec\n")
     fwCsv.close()
   }
@@ -42,14 +43,12 @@ object NativeSparkSaveResult {
   // Dispatcher to dynamically call the correct Save function
   // ===============================================================================================
   def save(
-      config: NativeSparkConfig,
+      config: WeaveConfig,
       jobResultRDD: RDD[(Int, Array[String])], 
       finalCollectedData: Array[(Int, Array[String])],
       originalHeader: Array[String],
       numFields: Int
   ): Unit = {
-
-    println("\n[Step 4.5] Reducer Local Save Executing...")
     
     // Clear old results
     val outputDir = new File("./Reducer_Results/")
@@ -60,8 +59,11 @@ object NativeSparkSaveResult {
     }
 
     config.jobType.toLowerCase match {
-      // Master-side assembly from the reducers' RDD, the same flow as saveMedian.
-      case "histogram" => saveHistogram(NativeSparkJobsFunctions.mergeHistogram(jobResultRDD.filter(_._1 != Int.MaxValue).collect()))
+      // BETA = 1: the histogram was taken from the HIST phase. Otherwise assemble it on the master from the
+      // reducers' RDD, the same flow as saveMedian.
+      case "histogram" =>
+        if (finalCollectedData.nonEmpty) saveHistogram(finalCollectedData)
+        else saveHistogram(NonObliviousJobsFunctions.mergeHistogram(jobResultRDD.filter(_._1 != Int.MaxValue).collect()))
       case "globalsort" | "" | "none" => saveRecords(jobResultRDD, originalHeader, numFields)
       case "median" => saveMedian(jobResultRDD, originalHeader)
       case "invertedindex" => saveInvertedIndex(jobResultRDD, numFields)
@@ -73,23 +75,38 @@ object NativeSparkSaveResult {
   // ===============================================================================================
   // Save Records for general cases, each reducer writing its own result
   // ===============================================================================================
+  // Where a reducer writes its own file. That code runs inside an executor, whose working directory
+  // is a per-application directory under $SPARK_HOME/work on its worker node, so "./Reducer_Results"
+  // does not exist there. Cross-node it is a fixed directory on every node under /opt/rya, which the
+  // executor enclave mounts; locally it stays ./Reducer_Results next to the driver's files.
+  // ===============================================================================================
+  private def reducerOutputDir(rdd: RDD[_]): String =
+    if (rdd.sparkContext.isLocal) "./Reducer_Results" else "/opt/rya/results/Reducer_Results"
+
+  // ===============================================================================================
   private def saveRecords(rdd: RDD[(Int, Array[String])], header: Array[String], numFields: Int): Unit = {
+    val outDir = reducerOutputDir(rdd)
     rdd.foreachPartition { iter =>
       if (iter.hasNext) {
         val currentReducerId = TaskContext.get().partitionId()
-        val outputFile = new File(s"./Reducer_Results/Reducer_$currentReducerId.csv")
+        val outputFile = { new File(outDir).mkdirs(); new File(s"$outDir/Reducer_$currentReducerId.csv") }
         val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
         
         bw.write(DataLoader.formatCsvRow(header) + "\n")
+        val dummyRowStr = Array.fill(numFields)("DUMMY").mkString(",") + "\n"
         
         while(iter.hasNext) {
           val recordTuple = iter.next()
-          bw.write(DataLoader.formatCsvRow(recordTuple._2) + "\n") // === [MODIFIED BY AI] === _3 to _2
+          if(recordTuple._1 != Int.MaxValue) { // if !isDummy
+            bw.write(DataLoader.formatCsvRow(recordTuple._2) + "\n")
+          } else {
+            bw.write(dummyRowStr)
+          }
         }
         bw.close()
       }
     }
-    println(Console.GREEN + s"      [✓] Saved Distributed Records (Sort/Raw) to ./Reducer_Results/Reducer_i.csv" + Console.RESET)
+    println(Console.GREEN + s"      [✓] Saved Distributed Records (Sort/Raw) to $outDir/Reducer_i.csv on each reducer\'s node" + Console.RESET)
   }
 
   // ===============================================================================================
@@ -162,10 +179,11 @@ object NativeSparkSaveResult {
   // Runs distributively and pads Dummies to disk to maintain Volume Obliviousness!
   // ===============================================================================================
   private def savePageRank(rdd: RDD[(Int, Array[String])], numFields: Int): Unit = {
+    val outDir = reducerOutputDir(rdd)
     rdd.foreachPartition { iter =>
       if (iter.hasNext) {
         val currentReducerId = TaskContext.get().partitionId()
-        val outputFile = new File(s"./Reducer_Results/PR_Reducer_$currentReducerId.csv")
+        val outputFile = { new File(outDir).mkdirs(); new File(s"$outDir/PR_Reducer_$currentReducerId.csv") }
         val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
         
         val headerArr = Array.fill(numFields)("")
@@ -174,11 +192,16 @@ object NativeSparkSaveResult {
         
         while(iter.hasNext) {
           val r = iter.next()
-          bw.write(DataLoader.formatCsvRow(r._2) + "\n")
+          if (r._1 != Int.MaxValue) {
+             bw.write(DataLoader.formatCsvRow(r._2) + "\n")
+          } else {
+             val dummyRowStr = Array.fill(numFields)("DUMMY").mkString(",")
+             bw.write(dummyRowStr + "\n")
+          }
         }
         bw.close()
       }
     }
-    println(Console.GREEN + s"      [✓] Saved Distributed PageRank to ./Reducer_Results/PR_Reducer_i.csv" + Console.RESET)
+    println(Console.GREEN + s"      [✓] Saved Distributed PageRank to $outDir/PR_Reducer_i.csv on each reducer\'s node" + Console.RESET)
   }
 }

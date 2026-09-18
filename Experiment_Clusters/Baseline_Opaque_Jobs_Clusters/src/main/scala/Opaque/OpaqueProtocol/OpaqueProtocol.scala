@@ -10,13 +10,16 @@ object OpaqueProtocol {
   // Start Opaque Protocol
   // ===============================================================================================
   def runOpaque(
-      recordsRDD: RDD[(Int, Array[String])],
+      // Records are fixed-width UTF-8 bytes before ColumnSort begins.  The
+      // protocol keeps them opaque and only permutes references alongside the
+      // key metadata.
+      recordsRDD: RDD[(Int, Array[Byte])],
       config: OpaqueConfig,
       numFields: Int,
       nGlobalTotal: Int,
       metrics: OpaqueMetrics,
       recordWidth: Int   // PUBLIC wire width of every record column sort ships (FixedLengthText)
-  )(implicit sc: SparkContext): (RDD[(Int, (Int, Array[String]))], COLUMNSORT.Layout) = {
+  )(implicit sc: SparkContext): (RDD[(Int, (Int, Array[Byte]))], COLUMNSORT.Layout) = {
 
     // ===============================================================================================
     // Step 1: Public layout (Opaque Sec. 5.1.2)

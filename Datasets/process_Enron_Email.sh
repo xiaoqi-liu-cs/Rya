@@ -6,7 +6,9 @@ source venv/bin/activate
 pip install pandas pyarrow python-dateutil
 
 # ========================================================
-python3 process_Enron_Email.py --input emails.csv --output processed_data/
+#python3 process_Enron_Email.py --input emails.csv --output processed_data/
+
+python3 process_Enron_Email_Exploded_No_Stop_Word.py --input emails.csv --output processed_data/
 # ========================================================
 
 # Quit virtual environment

@@ -11,20 +11,22 @@ object OALLOC {
   // ======================================================================================================
   def runOALLOC(
       // Replaced `inKeys` and `inRecords` with a direct Iterator to avoid Memory Bloat
-      iter: Iterator[(Int, Array[String])],
+      // (key, FixedLengthRecord bytes): the weaver never holds a record as Array[String]
+      iter: Iterator[(Int, Array[Byte])],
       localHistogram: Array[Int],
       globalHistogram: Array[Int],
       numReducers: Int,
       numWeavers: Int,
       alpha: Double,
       numFields: Int,
+      recordBytes: Int,   // PUBLIC record length; the shared dummy is encoded to exactly this size
       nGlobalTotal: Int,
       wIdx: Int,  // Current Weaver ID
       // Time spent pulling this weaver's records out of the shuffle reader, reported separately
       // from the algorithm's own CPU. null disables the measurement.
       dbgIn: org.apache.spark.util.LongAccumulator = null
-  ): Array[(Array[Int], Array[Array[String]])] = {
-  
+  ): Array[(Array[Int], Array[Array[Byte]])] = {
+
     val nr_global = math.ceil(alpha * nGlobalTotal / numReducers).toInt
 
     // ===========================================================================================
@@ -45,8 +47,8 @@ object OALLOC {
     // Allocate exact memory (SoA)
     val N_total = quotas.sum
     var L_w_meta = new Array[Long](N_total)
-    var L_w_records = new Array[Array[String]](N_total)
-    
+    var L_w_records = new Array[Array[Byte]](N_total)
+
     // Populate real items directly from Spark Iterator into OSORT Arrays
     var i = 0
     val tDbgIn = System.nanoTime()
@@ -62,15 +64,17 @@ object OALLOC {
     if (dbgIn != null) dbgIn.add(System.nanoTime() - tDbgIn)
 
     // Use shared dummy for massive memory reduction
-    val sharedDummyRecordStr = Array.fill(numFields)("DUMMY")
+    // One dummy, already in its wire form: key Int.MaxValue and numFields x "DUMMY", exactly the bytes
+    // the weaver used to encode for every dummy slot on output, so the wire content is unchanged.
+    val sharedDummyRecord = FixedLengthRecord.encode(Int.MaxValue, Array.fill(numFields)("DUMMY"), recordBytes)
     // `i` is exactly `my_n` after the Iterator loop
-    var writeIdx = i 
+    var writeIdx = i
     for (j <- 0 until numReducers) {
         val dKey = last_key(j).toLong
         for (_ <- 0 until gen_dummies(j)) {
             // Pack Dummy items: Key in high 32 bits, isDummy (1L) in bit 31
             L_w_meta(writeIdx) = (dKey << 32) | (1L << 31)
-            L_w_records(writeIdx) = sharedDummyRecordStr
+            L_w_records(writeIdx) = sharedDummyRecord
             writeIdx += 1
         }
     }
@@ -82,63 +86,63 @@ object OALLOC {
 
     // ======================================================================================================
     // [OALLOC Phase 4] Extracting Final Partitions & Distribute to Reducers  (Two-Pass Fixed Array - NO ArrayBuffer)
-    // Scan L_w and add i-th key-value pair to Part_j if L_w[i].tag == j    
+    // Scan L_w and add i-th key-value pair to Part_j if L_w[i].tag == j
     // STEP 1: Branchless counting to define exact precise sizes
     val counts = new Array[Int](numReducers)
     for (i <- 0 until N_total) {
         // Unpack the tag to get key
         val key = (L_w_meta(i) >>> 32).toInt
         var found = 0
-        
+
         for (r <- 0 until numReducers) {
             // Strictly branchless bitwise logic
-            val diff = key.toLong - last_key(r).toLong - 1L 
+            val diff = key.toLong - last_key(r).toLong - 1L
             val isLessEq = (diff >>> 63).toInt // If diff < 0, then it is 1.
-            
+
             val matchR = isLessEq & (1 - found)
             counts(r) += matchR
             found |= matchR
         }
     }
-    
-    val finalPartitions = new Array[(Array[Int], Array[Array[String]])](numReducers)
+
+    val finalPartitions = new Array[(Array[Int], Array[Array[Byte]])](numReducers)
     var currentOffset = 0
     // STEP 2: Strict Sequential allocation
     for (r <- 0 until numReducers) {
         val size = counts(r)
         val pKeys = new Array[Int](size)
-        val pRecords = new Array[Array[String]](size)
-        
+        val pRecords = new Array[Array[Byte]](size)
+
         // Since OSORT perfectly clustered the elements and boundary sizes are public (computed obliviously),
         // we extract the partitions using deterministic block copy. Zero instruction branch leakage.
         // Unpack from Meta during partition extraction
         for (i <- 0 until size) {
             val srcIdx = currentOffset + i
             val meta = L_w_meta(srcIdx)
-            
+
             val k = (meta >>> 32).toInt
             val isDummy = ((meta >>> 31) & 1L).toInt
             // if isDummy == 1, dummyMask = 0xFFFFFFFF; if 0, dummyMask = 0x00000000
             val dummyMask = -isDummy
-            
+
             // Branchless CMOV. Use Int.MaxValue as Key to represent Dummy element
             pKeys(i) = (Int.MaxValue & dummyMask) | (k & ~dummyMask)
         }
         // Native memory copy instead of iterating element by element
         System.arraycopy(L_w_records, currentOffset, pRecords, 0, size)
-        
+
         finalPartitions(r) = (pKeys, pRecords)
         currentOffset += size
     }
-    
+
     // Free Memory
     L_w_meta = null; L_w_records = null
-    
+
     // return Part_1...Part_r...
     finalPartitions
   }
-  
-  
+
+
   // ======================================================================================================
   // --- Oblivious CMOV (Conditional Move) ---
   // If cond == 1, returns b, else returns a. Done without 'if' in logic.
@@ -146,20 +150,20 @@ object OALLOC {
     val mask = -cond // if 1 => 0xFFFFFFFF, if 0 => 0x00000000
     (a & ~mask) | (b & mask)
   }
-  
+
   // --- Oblivious CMOV for Long Type ---
   @inline def cMoveLong(cond: Int, a: Long, b: Long): Long = {
     val mask = -(cond.toLong) // if 1 => 0xFFFFFFFFFFFFFFFFL, if 0 => 0x0000000000000000L
     (a & ~mask) | (b & mask)
   }
-  
-  
+
+
   // ======================================================================================================
   // [Alpha Feasibility Check]
   // Purely a usability guard around the Next-Fit configuration; it is NOT part
   // of the Rya algorithm and does nothing when alpha is already large enough.
   // ======================================================================================================
-  
+
   // Does Next-Fit keep every key within numReducers bins at this capacity?
   def checkFit(globalHistogram: Array[Int], numReducers: Int, capacity: Int): Boolean = {
     var binsUsed = 0

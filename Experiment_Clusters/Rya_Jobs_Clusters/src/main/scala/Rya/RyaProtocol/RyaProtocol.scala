@@ -10,39 +10,37 @@ import org.apache.spark.rdd.RDD
 import org.apache.spark.storage.StorageLevel
 
 object RyaProtocol {
-  
+
   // ===============================================================================================
   def runRya(
-      recordsRDD: RDD[(Int, Array[String])],
+      // FixedLengthRecord bytes are constructed before this protocol starts.  The
+      // weaver protocol only reads the key and moves the payload by reference.
+      recordsRDD: RDD[(Int, Array[Byte])],
       config: RyaConfig,
       numFields: Int,
       numUniqueKeys: Int,
       metrics: RyaMetrics,
       nGlobalTotal: Int,
       recordBytes: Int   // PUBLIC wire size of every weaver -> reducer pair (FixedLengthRecord)
-  )(implicit sc: SparkContext): (RDD[(Int, (Int, Array[String]))], Array[Int]) = {
+  )(implicit sc: SparkContext): (RDD[(Int, Array[Byte])], Array[Int]) = {
 
     // ===============================================================================================
     // Step 1: Random Shuffle (Mapper -> Weavers)
     // ===============================================================================================
     // Distributed Equal-Length Uniform Shuffle
     println(s"\n[RYA 1] Executing Distributed Equal-Length Uniform Shuffle across Mappers...")
-    
+
     // Highly OPTIMIZED low memory overhead for SGX
     var recordsRDD_Shuffled = recordsRDD.zipWithIndex().mapPartitionsWithIndex { (mIdx, iter) =>
       val chunkSize = 100000 // Process 100k records at a time to prevent JVM OOM
-      val buffer = new Array[(Int, (Int, Array[String]))](chunkSize)
+      val buffer = new Array[(Int, (Int, Array[Byte]))](chunkSize)
       val rand = new scala.util.Random(42 ^ mIdx)
-      // localIdx keeps track of how many items we have emitted 
-      // globally across all chunks in this partition. Used for Round-Robin
-      var localIdx = 0
-      
-      // We return a CUSTOM Iterator. Spark will only pull data 
+      // We return a CUSTOM Iterator. Spark will only pull data
       // from this iterator when the final Action (like .count) is called.
-      new Iterator[(Int, (Int, Array[String]))] {
+      new Iterator[(Int, (Int, Array[Byte]))] {
         var bufferSize = 0 // How many valid items are currently in the buffer
         var bufferPtr = 0  // The pointer to the next item we should emit
-        
+
         // refill the buffer when it runs empty
         private def loadNextChunk(): Unit = {
           bufferSize = 0
@@ -52,17 +50,19 @@ object RyaProtocol {
             val tupleWithGlobalIdx = iter.next()
             val tuple = tupleWithGlobalIdx._1 // (Key, Record)
             val globalIdx = tupleWithGlobalIdx._2
-            
+
             // [ROUND-ROBIN ROUTING]
             // 0 goes to Weaver0, 1 to Weaver1, 2 to Weaver0...
-            // We use the strictly global index to guarantee the network traffic matrix 
+            // We use the strictly global index to guarantee the network traffic matrix
             // is EXACTLY equal in size globally.
             val targetWeaver = (globalIdx % config.numWeavers).toInt
-            
+
+            // Payloads are already fixed-length bytes.  OHIST consumes the key
+            // and OALLOC later sorts/moves the same byte-array references.
             buffer(bufferSize) = (targetWeaver, tuple)
             bufferSize += 1
           }
-          
+
           // Local Fisher-Yates shuffle. O(N) complexity
           // Now we have a chunk of data in memory, we randomly swap elements.
           for (i <- bufferSize - 1 to 1 by -1) {
@@ -81,41 +81,41 @@ object RyaProtocol {
         }
 
         // Spark calls next() to actually grab the data tuple.
-        override def next(): (Int, (Int, Array[String])) = {
+        override def next(): (Int, (Int, Array[Byte])) = {
           if (!hasNext) throw new NoSuchElementException("End of Iterator")
-          
+
           // Grab the next shuffled item from our buffer
           val result = buffer(bufferPtr)
           buffer(bufferPtr) = null // Explicitly free reference for GC!
           bufferPtr += 1
-          
+
           // Return (targetWeaver, (Key, Record))
           result
         }
       }
     }.partitionBy(new org.apache.spark.HashPartitioner(config.numWeavers))
     // partitionBy retains the targetWeaver ID in the tuple. We MUST drop it here so downstream
-    // RDD becomes strictly RDD[(Int, Array[String])] (Key, Record). 
+    // RDD becomes strictly RDD[(Int, Array[Byte])] (Key, fixed-length record).
     // preservesPartitioning=true ensures Spark doesn't accidentally trigger another shuffle.
     .mapPartitions(_.map(_._2), preservesPartitioning = true)
     // Stream it in memory.
     .persist(StorageLevel.MEMORY_AND_DISK_SER)
-    
-    
+
+
     // ===============================================================================================
     // Step 2: RYA OHIST (Weaver Local Histograms) & Step 2.5: Broadcast and Aggregate Global Histogram
     // ===============================================================================================
     println(s"\n[RYA 2] Executing RYA OHIST distributed across ${config.numWeavers} Weavers & Broadcast result...")
-        
+
     // [Spark: MapPartitions to execute OHIST locally on each Weaver and collect results]
     // We compute local histograms by streaming directly over the persisted recordsRDD_Shuffled.
     // This avoids creating massive "wKeys" and "wRecords" Array byproduct bottlenecks!
     var localHistRDD = recordsRDD_Shuffled.mapPartitionsWithIndex { (wIdx, iter) =>
-      
+
       // ========================================
       // Record CPU +I/O time for OHIST of local Weaver
       val startOHIST = System.nanoTime()
-      
+
       // Streaming read ONLY keys to avoid .toArray GC Spiral of massive Record Strings
       val wKeysBuilder = scala.collection.mutable.ArrayBuilder.make[Int]()
       val tIn = System.nanoTime()
@@ -123,7 +123,7 @@ object RyaProtocol {
          wKeysBuilder += (iter.next()._1)
       }
       metrics.ohistInAcc.add(System.nanoTime() - tIn)
-    
+
       // Extract purely the records for this weaver
       val wKeys = wKeysBuilder.result()
       wKeysBuilder.clear()
@@ -131,11 +131,11 @@ object RyaProtocol {
       // Execute Rya Doubly-Oblivious histogram creation.
       // HistogramMethod picks OHIST or Sort+Align from OHIST_METHOD.
       val localHist = HistogramMethod.run(wKeys, config.batchSize, numUniqueKeys)
-      
+
       // End Record time for the current Weaver's OHIST (CPU + I/O)
       metrics.ohistTimeAcc.add(System.nanoTime() - startOHIST)
       // ========================================
-      
+
       // Yield the localHist along with its partition index so it can be zipped later
       Iterator((wIdx, localHist))
     }.persist(StorageLevel.MEMORY_AND_DISK_SER)
@@ -151,11 +151,16 @@ object RyaProtocol {
           acc1
       }
     )
-        
+
     // [Spark: Broadcast the global histograms for OALLOC]
     val globalHistogramBroadcast = sc.broadcast(globalHistogram)
 
-    
+    // The input byte cache was created before RyaProtocol so that the String cache
+    // can be released.  OHIST has now materialised recordsRDD_Shuffled; retain that
+    // cache for OALLOC and release the earlier one before the heavy allocation step.
+    recordsRDD.unpersist(blocking = false)
+
+
     // ===============================================================================================
     // Step 3: RYA OALLOC (Balanced Allocation -> Reducers)
     // ===============================================================================================
@@ -165,29 +170,30 @@ object RyaProtocol {
     var oallocResultRDD = localHistRDD.zipPartitions(recordsRDD_Shuffled, preservesPartitioning = true) { (histIter, recordsIter) =>
       if (histIter.hasNext) {
         val (wIdx, wLocalHist) = histIter.next()
-        
+
         // ========================================
         // Record CPU +I/O time for OALLOC of local Weaver
         val startOALLOC = System.nanoTime()
-        
+
         // Pass the Iterator directly to OALLOC instead of massive memory Arrays!
         val partitions = OALLOC.runOALLOC(
           recordsIter,
-          wLocalHist, 
-          globalHistogramBroadcast.value, 
-          config.numReducers, 
-          config.numWeavers, 
-          config.alpha, 
+          wLocalHist,
+          globalHistogramBroadcast.value,
+          config.numReducers,
+          config.numWeavers,
+          config.alpha,
           numFields,
+          recordBytes,
           nGlobalTotal,
           wIdx,  // Current Weaver ID
           metrics.oallocInAcc
         )
-        
+
         // End Record time for the current Weaver's OALLOC (CPU + I/O)
         metrics.oallocTimeAcc.add(System.nanoTime() - startOALLOC)
         // ========================================
-        
+
         // Flatten the SoA partitions back to Tuples for Spark
         // (ReducerID, (Key, Array[String]) encoded as recordBytes bytes)
         // [TIMING FIX] Materialising the output tuples that the shuffle writer will consume is
@@ -209,7 +215,9 @@ object RyaProtocol {
             val len = math.min(TIMED_CHUNK, size - off)
             val buf = new Array[(Int, Array[Byte])](len)
             var i = 0
-            while (i < len) { buf(i) = (rIdx, FixedLengthRecord.encode(pKeys(off + i), pRecords(off + i), recordBytes)); i += 1 }
+            // The records are already FixedLengthRecord bytes (Step 1), reals and the shared dummy alike:
+            // every slot costs the same reference copy.
+            while (i < len) { buf(i) = (rIdx, pRecords(off + i)); i += 1 }
             val dOut = System.nanoTime() - tOut
             metrics.oallocTimeAcc.add(dOut)   // part of the phase total
             metrics.oallocOutAcc.add(dOut)    // and separately attributed to output build
@@ -218,26 +226,29 @@ object RyaProtocol {
         }
       } else Iterator.empty
     }
-    
+
 
     // ===============================================================================================
     // Step 3.5: Final Distribution via Spark (Merge Reducer Inputs)
     // ===============================================================================================
     println("\n[RYA 3.5] Distributing Records to Final Reducers via Spark...")
-    
+
     // Q: partitionBy triggers Spark's native, insecure ShuffleManager. Does this leak access patterns?
-    // A: NO. Spark's ShuffleManager is a physical transport mechanism. It leaks data ONLY if the 
-    //    network volume varies depending on the underlying data distribution. 
+    // A: NO. Spark's ShuffleManager is a physical transport mechanism. It leaks data ONLY if the
+    //    network volume varies depending on the underlying data distribution.
     //    However, in Rya OALLOC, we meticulously shaped the traffic matrix. Because of the
     //    dummy records padding, every Weaver sends EXACTLY pairQuota(w, j) records to every Reducer
     //    (OALLOC Phase 2), and every record is a byte array of the same length (FixedLengthRecord).
     //    When partitionBy executes, Spark's network layer (Netty) will transfer completely uniform
-    //    byte blocks across the cluster. An adversary observing the network switch will see a uniform 
-    //    traffic matrix, fully hiding the actual skewed data distribution. 
-    //    Therefore, we MUST use partitionBy to invoke the physical network Stage boundary, while 
+    //    byte blocks across the cluster. An adversary observing the network switch will see a uniform
+    //    traffic matrix, fully hiding the actual skewed data distribution.
+    //    Therefore, we MUST use partitionBy to invoke the physical network Stage boundary, while
     //    Rya provides the logical security layer on top.
+    // Inside the reducer every pair stays the fixed-length byte array it arrived as, keyed by the key
+    // read from its fixed offset. It is decoded only where a job needs a field or a result has to be
+    // shown, so a reducer never holds 2N/r records as Array[String] (~1 KB each for NY Taxi).
     val finalReducerRDD = oallocResultRDD.partitionBy(new HashPartitioner(config.numReducers))
-      .mapValues(FixedLengthRecord.decode)   // inside the reducer: back to (Key, Array[String])
+      .mapPartitions(_.map { case (_, bytes) => (FixedLengthRecord.key(bytes), bytes) }, preservesPartitioning = true)
 
     // Free Memory
     recordsRDD_Shuffled = null

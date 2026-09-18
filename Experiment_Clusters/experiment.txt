@@ -1,6 +1,7 @@
 ===============================================================================
 ===============================================================================
 
+
 一、实验配置
 内容								master	worker	原因
 JDK / Spark / Gramine / SGX 等环境		✅		✅		executor 在每台 worker 本地启动，必须自带完整运行时
@@ -25,6 +26,10 @@ JAR (/opt/rya/jars/RyaJobs.jar)			✅		✅		run 脚本自动分发，见 1
         01-setup-spark-scala.sh 在 master 上生成 Clusters_Setup/spark-auth.secret，sync_workers 把它带到 worker，再由各台的 01 写进 spark-defaults.conf。
 
 
+===============================================================================
+===============================================================================
+
+
 二、部署（只做一次）
 
         # 1) master：生成密钥并写配置，同步到 worker，worker 再写配置
@@ -41,6 +46,10 @@ grep -h "authentication" $SPARK_HOME/logs/*Master*.out | tail -1
 
         # 3) 数据：见四（真实数据）。合成数据只需在 master 上：
 cp ~/Rya/Python_Generate_Data/data_benchmark/random_2^24Rows_2^14Keys_2Cols.csv /opt/rya/data/
+
+
+===============================================================================
+===============================================================================
 
 
 三、运行
@@ -75,6 +84,10 @@ cd $EC/Rya_Jobs_Clusters
         on_workers "pkill -9 -f '[C]oarseGrainedExecutorBackend'"		# worker 上残留的 executor
 
 
+===============================================================================
+===============================================================================
+
+
 四、真实数据集
 
         1. 大小（container "NY Taxi"，共 50 GB，全部放得下）
@@ -105,4 +118,61 @@ du -sb /opt/rya/data; on_workers "du -sb /opt/rya/data"                # 9 台�
            （不做这一步也可以：run 脚本启动前会自动 rsync 本次用到的文件，只是第一次运行会先等复制完。）
 
         3. 直接运行就行了：sgx，32 workers，run_Rya_Jobs_Clusters_Loops.sh
+
+
+===============================================================================
+===============================================================================
+
+
+五、扩展性测试：每台节点 1 / 2 / 4 个 executor（8 / 16 / 32 workers）
+
+cd $EC/Rya_Jobs_Clusters
+nohup setsid ./run_Rya_Jobs_Clusters_Scaling.sh > logs/scaling.out 2>&1 < /dev/null &
+
+        脚本每一步先把每台节点的 Worker 进程重启成 1 / 2 / 4 个，再用对应的 NUM_WORKERS 跑一个 driver；
+        全部跑完（出错或 Ctrl-C 也一样）会恢复成 spark-env.sh 里的 SPARK_WORKER_INSTANCES。
+        数据集、每台 executor 个数（EXECUTORS_PER_NODE）、REDUCER_JOBS、REPETITIONS 都在脚本开头改。
+        sgx 下每一步都会跑 verify-enclaves（按这一步每台的 executor 个数检查）。
+        结果：result_plot/result_scaling.csv（每个数据集、每个 worker 数各一行 Median）；log 和平时一样在 logs/。
+
+
+===============================================================================
+===============================================================================
+
+
+六、遇到 OutOfMemoryError 时
+
+        1. MANUALLY_SET_SPARK_MEMORY="true"（四个 arm 的 run 脚本里都有）
+           把 Spark 自己的 storage/execution 池从默认的 60% 降到 SPARK_MEMORY_FRACTION（默认 0.1），其余留给算法自己的数组。
+           适用于：Spark 认为内存还够、但 JVM 已经 OOM（缓存块占着池不肯落盘）。
+           不适用于：task 本身要常驻的对象就超过堆。这种情况只能减小数据、加 worker 或加大 executor 堆。
+        2. 看 log 里的 [5] MEMORY BREAKDOWN：
+           第一块是每个 executor 在"堆用得最满的那一刻"的一次完整采样，各行加起来正好等于第一行
+             sgx：32 GB enclave 里 Gramine 已分出去多少 = JVM 堆（在用 / 已提交 / -Xmx 预留）+ non-heap + direct
+                  + -XX 参数预留 + Gramine LibOS/线程栈/JVM native
+             native：进程常驻内存 VmRSS = 堆在用 + non-heap + direct + 其余（释放后未归还的堆页、线程栈、GC、JIT）
+           第二块是整次运行里各项各自的峰值（不一定同时发生），Spark 的 storage / execution 两个池只能从这里看。
+           "the algorithm's own objects" 接近 25 GB 就说明是任务自己的数组放不下，调 SPARK_MEMORY_FRACTION 没用。
+           探针采样间隔：-DMEM_PROBE_MS（默认 250，0 关闭）。
+           这块输出只在 MEMORY_MONITOR="true" 时打印（四个 arm 的 run 脚本里都有，默认 "false"）。
+
+
+===============================================================================
+===============================================================================
+
+
+
+七、三个 baseline（NativeSpark / Weave / Opaque）的跨节点运行
+
+        和 Rya 完全一样的集群、同一个 executor enclave、同样的 Spark 配置和 JVM 参数，只是换一个目录：
+cd $EC/Baseline_NativeSpark_Jobs_Clusters && ./run_baseline_NativeSpark_Jobs_Clusters.sh
+cd $EC/Baseline_Weave_Jobs_Clusters       && ./run_baseline_Weave_Jobs_Clusters.sh
+cd $EC/Baseline_Opaque_Jobs_Clusters      && ./run_baseline_Opaque_Jobs_Clusters.sh
+        （多组实验用同目录下的 *_Loops.sh）
+
+        每个 arm 一个 JAR（/opt/rya/jars/<Arm>Jobs.jar）和一个 driver manifest（<arm>-driver.manifest，第一次 sgx 运行时自动 make），
+        互不覆盖，可以交替运行，不用重启集群；但同一时间只能跑一个 arm（32 个 executor 槽位是共用的）。
+        每次运行同样会打印 [Executors] 32 registered, all in runtime '<mode>' ...，结果在各自目录的 result_plot/result.csv 和 logs/。
+        Opaque 只支持 histogram / globalsort / pagerank（median、invertedindex 需要同一个 key 落在同一个 reducer，列排序做不到）。
+
 

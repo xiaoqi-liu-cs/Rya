@@ -193,7 +193,7 @@ object COLUMNSORT {
 
   // A single column held in one worker: parallel arrays of sort metadata and payloads.
   // `meta(i) = (key << 32) | slot` and `recs(slot)` is the payload for that slot.
-  private type Column = (Array[Long], Array[Array[String]])
+  private type Column = (Array[Long], Array[Array[Byte]])
 
   // ===============================================================================================
   // Step 0 (padding): place the N real records into s columns of exactly r slots.
@@ -202,7 +202,7 @@ object COLUMNSORT {
   // key-independent function; the number of padding dummies, s*r - N, is public too.
   // ===============================================================================================
   private def pad(
-      recordsRDD: RDD[(Int, Array[String])],
+      recordsRDD: RDD[(Int, Array[Byte])],
       layout: Layout,
       numFields: Int,
       recordWidth: Int,
@@ -214,7 +214,7 @@ object COLUMNSORT {
     // Global index g -> column g/r. zipWithIndex is a deterministic scan, not a shuffle. The row
     // g%r is NOT shipped: step 1 sorts the column immediately and rewrites every slot field.
     val routed = recordsRDD.zipWithIndex().map { case ((key, rec), g) =>
-      ((g / r).toInt, (key, FixedLengthText.encode(rec, recordWidth)))
+      ((g / r).toInt, (key, rec))
     }.partitionBy(new ColumnPartitioner(s))
 
     routed.mapPartitionsWithIndex({ (col, iter) =>
@@ -223,7 +223,7 @@ object COLUMNSORT {
       // allocation trace is identical across columns and across datasets. The number of arrivals is
       // layout.realCountOf(col), a public function of N and r.
       val meta = new Array[Long](r)
-      val recs = new Array[Array[String]](r)
+      val recs = new Array[Array[Byte]](r)
       val dummyRec = FixedLengthText.filler(numFields, recordWidth)
       var i = 0
       while (iter.hasNext) {
@@ -282,7 +282,7 @@ object COLUMNSORT {
     val r = layout.r
     val routed = rdd.flatMap { case (col, (meta, recs)) =>
       val t0 = System.nanoTime()
-      val out = new Array[(Int, (Int, Array[String]))](meta.length)
+      val out = new Array[(Int, (Int, Array[Byte]))](meta.length)
       var i = 0
       while (i < meta.length) {
         val q = dest(col.toLong * r.toLong + i.toLong)
@@ -298,7 +298,7 @@ object COLUMNSORT {
     routed.mapPartitionsWithIndex({ (col, iter) =>
       val t0 = System.nanoTime()
       val meta = new Array[Long](r)
-      val recs = new Array[Array[String]](r)
+      val recs = new Array[Array[Byte]](r)
       var i = 0
       // The index map is a bijection over the s*r slots that delivers exactly r records to every
       // column, so the arrival count is fixed by the layout and never by the data.
@@ -317,14 +317,14 @@ object COLUMNSORT {
   // Run the 8 steps (Opaque Fig. 4).
   // ===============================================================================================
   def run(
-      recordsRDD: RDD[(Int, Array[String])],
+      recordsRDD: RDD[(Int, Array[Byte])],
       layout: Layout,
       numFields: Int,
       recordWidth: Int,
       sortNanos: org.apache.spark.util.LongAccumulator,
       shuffleOutNanos: org.apache.spark.util.LongAccumulator,
       shuffleInNanos: org.apache.spark.util.LongAccumulator
-  )(implicit sc: SparkContext): RDD[(Int, (Int, Array[String]))] = {
+  )(implicit sc: SparkContext): RDD[(Int, (Int, Array[Byte]))] = {
 
     val Layout(s, r, _) = layout
 
@@ -354,9 +354,7 @@ object COLUMNSORT {
     // Leighton's shift introduces one extra column s. Every item moves down by h = r/2 slots, the
     // h vacated slots at the top of column 0 are filled with -inf and the h trailing slots of the
     // new column s are filled with +inf. All s+1 columns hold exactly r items.
-    val slotsTotal = layout.totalSlots
-    val hShift = layout.half.toLong
-    cols = permute(cols, layout, s, p => (p + hShift) % slotsTotal, shuffleOutNanos, shuffleInNanos)
+    cols = shiftDown(cols, layout, numFields, recordWidth, shuffleOutNanos, shuffleInNanos)
 
     // ---- Step 7 [sort]: sort each of the s+1 columns ---------------------------------------------
     cols = sortColumns(cols, sortNanos)
@@ -366,7 +364,7 @@ object COLUMNSORT {
     // the h items that would move past slot n-1 are exactly the +inf fillers, so both filler blocks
     // are dropped by position and the result is s columns of exactly r items, globally sorted in
     // column-major order.
-    shiftUpCyclic(cols, layout, shuffleOutNanos, shuffleInNanos)
+    shiftUpDirect(cols, layout, shuffleOutNanos, shuffleInNanos)
   }
 
   // ===============================================================================================
@@ -385,7 +383,7 @@ object COLUMNSORT {
 
     val routed = rdd.flatMap { case (col, (meta, recs)) =>
       val t0 = System.nanoTime()
-      val out = new Array[(Int, (Int, Array[String]))](meta.length)
+      val out = new Array[(Int, (Int, Array[Byte]))](meta.length)
       var i = 0
       while (i < meta.length) {
         val q = col.toLong * r.toLong + i.toLong + h.toLong
@@ -399,7 +397,7 @@ object COLUMNSORT {
     routed.mapPartitionsWithIndex({ (col, iter) =>
       val t0 = System.nanoTime()
       val meta = new Array[Long](r)
-      val recs = new Array[Array[String]](r)
+      val recs = new Array[Array[Byte]](r)
       val fillerRec = FixedLengthText.filler(numFields, recordWidth)
       // Pre-fill the two filler blocks. Both are at fixed, public positions: the top h slots of
       // column 0 become -inf and the bottom h slots of column s become +inf.
@@ -429,20 +427,25 @@ object COLUMNSORT {
   // ===============================================================================================
   // Step 8: shift up by r/2, back to s columns, emitting (reducerId, (key, record)).
   // ===============================================================================================
-  private def shiftUp(
+  private def shiftUpDirect(
       rdd: RDD[(Int, Column)],
       layout: Layout,
-      sortNanos: org.apache.spark.util.LongAccumulator,
       outNanos: org.apache.spark.util.LongAccumulator,
       inNanos: org.apache.spark.util.LongAccumulator
-  ): RDD[(Int, (Int, Array[String]))] = {
+  ): RDD[(Int, (Int, Array[Byte]))] = {
     val Layout(s, r, _) = layout
     val h = layout.half
     val n = layout.totalSlots
 
+    // Step 7 leaves the -inf fillers in the first h slots of column 0 and the
+    // +inf fillers in the last h slots of column s.  All other positions map
+    // directly back to their original column-major slot q = p - h.  Retaining
+    // q as the routing key lets the reducer write each arrival into that exact
+    // slot, so Figure 4 needs no fifth, non-paper sort after Step 8.
     val routed = rdd.flatMap { case (col, (meta, recs)) =>
       val t0 = System.nanoTime()
-      val out = scala.collection.mutable.ArrayBuilder.make[(Int, (Int, Array[String]))]()
+      val out = new Array[(Int, (Int, Array[Byte]))](meta.length)
+      var outSize = 0
       var i = 0
       while (i < meta.length) {
         val q = col.toLong * r.toLong + i.toLong - h.toLong
@@ -450,106 +453,34 @@ object COLUMNSORT {
         // construction and both have exactly h members, so (s+1)*r - 2h = s*r items survive.
         // The two dropped blocks sit at fixed public positions, so this is not a data-dependent
         // filter: every column emits either r, r-h or r items by a rule that only reads `col`.
-        if (q >= 0L && q < n) out += (((q / r).toInt, ((meta(i) >> 32).toInt, recs(i))))
+        if (q >= 0L && q < n) {
+          out(outSize) = (q.toInt, ((meta(i) >> 32).toInt, recs(i)))
+          outSize += 1
+        }
         i += 1
       }
       outNanos.add(System.nanoTime() - t0)
-      out.result().iterator
-    }.partitionBy(new ColumnPartitioner(s))
-
-    routed.mapPartitionsWithIndex({ (reducerId, iter) =>
-      val t0 = System.nanoTime()
-      val meta = new Array[Long](r)
-      val recs = new Array[Array[String]](r)
-      var i = 0
-      while (iter.hasNext) {
-        val (key, rec) = iter.next()._2
-        meta(i) = (key.toLong << 32) | i.toLong
-        recs(i) = rec
-        i += 1
-      }
-      inNanos.add(System.nanoTime() - t0)
-      // [OPAQUE D-ROUTE, deviation] Step 8 ships no destination slot, so the column order is
-      // restored here. This column is the tail of source column `reducerId` followed by the head of
-      // source column `reducerId + 1`, both sorted by step 7, so their union in key order is
-      // exactly Leighton's shifted arrangement. The official release restores order the same way
-      // (groupByKey then ExternalSort). It is still a fifth sort where Sec. 5.1.2 lists four, so it
-      // is charged to the sort accumulator rather than buried in the shuffle-in column.
-      val tSort = System.nanoTime()
-      INTRASORT.sort(meta, recs)
-      sortNanos.add(System.nanoTime() - tSort)
-      Iterator.range(0, r).map(j => (reducerId, ((meta(j) >> 32).toInt, FixedLengthText.decode(recs(j)))))
-    }, preservesPartitioning = true)
-  }
-
-  // ===============================================================================================
-  // Step 8 (Opaque Fig. 4): inverse of the cyclic Step 6, back to s columns in column-major order.
-  //
-  // After Step 6, column 0 holds the bottom half of source column s-1 (the h largest items of the
-  // mesh) above the top half of source column 0 (the h smallest items). Step 7 sorted column 0, which
-  // exchanged those two halves. Step 8 therefore first swaps column 0's halves back and then moves
-  // every item up by h slots with wrap-around, i.e. it applies the exact inverse of Step 6 to the
-  // sorted mesh. In Fig. 4 (s = 3, r = 6, h = 3):
-  //   column 0 top    [0,1,2]    -> column 0   top
-  //   column 0 bottom [15,16,17] -> column s-1 bottom
-  //   column j top               -> column j-1 bottom   (j >= 1)
-  //   column j bottom            -> column j   top      (j >= 1)
-  // The destination is a function of the current (column, row) only, never of a key.
-  // ===============================================================================================
-  private def step8Destination(col: Int, row: Int, r: Int, h: Int, slotsTotal: Long): Long = {
-    // Undo the half exchange that Step 7's sort performed on column 0.
-    val p =
-      if (col == 0) { if (row < h) (row + h).toLong else (row - h).toLong }
-      else col.toLong * r.toLong + row.toLong
-    // Shift up by h with wrap-around over the s*r slots.
-    java.lang.Math.floorMod(p - h.toLong, slotsTotal)
-  }
-
-  // D2: Step 8 is a deterministic placement (Opaque Sec. 5.1.2: "the even-numbered steps shuffle the
-  // data deterministically"), so it no longer ends with a fifth sort. Column sort performs exactly the
-  // four sorts of Steps 1, 3, 5 and 7.
-  private def shiftUpCyclic(
-      rdd: RDD[(Int, Column)],
-      layout: Layout,
-      outNanos: org.apache.spark.util.LongAccumulator,
-      inNanos: org.apache.spark.util.LongAccumulator
-  ): RDD[(Int, (Int, Array[String]))] = {
-    val Layout(s, r, _) = layout
-    val h = layout.half
-    val slotsTotal = layout.totalSlots
-
-    // Source side: every column emits exactly r routing tuples (q, (key, record)), where q is the global
-    // column-major destination position. q < s*r <= Int.MaxValue (checked in layoutFor), so it fits the
-    // Int routing key; PositionPartitioner sends it to column q / r.
-    val routed = rdd.flatMap { case (col, (meta, recs)) =>
-      val t0 = System.nanoTime()
-      val out = new Array[(Int, (Int, Array[String]))](meta.length)
-      var i = 0
-      while (i < meta.length) {
-        val q = step8Destination(col, i, r, h, slotsTotal)
-        out(i) = (q.toInt, ((meta(i) >> 32).toInt, recs(i)))
-        i += 1
-      }
-      outNanos.add(System.nanoTime() - t0)
-      out.iterator
+      out.iterator.take(outSize)
     }.partitionBy(new PositionPartitioner(s, r))
 
-    // Destination side: exactly r arrivals per column, each written straight into its Fig. 4 slot
-    // q - reducerId * r. The written slot is a function of the source position only, and the arrival
-    // order is the shuffle reader's block order, so neither depends on a key.
     routed.mapPartitionsWithIndex({ (reducerId, iter) =>
       val t0 = System.nanoTime()
       val meta = new Array[Long](r)
-      val recs = new Array[Array[String]](r)
+      val recs = new Array[Array[Byte]](r)
       val base = reducerId.toLong * r.toLong
+      var arrivals = 0
       while (iter.hasNext) {
         val (q, (key, rec)) = iter.next()
         val slot = (q.toLong - base).toInt
+        require(slot >= 0 && slot < r, s"Step 8 routed position $q outside reducer $reducerId")
         meta(slot) = (key.toLong << 32) | slot.toLong
         recs(slot) = rec
+        arrivals += 1
       }
+      require(arrivals == r, s"Step 8 delivered $arrivals records to reducer $reducerId, expected $r")
       inNanos.add(System.nanoTime() - t0)
-      Iterator.range(0, r).map(j => (reducerId, ((meta(j) >> 32).toInt, FixedLengthText.decode(recs(j)))))
+      Iterator.range(0, r).map(j => (reducerId, ((meta(j) >> 32).toInt, recs(j))))
     }, preservesPartitioning = true)
   }
+
 }

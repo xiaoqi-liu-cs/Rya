@@ -1,21 +1,24 @@
-name := "BaselineOpaqueJobs"
+name := "OpaqueJobs"
 version := "0.1.0"
-scalaVersion := "2.12.17"
+// The Scala version Spark 3.2.2 is built with. On the cluster the Scala library
+// comes from $SPARK_HOME/jars, so compile against exactly that version.
+scalaVersion := "2.12.15"
 
 // Spark Dependencies
 val sparkVersion = "3.2.2"
-libraryDependencies ++= Seq(
-  "org.apache.spark" %% "spark-core" % sparkVersion % "provided" // Use "provided" if running via spark-submit, remove it if running via java -jar fat jar. Since we use java -jar, keep it normal.
-)
-libraryDependencies += "org.apache.spark" %% "spark-core" % sparkVersion
+// "provided": the cluster starts OpaqueJobs through SparkSubmit, which already puts
+// $SPARK_HOME/jars on the classpath of the driver and of every executor.
+libraryDependencies += "org.apache.spark" %% "spark-core" % sparkVersion % "provided"
 
-Compile / mainClass := Some("Opaque.OpaqueJobs")
+Compile / mainClass := Some("Opaque.OpaqueJobsClusters")
 fork := true
 outputStrategy := Some(StdoutOutput)
 
-// --- Assembly Fat Jar Settings ---
-assembly / mainClass := Some("Opaque.OpaqueJobs")
+// --- Assembly Jar Settings ---
+assembly / mainClass := Some("Opaque.OpaqueJobsClusters")
 assembly / assemblyJarName := "OpaqueJobs.jar"
+// Leave Scala out of the JAR for the same reason Spark is "provided".
+assembly / assemblyOption ~= (_.withIncludeScala(false))
 assembly / assemblyMergeStrategy := {
   case PathList("META-INF", "services", xs @ _*) => MergeStrategy.filterDistinctLines
   case PathList("META-INF", xs @ _*) => MergeStrategy.discard

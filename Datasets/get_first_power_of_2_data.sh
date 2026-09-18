@@ -18,14 +18,16 @@
 # ------------------------------ Configuration --------------------------------
 
 # Input CSV (already passed through Step0_Client_Data_Process, integer keys).
-INPUT_FILE="processed_data/yellow_tripdata_20152026_Rya_Input.csv"
+#INPUT_FILE="processed_data/yellow_tripdata_20152026_Rya_Input.csv"
+INPUT_FILE="Enron_Exploded_Rya_Input.csv"
 
 # Key column used by Rya's OHIST. Count the number of unique keys fro KEY_COLUMN.
 # Leave it to "" to skip counting.
-KEY_COLUMN="pulocationid"
+#KEY_COLUMN="pulocationid"
+KEY_COLUMN="Word"
 
 # Target sizes, written as exponents of 2. Order does not matter.
-POWERS=(20 22 24 25 26 27 28)
+POWERS=(20 21 22 23 24 25 26)
 
 # MODE=cascade : crop 2^29 from the original, then 2^28 from the 2^29 file,
 #                2^27 from the 2^28 file, and so on. Every crop keeps the FIRST
