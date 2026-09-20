@@ -29,7 +29,7 @@ export INPUT_DIRECTORY="/opt/rya/data/"
 # The jobs of one group run one after another in that driver, each with a new SparkContext (new
 # executor enclaves, ~2.5 min) and all in the group's log.txt. A job that aborts ends its group, so the
 # jobs most likely to succeed come first.
-# Run a subset without editing this file:  GROUP_IDS="5 6" ./run_Rya_Jobs_Clusters_Loops.sh
+# Run a subset without editing this file:  GROUP_IDS="5 6" ./run_baseline_Weave_Jobs_Clusters_Loops.sh
 GROUP_IDS="${GROUP_IDS:-1 2 3}"
 
 # A crashed group is retried until it has run MAX_RETRIES times in total.
@@ -40,6 +40,7 @@ export INPUT_FILES1="Enron_Exploded_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES1="Word"
 export REDUCER_JOBS1=",histogram,globalsort,median,invertedindex"
 export VALUE_COLUMN_INDEX1="1"	    # Only for REDUCER_JOB="median", Enron: 1 -> Message-ID
+export VALUE_STRING1="true"         # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
 export EXECUTORS_PER_NODE1="1 2 4"
 
 # --- Group 2 Configuration ---
@@ -47,6 +48,7 @@ export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES2="pulocationid"
 export REDUCER_JOBS2=",histogram,globalsort,median,invertedindex"
 export VALUE_COLUMN_INDEX2="16"	    # Only for REDUCER_JOB="median", NY Taxi: 16 -> total_amount
+export VALUE_STRING2="false"        # [Fallback to prevent NullPointer/Parse errors]
 export EXECUTORS_PER_NODE2="1 2 4"
 
 # --- Group 3 Configuration ---
@@ -54,6 +56,7 @@ export INPUT_FILES3="pokec-relations_Rya_Input.csv"
 export KEY_COLUMN_NAMES3="source_node"
 export REDUCER_JOBS3="pagerank"
 export VALUE_COLUMN_INDEX3="1"      # [Fallback to prevent NullPointer/Parse errors]
+export VALUE_STRING2="false"        # [Fallback to prevent NullPointer/Parse errors]
 export EXECUTORS_PER_NODE3="1 2 4"
 # ----------------------------------------------------------------------
 
@@ -95,7 +98,7 @@ export SAVE_RESULT="false"         # Set to "true" to save the result to Reducer
 #     REPETITIONS=1  ->  no warm-up; the single run IS the measured run
 # Every repetition has its own SparkContext, so in sgx mode each one first waits
 # for all executor enclaves to be created (minutes; not part of the measured time).
-export REPETITIONS="1"
+export REPETITIONS="4"
 # Allow system to sleep while release memory between every repetition,
 # otherwise, it's easy to get OOM and killed by system when memory is not enough.
 export SLEEPING_TIME="20000"       # Milliseconds, here "3000" -> 3s
@@ -183,6 +186,8 @@ for g in $GROUP_IDS; do
     CURRENT_GROUP_JOBS="${!var_jobs}"
     CURRENT_GROUP_EXECUTORS="${!var_execs}"
     export VALUE_COLUMN_INDEX="${!var_validx}"
+    var_vstr="VALUE_STRING$g"
+    export VALUE_STRING="${!var_vstr}"
 
     echo -e "\n===================================================================="
     echo ">>> Starting Complete Group Run $g"

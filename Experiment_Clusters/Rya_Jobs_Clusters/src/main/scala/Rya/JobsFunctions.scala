@@ -199,16 +199,88 @@ object JobsFunctions {
   def valueColumnIndex: Int =
     try sys.props.getOrElse("VALUE_COLUMN_INDEX", "1").toInt catch { case _: NumberFormatException => 1 }
 
-  private final val VALUE_MASK = 0x7FFFFFFFL
 
   /**
-   * Pack a value field into bits 30..0. The mask keeps the packing total for any input, so no input
-   * can produce a data-dependent branch here. The ORDER produced is the true numeric order only
-   * when values are non-negative and below 2^31, which is a property of the schema, not of a run.
+   * VALUE_STRING:
+   *   false - the value column is a number. ord() packs it into bits 30..0 of the sort key.
+   *   true  - the value column is text. It has no order-preserving encoding into 31 bits, so it is
+   *           carried beside the record and compared as text.
    */
-  private def packValue(s: String): Long = {
-    val v = try s.toInt catch { case _: NumberFormatException => 0 }
-    v.toLong & VALUE_MASK
+  def valueString: Boolean = sys.props.getOrElse("VALUE_STRING", "false").trim.toLowerCase == "true"
+
+  /** Bias that puts negative values below positive ones inside the unsigned 31-bit ord field. */
+  final val ORD_BIAS = 1L << 30
+  private final val ORD_MAX = (1L << 31) - 1L
+
+  /**
+   * ORD_SCALE fixes the numeric resolution at two decimal places, so there is no scale to configure.
+   * It is exact for every value column these experiments read: NY Taxi total_amount carries at most
+   * two decimals (measured range -250.30 to 3006.35) and the synthetic columns are integers. The
+   * 31-bit field then holds |v| < 2^30 / 100, i.e. about 1.07e7; JobsCheckCorrectness reports a value
+   * that leaves that range rather than letting it wrap silently.
+   */
+  private final val ORD_SCALE = 2
+
+  /**
+   * ord(v) = v * 10^2 + 2^30, order preserving: v < v' if and only if ord(v) < ord(v').
+   *
+   * Parsed digit by digit: toInt cannot read "8.4" at all, and toDouble would put binary rounding
+   * inside an order that has to be exact. A field that is not a number encodes as ord(0), and
+   * JobsCheckCorrectness reports it instead of the job quietly agreeing with its own checker on data
+   * neither of them could read.
+   */
+  def ordValue(s: String): Long = {
+    val len = s.length
+    var i = 0
+    while (i < len && s.charAt(i) == ' ') i += 1          // FixedLengthText pads with spaces
+    var neg = false
+    if (i < len && (s.charAt(i) == '-' || s.charAt(i) == '+')) { neg = s.charAt(i) == '-'; i += 1 }
+    var mant = 0L
+    var frac = -1                                          // -1 until the '.' is seen
+    var ok = false
+    var stop = false
+    while (i < len && !stop) {
+      val c = s.charAt(i)
+      if (c >= '0' && c <= '9') {
+        ok = true
+        if (frac < 0) mant = mant * 10L + (c - '0')
+        else if (frac < ORD_SCALE) { mant = mant * 10L + (c - '0'); frac += 1 }
+      } else if (c == '.' && frac < 0) {
+        frac = 0
+      } else if (c == ' ') {
+        stop = true                                        // trailing pad
+      } else {
+        ok = false; stop = true                            // not a number
+      }
+      i += 1
+    }
+    if (!ok) return ORD_BIAS
+    var f = if (frac < 0) 0 else frac
+    while (f < ORD_SCALE) { mant *= 10L; f += 1 }          // 8.4 and 8.40 must encode identically
+    val o = (if (neg) -mant else mant) + ORD_BIAS
+    if (o < 0L) 0L else if (o > ORD_MAX) ORD_MAX else o
+  }
+
+  /** true when ord() would leave the 31-bit field; only the correctness check calls this. */
+  def ordOutOfRange(s: String): Boolean = {
+    val d = try java.lang.Double.parseDouble(s.trim) catch { case _: Throwable => return false }
+    val scaled = d * 100.0
+    scaled + ORD_BIAS.toDouble < 0.0 || scaled + ORD_BIAS.toDouble > ORD_MAX.toDouble
+  }
+
+  /**
+   * Blank-pads (or truncates) a value to exactly `w` characters, so BitonicSort_String can read a
+   * fixed number of characters from every element. Space orders below every character these value
+   * columns contain, so the padding does not change the lexicographic order - the same convention
+   * FixedLengthText already uses for the tail of a record. `w` is the record's own padded width,
+   * which is public and is always at least as long as any field inside it.
+   */
+  def padTo(s: String, w: Int): String = {
+    val buf = new Array[Char](w)
+    val m = if (s.length < w) s.length else w
+    s.getChars(0, m, buf, 0)
+    java.util.Arrays.fill(buf, m, w, ' ')
+    new String(buf)
   }
 
   /** 1L when a == b, 0L otherwise. Branchless: (d|-d)>>63 is -1 for d != 0 and 0 for d == 0. */
@@ -237,6 +309,13 @@ object JobsFunctions {
       numUniqueKeys: Int
   )(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
     val valueCol = valueColumnIndex
+    // Two value domains, selected by PUBLIC configuration, never by the data.
+    //     numeric  (VALUE_STRING=false): ord(v) packs into bits 30..0 of meta, one word per
+    //              slot, and OSORT orders (key, isDummy, ord) in a single pass as before.
+    //     string   (VALUE_STRING=true):  the ord field stays 0 and the blank-padded value is
+    //              carried beside the record, compared by BitonicSort_String as the secondary
+    //              key. 31 bits cannot hold an order-preserving encoding of a string column.
+    val useString = valueString
 
     shuffledRDD.mapPartitionsWithIndex { (_, iter) =>
       val start = System.nanoTime()
@@ -244,30 +323,58 @@ object JobsFunctions {
       // --- pack: reals and dummies alike, no branch on isReal -------------------------------------
       val metaList = scala.collection.mutable.ArrayBuilder.make[Long]()
       val recordsList = scala.collection.mutable.ArrayBuilder.make[Array[Byte]]()
+      // The string path needs the value beside the record; the numeric path never fills this builder.
+      val valuesList = scala.collection.mutable.ArrayBuilder.make[String]()
+      var strWidth = -1                    // the record's public padded width, read from the first record
       val tIn = System.nanoTime()
-      while (iter.hasNext) {
-        val tuple = iter.next()
-        val key = tuple._1
-        val diff = key ^ Int.MaxValue
-        val isReal = ((diff | -diff) >>> 31) & 1L
-        val isDummy = 1L - isReal
-        // Only the value column is read out of the FixedLengthText; the record itself stays bytes.
-        val v = packValue(FixedLengthText.field(tuple._2, valueCol)) * isReal
-        metaList += ((key.toLong << 32) | (isDummy << 31) | v)
-        recordsList += tuple._2
+      if (useString) {
+        while (iter.hasNext) {
+          val tuple = iter.next()
+          val key = tuple._1
+          val diff = key ^ Int.MaxValue
+          val isReal = ((diff | -diff) >>> 31) & 1L
+          val isDummy = 1L - isReal
+          // Only the value column is read out of the FixedLengthText; the record itself stays bytes.
+          // The ord field stays 0: the order inside a group comes from the padded value string.
+          // Every record is padded to the same PUBLIC width, so the first one gives the width to
+          // compare over. It is never shorter than a field inside it, so the order is the exact
+          // lexicographic order of the values and no width has to be configured.
+          if (strWidth < 0) strWidth = tuple._2.length
+          metaList += ((key.toLong << 32) | (isDummy << 31))
+          valuesList += padTo(FixedLengthText.field(tuple._2, valueCol), strWidth)
+          recordsList += tuple._2
+        }
+      } else {
+        while (iter.hasNext) {
+          val tuple = iter.next()
+          val key = tuple._1
+          val diff = key ^ Int.MaxValue
+          val isReal = ((diff | -diff) >>> 31) & 1L
+          val isDummy = 1L - isReal
+          // Only the value column is read out of the FixedLengthText; the record itself stays bytes.
+          val v = ordValue(FixedLengthText.field(tuple._2, valueCol)) * isReal
+          metaList += ((key.toLong << 32) | (isDummy << 31) | v)
+          recordsList += tuple._2
+        }
       }
       metrics.reducerInAcc.add(System.nanoTime() - tIn)
       var meta = metaList.result()
       var records = recordsList.result()
+      var values = if (useString) valuesList.result() else null
       val n = meta.length
-      metaList.clear(); recordsList.clear()
+      metaList.clear(); recordsList.clear(); valuesList.clear()
 
       if (n == 0) {
         metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
         Iterator.empty
       } else {
         // --- 1. group by key, order by value inside each group ------------------------------------
-        OSORT_Record.runOSORT(meta, records)
+        // Same single sort, two comparators. The scans below are untouched: they read
+        //     meta(i) >>> 31, which is (key, isDummy) on BOTH paths because the string path
+        //     leaves the ord field zero.
+        if (useString) BitonicSort_String.sort(meta, values, records, strWidth)
+        else OSORT_Record.runOSORT(meta, records)
+        values = null   // the value is not needed after the sort; free it before the scans
 
         // --- 2. backward scan: how many elements of my group come AFTER me ------------------------
         val tail = new Array[Int](n)

@@ -29,8 +29,8 @@ export INPUT_DIRECTORY="/opt/rya/data/"
 # The jobs of one group run one after another in that driver, each with a new SparkContext (new
 # executor enclaves, ~2.5 min) and all in the group's log.txt. A job that aborts ends its group, so the
 # jobs most likely to succeed come first.
-# Run a subset without editing this file:  GROUP_IDS="5 6" ./run_Rya_Jobs_Clusters_Loops.sh
-GROUP_IDS="${GROUP_IDS:-1 2 3}"
+# Run a subset without editing this file:  GROUP_IDS="5 6" ./run_baseline_Opaque_Jobs_Clusters_Scaling.sh
+GROUP_IDS="${GROUP_IDS:-1 2 3 4 5 6 7 8}"
 
 # A crashed group is retried until it has run MAX_RETRIES times in total.
 export MAX_RETRIES="3"
@@ -39,25 +39,59 @@ export MAX_RETRIES="3"
 export INPUT_FILES1="Enron_Exploded_Rya_Input_2^20.csv,Enron_Exploded_Rya_Input_2^21.csv,Enron_Exploded_Rya_Input_2^22.csv,Enron_Exploded_Rya_Input_2^23.csv,Enron_Exploded_Rya_Input_2^24.csv,Enron_Exploded_Rya_Input_2^25.csv,Enron_Exploded_Rya_Input_2^26.csv,Enron_Exploded_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES1="Word,Word,Word,Word,Word,Word,Word,Word"
 export REDUCER_JOBS1=""
+export OPAQUE_LOCAL_SORT1="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export NUM_WORKERS1="32"
 
 # --- Group 2 Configuration ---
 export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^20.csv,yellow_tripdata_20152026_Rya_Input_2^21.csv,yellow_tripdata_20152026_Rya_Input_2^22.csv,yellow_tripdata_20152026_Rya_Input_2^23.csv,yellow_tripdata_20152026_Rya_Input_2^24.csv,yellow_tripdata_20152026_Rya_Input_2^25.csv,yellow_tripdata_20152026_Rya_Input_2^26.csv,yellow_tripdata_20152026_Rya_Input_2^27.csv,yellow_tripdata_20152026_Rya_Input_2^28.csv"
 export KEY_COLUMN_NAMES2="pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid"
 export REDUCER_JOBS2=""
+export OPAQUE_LOCAL_SORT2="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export NUM_WORKERS2="32"
 
 # --- Group 3 Configuration ---
 export INPUT_FILES3="yellow_tripdata_20152026_Rya_Input_2^29.csv"
 export KEY_COLUMN_NAMES3="pulocationid"
 export REDUCER_JOBS3=""
+export OPAQUE_LOCAL_SORT3="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export NUM_WORKERS3="32"
 
 # --- Group 4 Configuration ---
 export INPUT_FILES4="yellow_tripdata_20112026_Rya_Input_2^30.csv"
 export KEY_COLUMN_NAMES4="pulocationid"
 export REDUCER_JOBS4=""
+export OPAQUE_LOCAL_SORT4="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export NUM_WORKERS4="32"
+
+
+# --- Group 5 Configuration (same data as Group 1, OsortWhole) ---
+export INPUT_FILES5="Enron_Exploded_Rya_Input_2^20.csv,Enron_Exploded_Rya_Input_2^21.csv,Enron_Exploded_Rya_Input_2^22.csv,Enron_Exploded_Rya_Input_2^23.csv,Enron_Exploded_Rya_Input_2^24.csv,Enron_Exploded_Rya_Input_2^25.csv,Enron_Exploded_Rya_Input_2^26.csv,Enron_Exploded_Rya_Input_2^27.csv"
+export KEY_COLUMN_NAMES5="Word,Word,Word,Word,Word,Word,Word,Word"
+export REDUCER_JOBS5=""
+export OPAQUE_LOCAL_SORT5="OsortWhole"       # Oblivious without OM.
+export NUM_WORKERS5="32"
+
+# --- Group 6 Configuration (same data as Group 2, OsortWhole) ---
+export INPUT_FILES6="yellow_tripdata_20152026_Rya_Input_2^20.csv,yellow_tripdata_20152026_Rya_Input_2^21.csv,yellow_tripdata_20152026_Rya_Input_2^22.csv,yellow_tripdata_20152026_Rya_Input_2^23.csv,yellow_tripdata_20152026_Rya_Input_2^24.csv,yellow_tripdata_20152026_Rya_Input_2^25.csv,yellow_tripdata_20152026_Rya_Input_2^26.csv,yellow_tripdata_20152026_Rya_Input_2^27.csv,yellow_tripdata_20152026_Rya_Input_2^28.csv"
+export KEY_COLUMN_NAMES6="pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid"
+export REDUCER_JOBS6=""
+export OPAQUE_LOCAL_SORT6="OsortWhole"       # Oblivious without OM.
+export NUM_WORKERS6="32"
+
+# --- Group 7 Configuration (same data as Group 3, OsortWhole) ---
+export INPUT_FILES7="yellow_tripdata_20152026_Rya_Input_2^29.csv"
+export KEY_COLUMN_NAMES7="pulocationid"
+export REDUCER_JOBS7=""
+export OPAQUE_LOCAL_SORT7="OsortWhole"       # Oblivious without OM.
+export NUM_WORKERS7="32"
+
+# --- Group 8 Configuration (same data as Group 4, OsortWhole) ---
+export INPUT_FILES8="yellow_tripdata_20112026_Rya_Input_2^30.csv"
+export KEY_COLUMN_NAMES8="pulocationid"
+export REDUCER_JOBS8=""
+export OPAQUE_LOCAL_SORT8="OsortWhole"       # Oblivious without OM.
+export NUM_WORKERS8="32"
+
 # ----------------------------------------------------------------------
 
 # ------------------ [Configure Opaque] ------------------
@@ -74,6 +108,7 @@ export NUM_WORKERS4="32"
 # 
 # Notice: QuickSortWhole/IntraSort are secure with the hardware OM mentioned in the Opaque paper,
 # Without the hardware OM, QuickSortWhole/IntraSort are insecure, use OsortWhole instead!
+# Per-group OPAQUE_LOCAL_SORT<N> above overrides this; it is only the fallback.
 export OPAQUE_LOCAL_SORT="IntraSort"
 
 # OM_SIZE_RECORDS is the size of the oblivious memory (Opaque Sec. 3.2), counted in RECORDS.
@@ -115,7 +150,7 @@ export SAVE_RESULT="false"         # Set to "true" to save the result to Reducer
 #     REPETITIONS=1  ->  no warm-up; the single run IS the measured run
 # Every repetition has its own SparkContext, so in sgx mode each one first waits
 # for all executor enclaves to be created (minutes; not part of the measured time).
-export REPETITIONS="1"
+export REPETITIONS="4"
 # Allow system to sleep while release memory between every repetition,
 # otherwise, it's easy to get OOM and killed by system when memory is not enough.
 export SLEEPING_TIME="20000"       # Milliseconds, here "3000" -> 3s
@@ -183,6 +218,8 @@ for g in $GROUP_IDS; do
     CURRENT_GROUP_KEYS="${!var_keys}"
     CURRENT_GROUP_JOBS="${!var_jobs}"
     CURRENT_GROUP_WORKERS="${!var_workers}"
+    var_olsort="OPAQUE_LOCAL_SORT$g"
+    export OPAQUE_LOCAL_SORT="${!var_olsort}"
 
     echo -e "\n===================================================================="
     echo ">>> Starting Data Scaling Run for Group $g"

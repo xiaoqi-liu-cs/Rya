@@ -29,7 +29,7 @@ export INPUT_DIRECTORY="/opt/rya/data/"
 # The jobs of one group run one after another in that driver, each with a new SparkContext (new
 # executor enclaves, ~2.5 min) and all in the group's log.txt. A job that aborts ends its group, so the
 # jobs most likely to succeed come first.
-# Run a subset without editing this file:  GROUP_IDS="5 6" ./run_Rya_Jobs_Clusters_Loops.sh
+# Run a subset without editing this file:  GROUP_IDS="5 6" ./run_baseline_Weave_Jobs_Clusters_Scaling.sh
 GROUP_IDS="${GROUP_IDS:-1 2 3 4}"
 
 # A crashed group is retried until it has run MAX_RETRIES times in total.
@@ -76,9 +76,12 @@ export GLOBAL_SEED="42" # Random Seed
 # Must be an integer, the index of the column you want.
 export DOC_ID_COLUMN_INDEX="1" # Only for REDUCER_JOB="invertedindex"
 # Specify which column holds the value whose per-key median the "median" job computes.
-# Must be an INTEGER column (0-based index): a value that does not parse counts as 0, and the
-# median correctness check then fails. NY Taxi: 16 (total_amount); random_*Cols.csv: 1.
+# 0-based index. A number (integer or up to 2 decimals) unless VALUE_STRING below says text.
+# NY Taxi: 16 (total_amount); Enron: 1 (Message-ID, text); random_*Cols.csv: 1.
 export VALUE_COLUMN_INDEX="1" # Only for REDUCER_JOB="median"
+# VALUE_STRING="true": the VALUE_COLUMN_INDEX is a STRING.
+# Enron + VALUE_COLUMN_INDEX=1 -> Message-ID (43 characters).
+export VALUE_STRING="true"  # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------
@@ -102,7 +105,7 @@ export SAVE_RESULT="false"         # Set to "true" to save the result to Reducer
 #     REPETITIONS=1  ->  no warm-up; the single run IS the measured run
 # Every repetition has its own SparkContext, so in sgx mode each one first waits
 # for all executor enclaves to be created (minutes; not part of the measured time).
-export REPETITIONS="1"
+export REPETITIONS="4"
 # Allow system to sleep while release memory between every repetition,
 # otherwise, it's easy to get OOM and killed by system when memory is not enough.
 export SLEEPING_TIME="20000"       # Milliseconds, here "3000" -> 3s

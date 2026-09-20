@@ -40,6 +40,7 @@ export INPUT_FILES1="Enron_Exploded_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES1="Word"
 export REDUCER_JOBS1=",histogram,globalsort,median,invertedindex"
 export VALUE_COLUMN_INDEX1="1"	    # Only for REDUCER_JOB="median", Enron: 1 -> Message-ID
+export VALUE_STRING1="true"         # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
 export OHIST_METHOD1="Sort+Align"	# For k > 2^14, Enron-k = 521,885
 export EXECUTORS_PER_NODE1="1 2 4"
 
@@ -48,6 +49,7 @@ export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES2="pulocationid"
 export REDUCER_JOBS2=",histogram,globalsort,median,invertedindex"
 export VALUE_COLUMN_INDEX2="16"	    # Only for REDUCER_JOB="median", NY Taxi: 16 -> total_amount
+export VALUE_STRING2="false"        # [Fallback to prevent NullPointer/Parse errors]
 export OHIST_METHOD2="OHIST"		# For k <= 2^14, NY Taxi-k = 264
 export EXECUTORS_PER_NODE2="1 2 4"
 
@@ -56,6 +58,7 @@ export INPUT_FILES3="pokec-relations_Rya_Input.csv"
 export KEY_COLUMN_NAMES3="source_node"
 export REDUCER_JOBS3="pagerank"
 export VALUE_COLUMN_INDEX3="1"      # [Fallback to prevent NullPointer/Parse errors]
+export VALUE_STRING3="false"        # [Fallback to prevent NullPointer/Parse errors]
 export OHIST_METHOD3="Sort+Align"	# For k <= 2^14, Pokec-k = 1,432,693
 export EXECUTORS_PER_NODE3="1 2 4"
 # ----------------------------------------------------------------------
@@ -151,11 +154,11 @@ source "$(dirname "${BASH_SOURCE[0]}")/cmds_Rya_Jobs_Clusters.sh"
 # Restart the Worker daemons of every node with $1 instances and wait until the Master sees all of them.
 set_executors_per_node() {
     local k=$1 n=$(( $1 * ${#WORKERS[@]} )) state=""
-    all_workers "$SPARK_HOME/sbin/stop-worker.sh > /dev/null; for i in \$(seq$k); do $SPARK_HOME/sbin/spark-daemon.sh start org.apache.spark.deploy.worker.Worker \$i --webui-port \$((8080 + i)) spark://$MASTER_IP:7077 > /dev/null; done" \
+    all_workers "$SPARK_HOME/sbin/stop-worker.sh > /dev/null; for i in \$(seq $k); do $SPARK_HOME/sbin/spark-daemon.sh start org.apache.spark.deploy.worker.Worker \$i --webui-port \$((8080 + i)) spark://$MASTER_IP:7077 > /dev/null; done" \
         || die "Restarting the Worker daemons failed."
     for _ in $(seq 60); do
         state="$(curl -s "http://$MASTER_IP:8080/json/" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["aliveworkers"], d["cores"])')"
-        [[ "$state" == "$n$n" ]] && { echo "  [✓] $k executor(s) on each of${#WORKERS[@]} worker nodes: $n Worker daemons alive"; return 0; }
+        [[ "$state" == "$n$n" ]] && { echo "  [✓] $k executor(s) on each of ${#WORKERS[@]} worker nodes: $n Worker daemons alive"; return 0; }
         sleep 5
     done
     die "Expected $n alive Worker daemons with $n cores, the Master reports '$state' (alive, cores)."
@@ -208,12 +211,14 @@ for g in $GROUP_IDS; do
     # Export specific properties globally so `run_rya` and cmds_Rya_Jobs_Clusters.sh capture them.
     export OHIST_METHOD="${!var_ohist}"
     export VALUE_COLUMN_INDEX="${!var_validx}"
+    var_vstr="VALUE_STRING$g"
+    export VALUE_STRING="${!var_vstr}"
 
     echo -e "\n===================================================================="
     echo ">>> Starting Complete Group Run $g"
     echo ">>> Passing Complete Files: $CURRENT_GROUP_FILES"
     echo ">>> Passing Complete Jobs: ${CURRENT_GROUP_JOBS:-"Shuffle-Only"}"
-    echo ">>> Current OHIST_METHOD: $OHIST_METHOD \vert{} VALUE_COLUMN_INDEX:$VALUE_COLUMN_INDEX"
+    echo ">>> Current OHIST_METHOD: $OHIST_METHOD | VALUE_COLUMN_INDEX:$VALUE_COLUMN_INDEX"
     echo "===================================================================="
 
     # [Inner Loop: Iterate over Scaling Stages for the current Group]
@@ -233,9 +238,9 @@ for g in $GROUP_IDS; do
         JOB_SUCCESS=false
 
         # Retry Guard Loop (preserves reliability mechanism from original loops script)
-        while [ $CURRENT_RETRY -lt$MAX_RETRIES ]; do
+        while [ $CURRENT_RETRY -lt $MAX_RETRIES ]; do
             if [ $CURRENT_RETRY -gt 0 ]; then
-                echo "     [Retry] Attempt $((CURRENT_RETRY + 1)) of$MAX_RETRIES for Group $g with$workers workers..."
+                echo "     [Retry] Attempt $((CURRENT_RETRY + 1)) of $MAX_RETRIES for Group $g with $workers workers..."
             fi
 
             # Execute Rya with dynamically injected worker variable
@@ -243,17 +248,17 @@ for g in $GROUP_IDS; do
             EXIT_CODE=$?
 
             if [ $EXIT_CODE -eq 0 ]; then
-                echo "     [✓] Group $g with$workers workers completed successfully!"
+                echo "     [✓] Group $g with $workers workers completed successfully!"
                 JOB_SUCCESS=true
                 break
             else
-                echo "     [Warning] Group $g ($workers workers) crashed with exit code$EXIT_CODE."
+                echo "     [Warning] Group $g ($workers workers) crashed with exit code $EXIT_CODE."
                 CURRENT_RETRY=$((CURRENT_RETRY + 1))
 
                 TIMESTAMP=$(date +"%Y-%m-%d %H:%M:%S")
                 echo "CRASHED, Group_$g, Workers:$workers, Retry:$CURRENT_RETRY, ExitCode:$EXIT_CODE, $TIMESTAMP" >> "$PWD/result_plot/result.csv"
 
-                if [ $CURRENT_RETRY -lt$MAX_RETRIES ]; then
+                if [ $CURRENT_RETRY -lt $MAX_RETRIES ]; then
                     echo "     Cleaning Spark temporary directories on all nodes and sleeping for 60s to release memory..."
                     clean_spark_local
                     sleep 60
@@ -262,7 +267,7 @@ for g in $GROUP_IDS; do
         done
 
         if [ "$JOB_SUCCESS" = false ]; then
-            echo "[Error] Group $g failed completely at scale step$workers. Skipping to the next step..."
+            echo "[Error] Group $g failed completely at scale step $workers. Skipping to the next step..."
             echo "FATAL, Group_$g, Workers:$workers failed to complete after all retries." >> "$PWD/result_plot/result.csv"
             clean_spark_local
             sleep 10

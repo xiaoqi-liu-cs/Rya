@@ -285,6 +285,103 @@ object NonObliviousJobsFunctions {
   def valueColumnIndex: Int =
     try sys.props.getOrElse("VALUE_COLUMN_INDEX", "1").toInt catch { case _: NumberFormatException => 1 }
 
+
+  /**
+   * VALUE_STRING: the ONLY switch the median job needs. false = the value column is a number and
+   * ord() encodes it; true = the value column is text and is compared as text.
+   */
+  def valueString: Boolean = sys.props.getOrElse("VALUE_STRING", "false").trim.toLowerCase == "true"
+
+  /** Bias that puts negative values below positive ones inside the unsigned 31-bit ord field. */
+  final val ORD_BIAS = 1L << 30
+  private final val ORD_MAX = (1L << 31) - 1L
+
+  /** Fixed numeric resolution: two decimal places, so there is no scale left to configure. */
+  private final val ORD_SCALE = 2
+
+  /**
+   * ord(v) = v * 10^2 + 2^30, the same order-preserving encoding Rya packs into its sort key.
+   * Parsed digit by digit: toInt cannot read "8.4" and toDouble would put binary rounding inside an
+   * order that has to be exact. A field that is not a number encodes as ord(0) and the correctness
+   * check reports it.
+   */
+  def ordValue(s: String): Long = {
+    val len = s.length
+    var i = 0
+    while (i < len && s.charAt(i) == ' ') i += 1
+    var neg = false
+    if (i < len && (s.charAt(i) == '-' || s.charAt(i) == '+')) { neg = s.charAt(i) == '-'; i += 1 }
+    var mant = 0L
+    var frac = -1
+    var ok = false
+    var stop = false
+    while (i < len && !stop) {
+      val c = s.charAt(i)
+      if (c >= '0' && c <= '9') {
+        ok = true
+        if (frac < 0) mant = mant * 10L + (c - '0')
+        else if (frac < ORD_SCALE) { mant = mant * 10L + (c - '0'); frac += 1 }
+      } else if (c == '.' && frac < 0) {
+        frac = 0
+      } else if (c == ' ') {
+        stop = true
+      } else {
+        ok = false; stop = true
+      }
+      i += 1
+    }
+    if (!ok) return ORD_BIAS
+    var f = if (frac < 0) 0 else frac
+    while (f < ORD_SCALE) { mant *= 10L; f += 1 }
+    val o = (if (neg) -mant else mant) + ORD_BIAS
+    if (o < 0L) 0L else if (o > ORD_MAX) ORD_MAX else o
+  }
+
+  /** true when ord() would leave the 31-bit field; only the correctness check calls this. */
+  def ordOutOfRange(s: String): Boolean = {
+    val d = try java.lang.Double.parseDouble(s.trim) catch { case _: Throwable => return false }
+    val scaled = d * 100.0 + ORD_BIAS.toDouble
+    scaled < 0.0 || scaled > ORD_MAX.toDouble
+  }
+
+  /**
+   * The record whose value has rank floor((m-1)/2) among the group's m values: the lower median,
+   * the same definition and the same value domain as Rya's oblivious median.
+   *
+   * Numeric: one Array[Long] holding (ord << 32) | index, sorted by java.util.Arrays.sort, which is
+   * a primitive dual-pivot sort. No boxing, no comparator object, no generic element type; the low
+   * 32 bits keep the sort stable, so ties resolve by arrival order.
+   * String: one Array[String] of the blank-padded values, sorted by java.util.Arrays.sort, which
+   * uses String.compareTo. This arm is NOT oblivious, so compareTo's early exit costs nothing here;
+   * Rya cannot use it, because the number of characters it reads would reveal where two values
+   * first differ.
+   */
+  def medianRecordOf(rows: scala.collection.mutable.ArrayBuffer[Array[Byte]], valueCol: Int,
+                     useString: Boolean): Array[Byte] = {
+    val m = rows.length
+    val mid = (m - 1) / 2
+    if (useString) {
+      val vals = new Array[String](m)
+      var i = 0
+      while (i < m) { vals(i) = FixedLengthText.field(rows(i), valueCol); i += 1 }
+      val sorted = vals.clone()
+      java.util.Arrays.sort(sorted.asInstanceOf[Array[Object]])   // String.compareTo
+      val target = sorted(mid)
+      i = 0
+      while (i < m) { if (vals(i) == target) return rows(i); i += 1 }
+      rows(mid)
+    } else {
+      val packed = new Array[Long](m)
+      var i = 0
+      while (i < m) {
+        packed(i) = (ordValue(FixedLengthText.field(rows(i), valueCol)) << 32) | i.toLong
+        i += 1
+      }
+      java.util.Arrays.sort(packed)
+      rows((packed(mid) & 0xFFFFFFFFL).toInt)
+    }
+  }
+
   // ===============================================================================================
   // Job: Median (per key)
   // Weave is not doubly oblivious inside the reducer, so the grouping is an ordinary hash group-by.
@@ -299,6 +396,7 @@ object NonObliviousJobsFunctions {
       numUniqueKeys: Int
   )(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
     val valueCol = valueColumnIndex
+    val useString = valueString
 
     shuffledRDD.mapPartitions { iter =>
       val start = System.nanoTime()
@@ -320,8 +418,7 @@ object NonObliviousJobsFunctions {
       var w = 0
       for ((key, rows) <- groups if w < outLen) {
         // The value column is read out of each record's bytes once, then the rows are ordered by it.
-        val sorted = rows.map { r => (try FixedLengthText.field(r, valueCol).toInt catch { case _: Throwable => 0 }, r) }.sortBy(_._1)
-        result(w) = (key, FixedLengthText.decode(sorted((sorted.length - 1) / 2)._2))
+        result(w) = (key, FixedLengthText.decode(medianRecordOf(rows, valueCol, useString)))
         w += 1
       }
       groups.clear()
@@ -610,7 +707,7 @@ object NonObliviousJobsFunctions {
     
     val dummyTemplate = new Array[String](numFields)
     for (f <- 0 until numFields) dummyTemplate(f) = "DUMMY"
-    // Package the final PageRanks back into the string array format required by WeaveSaveResultClusters.
+    // Package the final PageRanks back into the string array format required by WeaveSaveResult.
     val collectedArr = new Array[(Int, Array[String])](globalRanksMap.size)
     var idx = 0
     for ((nodeId, rank) <- globalRanksMap) {

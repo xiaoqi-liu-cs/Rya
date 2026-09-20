@@ -55,9 +55,12 @@ export REDUCER_JOBS=",histogram,globalsort,median,invertedindex,pagerank" # Can 
 # Must be an integer, the index of the column you want.
 export DOC_ID_COLUMN_INDEX="1" # Only for REDUCER_JOB="invertedindex"
 # Specify which column holds the value whose per-key median the "median" job computes.
-# Must be an INTEGER column (0-based index): a value that does not parse counts as 0, and the
-# median correctness check then fails. NY Taxi: 16 (total_amount); random_*Cols.csv: 1.
+# 0-based index. A number (integer or up to 2 decimals) unless VALUE_STRING below says text.
+# NY Taxi: 16 (total_amount); Enron: 1 (Message-ID, text); random_*Cols.csv: 1.
 export VALUE_COLUMN_INDEX="1" # Only for REDUCER_JOB="median"
+# VALUE_STRING="true": the VALUE_COLUMN_INDEX is a STRING.
+# Enron + VALUE_COLUMN_INDEX=1 -> Message-ID (43 characters).
+export VALUE_STRING="true"  # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------
@@ -261,6 +264,7 @@ $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -DREDUCER_JOBS="$REDUCER_JOBS" \
     -DDOC_ID_COLUMN_INDEX="$DOC_ID_COLUMN_INDEX" \
     -DVALUE_COLUMN_INDEX="$VALUE_COLUMN_INDEX" \
+    -DVALUE_STRING="$VALUE_STRING" \
 	-DMANUALLY_SET_SPARK_MEMORY="$MANUALLY_SET_SPARK_MEMORY" \
     -DSPARK_MEMORY_FRACTION="$SPARK_MEMORY_FRACTION" \
     -DSPARK_MEMORY_STORAGE_FRACTION="$SPARK_MEMORY_STORAGE_FRACTION" \

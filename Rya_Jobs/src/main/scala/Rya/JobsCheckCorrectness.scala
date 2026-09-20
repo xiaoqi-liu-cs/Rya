@@ -115,26 +115,88 @@ object JobsCheckCorrectness {
       ok = false
     }
 
+
     if (ok && inRecords != null && inRecords.length == inKeys.length) {
       val valueCol = JobsFunctions.valueColumnIndex
-      val expected = scala.collection.mutable.HashMap.empty[Int, scala.collection.mutable.ArrayBuffer[Int]]
-      var i = 0
-      while (i < inKeys.length) {
-        val v = try inRecords(i)(valueCol).toInt catch { case _: Throwable => 0 }
-        expected.getOrElseUpdate(inKeys(i), scala.collection.mutable.ArrayBuffer.empty[Int]) += v
-        i += 1
-      }
       var bad = 0; var firstBad = ""
-      for ((k, rec) <- realOut) {
-        val vals = expected(k).sorted
-        val expMedian = vals((vals.length - 1) / 2)
-        val got = try rec(valueCol).toInt catch { case _: Throwable => Int.MinValue }
-        if (got != expMedian) {
-          bad += 1
-          if (firstBad.isEmpty) firstBad = s"key=$k expected median=$expMedian got=$got (c_k=${vals.length})"
+
+      if (JobsFunctions.valueString) {
+        // String domain. The job pads to the record's public width and compares a fixed number of
+        // characters; padding with a character that orders below every real one means plain
+        // String.compareTo on the padded values gives exactly the same order, so the check is a
+        // genuine cross-check of the sort and not a copy of it.
+        println("      Value domain: STRING, ordered by String.compareTo")
+        val expected = scala.collection.mutable.HashMap.empty[Int, scala.collection.mutable.ArrayBuffer[String]]
+        var i = 0
+        while (i < inKeys.length) {
+          val v = inRecords(i)(valueCol)
+          expected.getOrElseUpdate(inKeys(i), scala.collection.mutable.ArrayBuffer.empty[String]) += v
+          i += 1
+        }
+        for ((k, rec) <- realOut) {
+          val vals = expected(k).sorted
+          val expMedian = vals((vals.length - 1) / 2)
+          val got = rec(valueCol)
+          if (got != expMedian) {
+            bad += 1
+            if (firstBad.isEmpty)
+              firstBad = s"key=$k expected median='$expMedian' got='$got' (c_k=${vals.length})"
+          }
+        }
+      } else {
+        // Numeric domain. Compare in the SAME scaled-integer encoding the job sorts on, so a
+        // mismatch is a real mismatch and not a rounding artefact of the check.
+        println("      Value domain: NUMERIC, ord(v) = v * 10^2 + 2^30")
+        // Independent readability test: java's own parser, not the job's. If this disagrees with
+        // ord() the configuration is wrong (usually VALUE_COLUMN_INDEX or VALUE_STRING).
+        var unreadable = 0; var firstUnreadable = ""
+        var outOfRange = 0; var firstOutOfRange = ""
+        val expected = scala.collection.mutable.HashMap.empty[Int, scala.collection.mutable.ArrayBuffer[Long]]
+        var i = 0
+        while (i < inKeys.length) {
+          val raw = inRecords(i)(valueCol)
+          val parses = try { java.lang.Double.parseDouble(raw.trim); true } catch { case _: Throwable => false }
+          if (!parses) {
+            unreadable += 1
+            if (firstUnreadable.isEmpty) firstUnreadable = s"'$raw'"
+          } else if (JobsFunctions.ordOutOfRange(raw)) {
+            outOfRange += 1
+            if (firstOutOfRange.isEmpty) firstOutOfRange = s"'$raw'"
+          }
+          expected.getOrElseUpdate(inKeys(i), scala.collection.mutable.ArrayBuffer.empty[Long]) +=
+            JobsFunctions.ordValue(raw)
+          i += 1
+        }
+        if (unreadable > 0) {
+          println(Console.RED + s"      [X] $unreadable of ${inKeys.length} values in column $valueCol are not numbers " +
+                  s"(first: $firstUnreadable). The value column is TEXT: set VALUE_STRING to true " +
+                  s"in the run script, or fix VALUE_COLUMN_INDEX." + Console.RESET)
+          ok = false
+        }
+        if (outOfRange > 0) {
+          println(Console.RED + s"      [X] $outOfRange of ${inKeys.length} values in column $valueCol leave the " +
+                  s"31-bit ord field, which holds |v| < 1.07e7 (first: $firstOutOfRange). Those values " +
+                  s"would not be ordered correctly." + Console.RESET)
+          ok = false
+        }
+        if (ok) {
+          for ((k, rec) <- realOut) {
+            val vals = expected(k).sorted
+            val expMedian = vals((vals.length - 1) / 2)
+            val got = JobsFunctions.ordValue(rec(valueCol))
+            if (got != expMedian) {
+              bad += 1
+              if (firstBad.isEmpty) {
+                val unscale = (v: Long) => (v - JobsFunctions.ORD_BIAS).toDouble / 100.0
+                firstBad = s"key=$k expected median=${unscale(expMedian)} got=${unscale(got)} (c_k=${vals.length})"
+              }
+            }
+          }
         }
       }
-      if (bad == 0) println(Console.GREEN + s"      [OK] Per-key Median Check Passed: all ${realOut.length} group medians are correct." + Console.RESET)
+
+      if (!ok) { /* already reported above */ }
+      else if (bad == 0) println(Console.GREEN + s"      [OK] Per-key Median Check Passed: all ${realOut.length} group medians are correct." + Console.RESET)
       else println(Console.RED + s"      [X] FAILED for $bad group(s). First: $firstBad" + Console.RESET)
     } else if (ok) {
       println(Console.GREEN + s"      [OK] Structure Passed: exactly one real output per distinct key (${realOut.length})." + Console.RESET)

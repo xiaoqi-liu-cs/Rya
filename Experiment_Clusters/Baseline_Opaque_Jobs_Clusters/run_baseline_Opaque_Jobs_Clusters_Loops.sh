@@ -30,7 +30,7 @@ export INPUT_DIRECTORY="/opt/rya/data/"
 # executor enclaves, ~2.5 min) and all in the group's log.txt. A job that aborts ends its group, so the
 # jobs most likely to succeed come first.
 # Run a subset without editing this file:  GROUP_IDS="5 6" ./run_baseline_Opaque_Jobs_Clusters_Loops.sh
-GROUP_IDS="${GROUP_IDS:-1 2 3}"
+GROUP_IDS="${GROUP_IDS:-1 2 3 4 5 6}"
 
 # A crashed group is retried until it has run MAX_RETRIES times in total.
 export MAX_RETRIES="3"
@@ -39,22 +39,44 @@ export MAX_RETRIES="3"
 export INPUT_FILES1="Enron_Exploded_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES1="Word"
 export REDUCER_JOBS1=",histogram,globalsort"
-export VALUE_COLUMN_INDEX1="1"	    # Only for REDUCER_JOB="median", Enron: 1 -> Message-ID
+export OPAQUE_LOCAL_SORT1="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export EXECUTORS_PER_NODE1="1 2 4"
 
 # --- Group 2 Configuration ---
 export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES2="pulocationid"
 export REDUCER_JOBS2=",histogram,globalsort"
-export VALUE_COLUMN_INDEX2="16"	    # Only for REDUCER_JOB="median", NY Taxi: 16 -> total_amount
+export OPAQUE_LOCAL_SORT2="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export EXECUTORS_PER_NODE2="1 2 4"
 
 # --- Group 3 Configuration ---
 export INPUT_FILES3="pokec-relations_Rya_Input.csv"
 export KEY_COLUMN_NAMES3="source_node"
 export REDUCER_JOBS3="pagerank"
-export VALUE_COLUMN_INDEX3="1"      # [Fallback to prevent NullPointer/Parse errors]
+export OPAQUE_LOCAL_SORT3="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export EXECUTORS_PER_NODE3="1 2 4"
+
+# --- Group 4 Configuration (same data as Group 1, OsortWhole) ---
+export INPUT_FILES4="Enron_Exploded_Rya_Input_2^27.csv"
+export KEY_COLUMN_NAMES4="Word"
+export REDUCER_JOBS4=",histogram,globalsort"
+export OPAQUE_LOCAL_SORT4="OsortWhole"       # Oblivious without OM.
+export EXECUTORS_PER_NODE4="1 2 4"
+
+# --- Group 5 Configuration (same data as Group 2, OsortWhole) ---
+export INPUT_FILES5="yellow_tripdata_20152026_Rya_Input_2^27.csv"
+export KEY_COLUMN_NAMES5="pulocationid"
+export REDUCER_JOBS5=",histogram,globalsort"
+export OPAQUE_LOCAL_SORT5="OsortWhole"       # Oblivious without OM.
+export EXECUTORS_PER_NODE5="1 2 4"
+
+# --- Group 6 Configuration (same data as Group 3, OsortWhole) ---
+export INPUT_FILES6="pokec-relations_Rya_Input.csv"
+export KEY_COLUMN_NAMES6="source_node"
+export REDUCER_JOBS6="pagerank"
+export OPAQUE_LOCAL_SORT6="OsortWhole"       # Oblivious without OM.
+export EXECUTORS_PER_NODE6="1 2 4"
+
 # ----------------------------------------------------------------------
 
 # ------------------ [Configure Opaque] ------------------
@@ -71,6 +93,7 @@ export EXECUTORS_PER_NODE3="1 2 4"
 # 
 # Notice: QuickSortWhole/IntraSort are secure with the hardware OM mentioned in the Opaque paper,
 # Without the hardware OM, QuickSortWhole/IntraSort are insecure, use OsortWhole instead!
+# Per-group OPAQUE_LOCAL_SORT<N> above overrides this; it is only the fallback.
 export OPAQUE_LOCAL_SORT="IntraSort"
 
 # OM_SIZE_RECORDS is the size of the oblivious memory (Opaque Sec. 3.2), counted in RECORDS.
@@ -112,7 +135,7 @@ export SAVE_RESULT="false"         # Set to "true" to save the result to Reducer
 #     REPETITIONS=1  ->  no warm-up; the single run IS the measured run
 # Every repetition has its own SparkContext, so in sgx mode each one first waits
 # for all executor enclaves to be created (minutes; not part of the measured time).
-export REPETITIONS="1"
+export REPETITIONS="4"
 # Allow system to sleep while release memory between every repetition,
 # otherwise, it's easy to get OOM and killed by system when memory is not enough.
 export SLEEPING_TIME="20000"       # Milliseconds, here "3000" -> 3s
@@ -199,7 +222,8 @@ for g in $GROUP_IDS; do
     CURRENT_GROUP_KEYS="${!var_keys}"
     CURRENT_GROUP_JOBS="${!var_jobs}"
     CURRENT_GROUP_EXECUTORS="${!var_execs}"
-    export VALUE_COLUMN_INDEX="${!var_validx}"
+    var_olsort="OPAQUE_LOCAL_SORT$g"
+    export OPAQUE_LOCAL_SORT="${!var_olsort}"
 
     echo -e "\n===================================================================="
     echo ">>> Starting Complete Group Run $g"

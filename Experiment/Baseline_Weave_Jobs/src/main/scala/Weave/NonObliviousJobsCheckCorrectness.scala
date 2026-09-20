@@ -147,26 +147,82 @@ object NonObliviousJobsCheckCorrectness {
       ok = false
     }
 
+    // the check read every value with `toInt catch 0`, the same defect the job had, so on a
+    //     decimal or string column it did not test the median at all. It now recomputes the
+    //     expectation in the SAME value domain the job declares, and reports values the encoder cannot read.
     if (ok && inRecords != null && inRecords.length == inKeys.length) {
       val valueCol = NonObliviousJobsFunctions.valueColumnIndex
-      val expected = scala.collection.mutable.HashMap.empty[Int, scala.collection.mutable.ArrayBuffer[Int]]
-      var i = 0
-      while (i < inKeys.length) {
-        val v = try inRecords(i)(valueCol).toInt catch { case _: Throwable => 0 }
-        expected.getOrElseUpdate(inKeys(i), scala.collection.mutable.ArrayBuffer.empty[Int]) += v
-        i += 1
-      }
       var bad = 0; var firstBad = ""
-      for ((k, rec) <- realOut) {
-        val vals = expected(k).sorted
-        val expMedian = vals((vals.length - 1) / 2)
-        val got = try rec(valueCol).toInt catch { case _: Throwable => Int.MinValue }
-        if (got != expMedian) {
-          bad += 1
-          if (firstBad.isEmpty) firstBad = s"key=$k expected median=$expMedian got=$got (c_k=${vals.length})"
+
+      if (NonObliviousJobsFunctions.valueString) {
+        println("      Value domain: STRING, ordered by String.compareTo")
+        val expected = scala.collection.mutable.HashMap.empty[Int, scala.collection.mutable.ArrayBuffer[String]]
+        var i = 0
+        while (i < inKeys.length) {
+          val v = inRecords(i)(valueCol)
+          expected.getOrElseUpdate(inKeys(i), scala.collection.mutable.ArrayBuffer.empty[String]) += v
+          i += 1
+        }
+        for ((k, rec) <- realOut) {
+          val vals = expected(k).sorted
+          val expMedian = vals((vals.length - 1) / 2)
+          val got = rec(valueCol)
+          if (got != expMedian) {
+            bad += 1
+            if (firstBad.isEmpty)
+              firstBad = s"key=$k expected median='$expMedian' got='$got' (c_k=${vals.length})"
+          }
+        }
+      } else {
+        println("      Value domain: NUMERIC, ord(v) = v * 10^2 + 2^30")
+        var unreadable = 0; var firstUnreadable = ""
+        var outOfRange = 0; var firstOutOfRange = ""
+        val expected = scala.collection.mutable.HashMap.empty[Int, scala.collection.mutable.ArrayBuffer[Long]]
+        var i = 0
+        while (i < inKeys.length) {
+          val raw = inRecords(i)(valueCol)
+          val parses = try { java.lang.Double.parseDouble(raw.trim); true } catch { case _: Throwable => false }
+          if (!parses) {
+            unreadable += 1
+            if (firstUnreadable.isEmpty) firstUnreadable = s"'$raw'"
+          } else if (NonObliviousJobsFunctions.ordOutOfRange(raw)) {
+            outOfRange += 1
+            if (firstOutOfRange.isEmpty) firstOutOfRange = s"'$raw'"
+          }
+          expected.getOrElseUpdate(inKeys(i), scala.collection.mutable.ArrayBuffer.empty[Long]) +=
+            NonObliviousJobsFunctions.ordValue(raw)
+          i += 1
+        }
+        if (unreadable > 0) {
+          println(Console.RED + s"      [X] $unreadable of ${inKeys.length} values in column $valueCol are not numbers " +
+                  s"(first: $firstUnreadable). The value column is TEXT: set VALUE_STRING to true " +
+                  s"in the run script, or fix VALUE_COLUMN_INDEX." + Console.RESET)
+          ok = false
+        }
+        if (outOfRange > 0) {
+          println(Console.RED + s"      [X] $outOfRange of ${inKeys.length} values in column $valueCol leave the " +
+                  s"31-bit ord field, which holds |v| < 1.07e7 (first: $firstOutOfRange). Those values " +
+                  s"would not be ordered correctly." + Console.RESET)
+          ok = false
+        }
+        if (ok) {
+          for ((k, rec) <- realOut) {
+            val vals = expected(k).sorted
+            val expMedian = vals((vals.length - 1) / 2)
+            val got = NonObliviousJobsFunctions.ordValue(rec(valueCol))
+            if (got != expMedian) {
+              bad += 1
+              if (firstBad.isEmpty) {
+                val unscale = (v: Long) => (v - NonObliviousJobsFunctions.ORD_BIAS).toDouble / 100.0
+                firstBad = s"key=$k expected median=${unscale(expMedian)} got=${unscale(got)} (c_k=${vals.length})"
+              }
+            }
+          }
         }
       }
-      if (bad == 0) println(Console.GREEN + s"      [OK] Per-key Median Check Passed: all ${realOut.length} group medians are correct." + Console.RESET)
+
+      if (!ok) { /* already reported above */ }
+      else if (bad == 0) println(Console.GREEN + s"      [OK] Per-key Median Check Passed: all ${realOut.length} group medians are correct." + Console.RESET)
       else println(Console.RED + s"      [X] FAILED for $bad group(s). First: $firstBad" + Console.RESET)
     } else if (ok) {
       println(Console.GREEN + s"      [OK] Structure Passed: exactly one real output per distinct key (${realOut.length})." + Console.RESET)
