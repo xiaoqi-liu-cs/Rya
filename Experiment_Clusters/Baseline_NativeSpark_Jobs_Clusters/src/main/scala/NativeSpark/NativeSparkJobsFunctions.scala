@@ -337,15 +337,21 @@ object NativeSparkJobsFunctions {
       metrics.reducerInAcc.add(System.nanoTime() - tIn)
 
       val outLen = groups.size
-      val tOut = System.nanoTime()
-      val result = new Array[(Int, Array[String])](outLen)
+      val keysOut = new Array[Int](outLen)
+      val medianOut = new Array[Array[Byte]](outLen)
       var w = 0
       for ((key, rows) <- groups if w < outLen) {
         // The value column is read out of each record's bytes once, then the rows are ordered by it
-        result(w) = (key, FixedLengthText.decode(medianRecordOf(rows, valueCol, useString)))
+        keysOut(w) = key
+        medianOut(w) = medianRecordOf(rows, valueCol, useString)
         w += 1
       }
       groups.clear()
+
+      val tOut = System.nanoTime()
+      val result = new Array[(Int, Array[String])](outLen)
+      var z = 0
+      while (z < w) { result(z) = (keysOut(z), FixedLengthText.decode(medianOut(z))); z += 1 }
 
 
       metrics.reducerOutAcc.add(System.nanoTime() - tOut)

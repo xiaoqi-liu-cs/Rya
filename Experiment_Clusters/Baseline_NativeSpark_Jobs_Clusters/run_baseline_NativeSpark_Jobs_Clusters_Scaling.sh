@@ -30,7 +30,7 @@ export INPUT_DIRECTORY="/opt/rya/data/"
 # executor enclaves, ~2.5 min) and all in the group's log.txt. A job that aborts ends its group, so the
 # jobs most likely to succeed come first.
 # Run a subset without editing this file:  GROUP_IDS="5 6" ./run_baseline_NativeSpark_Jobs_Clusters_Scaling.sh
-GROUP_IDS="${GROUP_IDS:-1 2 3}"
+GROUP_IDS="${GROUP_IDS:-1 2 3 4}"
 
 # A crashed group is retried until it has run MAX_RETRIES times in total.
 export MAX_RETRIES="3"
@@ -71,7 +71,7 @@ export DOC_ID_COLUMN_INDEX="1" # Only for REDUCER_JOB="invertedindex"
 export VALUE_COLUMN_INDEX="1" # Only for REDUCER_JOB="median"
 # VALUE_STRING="true": the VALUE_COLUMN_INDEX is a STRING.
 # Enron + VALUE_COLUMN_INDEX=1 -> Message-ID (43 characters).
-export VALUE_STRING="true"  # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
+export VALUE_STRING="false"  # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------

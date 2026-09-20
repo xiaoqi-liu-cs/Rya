@@ -197,6 +197,13 @@ export SPARK_WORKER_INSTANCES=$WORKER_INSTANCES
 export SPARK_WORKER_CORES=$EXECUTOR_CORES
 export SPARK_WORKER_MEMORY=$EXECUTOR_MEM
 
+# Under Gramine every file and socket an enclave opens costs a descriptor in the UNTRUSTED host
+# process, and that process keeps the soft RLIMIT_NOFILE of the shell that started it (1024 in a
+# login shell). The JVM cannot fix it from inside: -XX:+MaxFDLimit raises only Gramine's emulated
+# limit, never the host's. The Worker daemons pass this limit on to the executor enclaves they
+# launch, so it has to be right here, before start-all.sh.
+_h="\$(ulimit -Hn)"; [ "\$_h" = unlimited ] && _h=1048576; ulimit -n "\$_h" 2>/dev/null || true
+
 # Enclave settings live in their own file, owned by Test_Gramine_SparkPi/build.sh.
 # This script regenerates spark-env.sh from scratch every run, so anything
 # appended here would be silently lost - and losing it would make executors

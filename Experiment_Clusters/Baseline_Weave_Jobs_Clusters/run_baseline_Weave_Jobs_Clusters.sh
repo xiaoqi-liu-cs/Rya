@@ -66,7 +66,7 @@ export DOC_ID_COLUMN_INDEX="1" # Only for REDUCER_JOB="invertedindex"
 export VALUE_COLUMN_INDEX="1" # Only for REDUCER_JOB="median"
 # VALUE_STRING="true": the VALUE_COLUMN_INDEX is a STRING.
 # Enron + VALUE_COLUMN_INDEX=1 -> Message-ID (43 characters).
-export VALUE_STRING="true"  # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
+export VALUE_STRING="false"   # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------

@@ -35,6 +35,34 @@ INPUT_DIRECTORY="${INPUT_DIRECTORY%/}/"
 
 die() { echo -e "\n[Error] $*" >&2; exit 1; }
 
+# -----------------------------------------------------------------------------
+# Host file-descriptor limit. MUST be raised before any gramine-sgx run.
+#
+# Under Gramine every file and socket the enclave opens costs a descriptor in the UNTRUSTED host
+# process, and that process keeps the soft RLIMIT_NOFILE of the shell that started it - 1024 in a
+# login shell. The JVM's usual protection does not apply: HotSpot raises RLIMIT_NOFILE to the hard
+# limit at startup (-XX:+MaxFDLimit), but inside an enclave that setrlimit only updates Gramine's
+# emulated limit and never reaches the host process. That is the whole reason native mode never
+# hits this and sgx always does.
+#
+# 235 of the driver's descriptors are the /opt/spark/jars classpath, which the JVM holds open for
+# the entire run, so the remaining ~750 are consumed by Netty sockets once a few SparkContexts
+# with 8-32 executors have come and gone. Everything then fails at once, and never as EMFILE:
+# Gramine maps the host's EMFILE to PAL_ERROR_DENIED, which reaches the JVM as EACCES. The
+# symptoms are therefore
+#   "create_pipe failed: Permission denied (EACCES)"
+#   "PalStreamOpen / PalStreamWaitForClient failed: Operation denied (PAL_ERROR_DENIED)"
+#   java.nio.file.AccessDeniedException: /var/tmp/spark-local/blockmgr-*/NN
+#   "pthread_create failed (EAGAIN)" -> "OutOfMemoryError: unable to create native thread"
+#   "Input path does not exist: file:/opt/rya/data/....csv"   for a file that IS there,
+#       because java.io.File.exists() returns false for any stat that fails.
+# Measured in an enclave with the host soft limit at 1024: the 960th open fails.
+# -----------------------------------------------------------------------------
+_hard_nofile="$(ulimit -Hn)"
+[[ "$_hard_nofile" == unlimited ]] && _hard_nofile=1048576
+ulimit -n "$_hard_nofile" 2>/dev/null \
+    || echo "[Warning] could not raise the open-file limit above $(ulimit -n); sgx runs may fail." >&2
+
 # Run a command on all workers at once. Fails if it failed on any of them.
 all_workers() {
     local pids=() rc=0 w p
@@ -79,7 +107,7 @@ check_cluster() {
         | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["cores"] - d["coresused"])' 2>/dev/null)"
     [[ -n "$free" ]] || die "Spark Master not reachable at $MASTER_IP:8080. Start the cluster: \$SPARK_HOME/sbin/start-all.sh"
     (( free >= need )) || die "The cluster has $free free cores, NUM_WORKERS needs $need. Missing workers, or another application still running?"
-    echo "  [✓] cluster: $free free executor cores, driver heap $DRIVER_MEM, authentication on"
+    echo "  [✓] cluster: $free free executor cores, driver heap $DRIVER_MEM, authentication on, $(ulimit -n) open files"
 }
 
 # -----------------------------------------------------------------------------
@@ -246,7 +274,10 @@ run_opaque() {
     if [[ "$EXEC_MODE" == sgx && "$VERIFY_ENCLAVES" == true ]]; then
         slots="$(curl -s "http://$MASTER_IP:8080/json/" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cores"])')"
         if (( ${4%%,*} == slots && slots % ${#WORKERS[@]} == 0 )); then
-            ../Test_Gramine_SparkPi/verify-enclaves.sh $(( slots / ${#WORKERS[@]} )) > "$verify_out" 2>&1 &
+            # Invoked through bash on purpose: git stores this file as mode 100644, so a fresh
+            # clone or checkout drops its exec bit and running it directly dies with
+            # "Permission denied" at the very end of an otherwise good run.
+            bash ../Test_Gramine_SparkPi/verify-enclaves.sh $(( slots / ${#WORKERS[@]} )) > "$verify_out" 2>&1 &
             verify_pid=$!
         else
             echo "  verify-enclaves skipped: NUM_WORKERS ${4%%,*} does not fill all $slots executor slots"

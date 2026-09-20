@@ -49,15 +49,15 @@ export KEY_COLUMN_NAMES2="pulocationid"
 export REDUCER_JOBS2=",histogram,globalsort,median,invertedindex"
 export VALUE_COLUMN_INDEX2="16"	    # Only for REDUCER_JOB="median", NY Taxi: 16 -> total_amount
 export VALUE_STRING2="false"        # [Fallback to prevent NullPointer/Parse errors]
-export NUM_WORKERS1="8,16,32"
+export NUM_WORKERS2="8,16,32"
 
 # --- Group 3 Configuration ---
 export INPUT_FILES3="pokec-relations_Rya_Input.csv"
 export KEY_COLUMN_NAMES3="source_node"
 export REDUCER_JOBS3="pagerank"
 export VALUE_COLUMN_INDEX3="1"      # [Fallback to prevent NullPointer/Parse errors]
-export VALUE_STRING2="false"        # [Fallback to prevent NullPointer/Parse errors]
-export NUM_WORKERS1="8,16,32"
+export VALUE_STRING3="false"        # [Fallback to prevent NullPointer/Parse errors]
+export NUM_WORKERS3="8,16,32"
 # ----------------------------------------------------------------------
 
 

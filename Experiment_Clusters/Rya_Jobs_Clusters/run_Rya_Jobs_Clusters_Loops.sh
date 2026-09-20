@@ -41,6 +41,7 @@ export KEY_COLUMN_NAMES1="Word"
 export REDUCER_JOBS1=",histogram,globalsort,median,invertedindex"
 export VALUE_COLUMN_INDEX1="1"	    # Only for REDUCER_JOB="median", Enron: 1 -> Message-ID
 export VALUE_STRING1="true"         # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
+export VALUE_STRING_WIDTH1="14"     # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"+VALUE_STRING="true"
 export OHIST_METHOD1="Sort+Align"	# For k > 2^14, Enron-k = 521,885
 export NUM_WORKERS1="8,16,32"
 
@@ -50,6 +51,7 @@ export KEY_COLUMN_NAMES2="pulocationid"
 export REDUCER_JOBS2=",histogram,globalsort,median,invertedindex"
 export VALUE_COLUMN_INDEX2="16"	    # Only for REDUCER_JOB="median", NY Taxi: 16 -> total_amount
 export VALUE_STRING2="false"        # [Fallback to prevent NullPointer/Parse errors]
+export VALUE_STRING_WIDTH2="0"		# [Fallback to prevent NullPointer/Parse errors]
 export OHIST_METHOD2="OHIST"		# For k <= 2^14, NY Taxi-k = 264
 export NUM_WORKERS2="8,16,32"
 
@@ -59,6 +61,7 @@ export KEY_COLUMN_NAMES3="source_node"
 export REDUCER_JOBS3="pagerank"
 export VALUE_COLUMN_INDEX3="1"      # [Fallback to prevent NullPointer/Parse errors]
 export VALUE_STRING3="false"        # [Fallback to prevent NullPointer/Parse errors]
+export VALUE_STRING_WIDTH3="0"		# [Fallback to prevent NullPointer/Parse errors]
 export OHIST_METHOD3="Sort+Align"	# For k <= 2^14, Pokec-k = 1,432,693
 export NUM_WORKERS3="8,16,32"
 # ----------------------------------------------------------------------
@@ -196,6 +199,8 @@ for g in $GROUP_IDS; do
     export VALUE_COLUMN_INDEX="${!var_validx}"
     var_vstr="VALUE_STRING$g"
     export VALUE_STRING="${!var_vstr}"
+    var_vwidth="VALUE_STRING_WIDTH$g"
+    export VALUE_STRING_WIDTH="${!var_vwidth}"
 
     echo -e "\n===================================================================="
     echo ">>> Starting Complete Group Run $g"

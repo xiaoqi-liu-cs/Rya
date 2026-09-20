@@ -211,7 +211,11 @@ for g in $GROUP_IDS; do
     echo ">>> Starting Complete Group Run $g"
     echo ">>> Passing Complete Files: $CURRENT_GROUP_FILES"
     echo ">>> Passing Complete Jobs: ${CURRENT_GROUP_JOBS:-"Shuffle-Only"}"
-    echo ">>> Current VALUE_COLUMN_INDEX: $VALUE_COLUMN_INDEX | OPAQUE_LOCAL_SORT: $OPAQUE_LOCAL_SORT"
+    # ============== 👇👇👇 Modify START 👇👇👇 ==============
+    # Reason: VALUE_COLUMN_INDEX is no longer set in this script - Opaque runs no median - so the
+    #         echo printed an empty value.  |  Approved: 2026-09-20
+    echo ">>> Current OPAQUE_LOCAL_SORT: $OPAQUE_LOCAL_SORT"
+    # ============== 👆👆👆  Modify END  👆👆👆 ==============
     echo ">>> Workers: $CURRENT_GROUP_WORKERS"
     echo "===================================================================="
 

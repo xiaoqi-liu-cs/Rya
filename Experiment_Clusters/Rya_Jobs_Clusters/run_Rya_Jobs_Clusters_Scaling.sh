@@ -103,7 +103,14 @@ export VALUE_COLUMN_INDEX="1" # Only for REDUCER_JOB="median"
 # VALUE_STRING="true": the VALUE_COLUMN_INDEX is a STRING.
 # Pack the String-Value into LONGs, and do BitonicSort
 # Enron + VALUE_COLUMN_INDEX=1 -> Message-ID (43 characters).
-export VALUE_STRING="true"  # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
+export VALUE_STRING="false"   # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
+# VALUE_STRING_WIDTH: how many leading bytes of that STRING the median compares. 0 = the whole
+# record width. A smaller width is faster, the oblivious sort carries ceil(W/7) words per slot, 
+# a width that is too small may fail.
+# Enron Message-ID is <seq>.<timestamp>.JavaMail.evans@thyme: the suffix is identical, 
+# only the first 22 bytes can decide a comparison and 24 is exact.
+# Options: 0, 14, 21, 24
+export VALUE_STRING_WIDTH="14" # Only for REDUCER_JOB="median"+VALUE_STRING="true"
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------

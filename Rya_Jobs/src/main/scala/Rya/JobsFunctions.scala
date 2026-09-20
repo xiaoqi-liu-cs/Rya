@@ -208,6 +208,17 @@ object JobsFunctions {
    */
   def valueString: Boolean = sys.props.getOrElse("VALUE_STRING", "false").trim.toLowerCase == "true"
 
+  /**
+   * VALUE_STRING_WIDTH: how many leading bytes of a text value the median compares.
+   *   0  - the whole record width. Always exact, and the default, so leaving it alone changes nothing.
+   *   W  - compare the first W bytes. Exact whenever no two distinct values of the column share their
+   *        first W bytes. Enron Message-ID: the informative part is at most 22 bytes, so 24 is exact
+   *        by the shape of the column; 18 already separates every value in the 2^24-row file.
+   * PUBLIC, like VALUE_COLUMN_INDEX: it is declared, never derived from the data of a run.
+   */
+  def valueStringWidth: Int =
+    try math.max(0, sys.props.getOrElse("VALUE_STRING_WIDTH", "0").toInt) catch { case _: NumberFormatException => 0 }
+
   /** Bias that puts negative values below positive ones inside the unsigned 31-bit ord field. */
   final val ORD_BIAS = 1L << 30
   private final val ORD_MAX = (1L << 31) - 1L
@@ -269,11 +280,14 @@ object JobsFunctions {
   }
 
   /**
-   * Blank-pads (or truncates) a value to exactly `w` characters, so BitonicSort_String can read a
-   * fixed number of characters from every element. Space orders below every character these value
-   * columns contain, so the padding does not change the lexicographic order - the same convention
-   * FixedLengthText already uses for the tail of a record. `w` is the record's own padded width,
-   * which is public and is always at least as long as any field inside it.
+   * Blank-pads (or truncates) a value to exactly `w` characters. Space orders below every character
+   * these value columns contain, so the padding does not change the lexicographic order - the same
+   * convention FixedLengthText already uses for the tail of a record. `w` is the record's own
+   * padded width, which is public and is always at least as long as any field inside it.
+   *
+   * The median's string path no longer calls this: BitonicSort_String.pack applies the same padding
+   * while writing the value straight into its packed words, which saves one String per record.
+   * Kept because it states the padding convention the packing relies on.
    */
   def padTo(s: String, w: Int): String = {
     val buf = new Array[Char](w)
@@ -316,6 +330,9 @@ object JobsFunctions {
     //              carried beside the record, compared by BitonicSort_String as the secondary
     //              key. 31 bits cannot hold an order-preserving encoding of a string column.
     val useString = valueString
+    // Read on the driver and captured by the closure, like valueColumnIndex above, so the executors
+    // never have to see the system property.
+    val cfgWidth = valueStringWidth
 
     shuffledRDD.mapPartitionsWithIndex { (_, iter) =>
       val start = System.nanoTime()
@@ -324,8 +341,10 @@ object JobsFunctions {
       val metaList = scala.collection.mutable.ArrayBuilder.make[Long]()
       val recordsList = scala.collection.mutable.ArrayBuilder.make[Array[Byte]]()
       // The string path needs the value beside the record; the numeric path never fills this builder.
-      val valuesList = scala.collection.mutable.ArrayBuilder.make[String]()
+      val valuesList = scala.collection.mutable.ArrayBuilder.make[Long]()
       var strWidth = -1                    // the record's public padded width, read from the first record
+      var valueWords = 0                   // words per value; a public function of strWidth
+      val packBuf = new Array[Long](16)    // one value's words, appended in one go
       val tIn = System.nanoTime()
       if (useString) {
         while (iter.hasNext) {
@@ -335,13 +354,26 @@ object JobsFunctions {
           val isReal = ((diff | -diff) >>> 31) & 1L
           val isDummy = 1L - isReal
           // Only the value column is read out of the FixedLengthText; the record itself stays bytes.
-          // The ord field stays 0: the order inside a group comes from the padded value string.
+          // The ord field stays 0: the order inside a group comes from the packed value words.
           // Every record is padded to the same PUBLIC width, so the first one gives the width to
           // compare over. It is never shorter than a field inside it, so the order is the exact
           // lexicographic order of the values and no width has to be configured.
-          if (strWidth < 0) strWidth = tuple._2.length
+          if (strWidth < 0) {
+            // VALUE_STRING_WIDTH = 0 keeps the old behaviour: compare the whole record width, which
+            // is never shorter than a field inside it and therefore always exact. A declared width
+            // compares only that many leading bytes; the correctness check still orders the FULL
+            // values, so a width that is too small for the column fails the check.
+            val recWidth = tuple._2.length
+            strWidth = if (cfgWidth > 0 && cfgWidth < recWidth) cfgWidth else recWidth
+            valueWords = BitonicSort_String.wordsFor(strWidth)
+            require(valueWords <= packBuf.length, s"value width $strWidth needs $valueWords words")
+          }
           metaList += ((key.toLong << 32) | (isDummy << 31))
-          valuesList += padTo(FixedLengthText.field(tuple._2, valueCol), strWidth)
+          // Packed straight out of the record bytes: building the field's String first cost one
+          // object and one extra pass over its characters for every one of the n slots.
+          BitonicSort_String.packField(tuple._2, valueCol, strWidth, packBuf, 0, valueWords)
+          var w = 0
+          while (w < valueWords) { valuesList += packBuf(w); w += 1 }
           recordsList += tuple._2
         }
       } else {
@@ -372,7 +404,7 @@ object JobsFunctions {
         // Same single sort, two comparators. The scans below are untouched: they read
         //     meta(i) >>> 31, which is (key, isDummy) on BOTH paths because the string path
         //     leaves the ord field zero.
-        if (useString) BitonicSort_String.sort(meta, values, records, strWidth)
+        if (useString) BitonicSort_String.sort(meta, values, records, valueWords)
         else OSORT_Record.runOSORT(meta, records)
         values = null   // the value is not needed after the sort; free it before the scans
 

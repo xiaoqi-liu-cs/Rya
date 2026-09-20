@@ -99,7 +99,14 @@ export VALUE_COLUMN_INDEX="1" # Only for REDUCER_JOB="median"
 # VALUE_STRING="true": the VALUE_COLUMN_INDEX is a STRING.
 # Pack the String-Value into LONGs, and do BitonicSort
 # Enron + VALUE_COLUMN_INDEX=1 -> Message-ID (43 characters).
-export VALUE_STRING="false"  # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
+export VALUE_STRING="false"   # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
+# VALUE_STRING_WIDTH: how many leading bytes of that STRING the median compares. 0 = the whole
+# record width. A smaller width is faster, the oblivious sort carries ceil(W/7) words per slot, 
+# a width that is too small may fail.
+# Enron Message-ID is <seq>.<timestamp>.JavaMail.evans@thyme: the suffix is identical, 
+# only the first 22 bytes can decide a comparison and 24 is exact.
+# Options: 0, 14, 21, 24
+export VALUE_STRING_WIDTH="14" # Only for REDUCER_JOB="median"+VALUE_STRING="true"
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------
@@ -328,6 +335,7 @@ for g in 1 2 3 4 5; do
             -DDOC_ID_COLUMN_INDEX="$DOC_ID_COLUMN_INDEX" \
             -DVALUE_COLUMN_INDEX="$VALUE_COLUMN_INDEX" \
             -DVALUE_STRING="$VALUE_STRING" \
+            -DVALUE_STRING_WIDTH="$VALUE_STRING_WIDTH" \
             -DMANUALLY_SET_SPARK_MEMORY="$MANUALLY_SET_SPARK_MEMORY" \
             -DSPARK_MEMORY_FRACTION="$SPARK_MEMORY_FRACTION" \
             -DSPARK_MEMORY_STORAGE_FRACTION="$SPARK_MEMORY_STORAGE_FRACTION" \
