@@ -136,7 +136,7 @@ export RUN_NATIVESPARK_AFTER="true"
 # ===================================================================
 # Start Running Experiment
 # ===================================================================
-source "$(dirname "${BASH_SOURCE[0]}")/cmds_Rya_Jobs_Clusters.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/cmds_Weave_Jobs_Clusters.sh"
 
 echo -e "\n===================================================================="
 echo "0. Checking the Cluster, then Copying Input Files of All Groups to All Workers..."
@@ -179,7 +179,7 @@ for g in $GROUP_IDS; do
     echo ">>> Starting Data Scaling Run for Group $g"
     echo ">>> Passing Dataset Array: $CURRENT_GROUP_FILES"
     echo ">>> Passing Complete Jobs: ${CURRENT_GROUP_JOBS:-"Shuffle-Only"}"
-    echo ">>> Workers Fixed At: $CURRENT_GROUP_WORKERS"
+    echo ">>> Workers: $CURRENT_GROUP_WORKERS"
     echo "===================================================================="
 
     # Ensure fresh local state before sending the batch.

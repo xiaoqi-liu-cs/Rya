@@ -181,7 +181,7 @@ export MEMORY_MONITOR="false"
 # ===================================================================
 # Start Running Experiment
 # ===================================================================
-source "$(dirname "${BASH_SOURCE[0]}")/cmds_baseline_NativeSpark_Jobs_Clusters.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/cmds_baseline_Opaque_Jobs_Clusters.sh"
 
 echo -e "\n===================================================================="
 echo "0. Checking the Cluster, then Copying Input Files of All Groups to All Workers..."
@@ -218,6 +218,8 @@ for g in $GROUP_IDS; do
     CURRENT_GROUP_KEYS="${!var_keys}"
     CURRENT_GROUP_JOBS="${!var_jobs}"
     CURRENT_GROUP_WORKERS="${!var_workers}"
+	
+	# Export specific properties globally
     var_olsort="OPAQUE_LOCAL_SORT$g"
     export OPAQUE_LOCAL_SORT="${!var_olsort}"
 
@@ -225,7 +227,7 @@ for g in $GROUP_IDS; do
     echo ">>> Starting Data Scaling Run for Group $g"
     echo ">>> Passing Dataset Array: $CURRENT_GROUP_FILES"
     echo ">>> Passing Complete Jobs: ${CURRENT_GROUP_JOBS:-"Shuffle-Only"}"
-    echo ">>> Workers Fixed At: $CURRENT_GROUP_WORKERS"
+    echo ">>> Workers: $CURRENT_GROUP_WORKERS"
     echo "===================================================================="
 	
     # Ensure fresh local state before sending the batch.

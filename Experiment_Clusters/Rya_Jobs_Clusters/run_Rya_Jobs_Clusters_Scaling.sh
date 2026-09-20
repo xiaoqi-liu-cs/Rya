@@ -191,7 +191,6 @@ for g in $GROUP_IDS; do
     var_keys="KEY_COLUMN_NAMES$g"
     var_jobs="REDUCER_JOBS$g"
     var_workers="NUM_WORKERS$g"
-    var_ohist="OHIST_METHOD$g"
     
     # Extract settings indirectly
     CURRENT_GROUP_FILES="${!var_files}"
@@ -200,6 +199,7 @@ for g in $GROUP_IDS; do
     CURRENT_GROUP_WORKERS="${!var_workers}"
     
     # Export specific properties globally so run_rya captures them.
+	var_ohist="OHIST_METHOD$g"
     export OHIST_METHOD="${!var_ohist}"
 
     echo -e "\n===================================================================="
@@ -207,7 +207,7 @@ for g in $GROUP_IDS; do
     echo ">>> Passing Dataset Array: $CURRENT_GROUP_FILES"
     echo ">>> Passing Complete Jobs: ${CURRENT_GROUP_JOBS:-"Shuffle-Only"}"
     echo ">>> Current OHIST_METHOD: $OHIST_METHOD"
-    echo ">>> Workers Fixed At: $CURRENT_GROUP_WORKERS"
+    echo ">>> Workers: $CURRENT_GROUP_WORKERS"
     echo "===================================================================="
 
     # Ensure fresh local state before sending the batch.

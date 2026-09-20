@@ -41,7 +41,7 @@ export KEY_COLUMN_NAMES1="Word"
 export REDUCER_JOBS1=",histogram,globalsort,median,invertedindex"
 export VALUE_COLUMN_INDEX1="1"	    # Only for REDUCER_JOB="median", Enron: 1 -> Message-ID
 export VALUE_STRING1="true"         # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
-export EXECUTORS_PER_NODE1="1 2 4"
+export NUM_WORKERS1="8,16,32"
 
 # --- Group 2 Configuration ---
 export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^27.csv"
@@ -49,7 +49,7 @@ export KEY_COLUMN_NAMES2="pulocationid"
 export REDUCER_JOBS2=",histogram,globalsort,median,invertedindex"
 export VALUE_COLUMN_INDEX2="16"	    # Only for REDUCER_JOB="median", NY Taxi: 16 -> total_amount
 export VALUE_STRING2="false"        # [Fallback to prevent NullPointer/Parse errors]
-export EXECUTORS_PER_NODE2="1 2 4"
+export NUM_WORKERS1="8,16,32"
 
 # --- Group 3 Configuration ---
 export INPUT_FILES3="pokec-relations_Rya_Input.csv"
@@ -57,7 +57,7 @@ export KEY_COLUMN_NAMES3="source_node"
 export REDUCER_JOBS3="pagerank"
 export VALUE_COLUMN_INDEX3="1"      # [Fallback to prevent NullPointer/Parse errors]
 export VALUE_STRING2="false"        # [Fallback to prevent NullPointer/Parse errors]
-export EXECUTORS_PER_NODE3="1 2 4"
+export NUM_WORKERS1="8,16,32"
 # ----------------------------------------------------------------------
 
 
@@ -120,28 +120,10 @@ export RUN_OPAQUE_AFTER="true"
 # ===================================================================
 # Start Running Experiment
 # ===================================================================
-source "$(dirname "${BASH_SOURCE[0]}")/cmds_Rya_Jobs_Clusters.sh"
-
-# Restart the Worker daemons of every node with $1 instances and wait until the Master sees all of them.
-set_executors_per_node() {
-    local k=$1 n=$(( $1 * ${#WORKERS[@]} )) state=""
-    all_workers "$SPARK_HOME/sbin/stop-worker.sh > /dev/null; for i in \$(seq $k); do $SPARK_HOME/sbin/spark-daemon.sh start org.apache.spark.deploy.worker.Worker \$i --webui-port \$((8080 + i)) spark://$MASTER_IP:7077 > /dev/null; done" \
-        || die "Restarting the Worker daemons failed."
-    for _ in $(seq 60); do
-        state="$(curl -s "http://$MASTER_IP:8080/json/" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["aliveworkers"], d["cores"])')"
-        [[ "$state" == "$n$n" ]] && { echo "  [✓] $k executor(s) on each of ${#WORKERS[@]} worker nodes: $n Worker daemons alive"; return 0; }
-        sleep 5
-    done
-    die "Expected $n alive Worker daemons with $n cores, the Master reports '$state' (alive, cores)."
-}
-
-DEFAULT_PER_NODE="$(sed -n 's/^export SPARK_WORKER_INSTANCES=//p' "$SPARK_HOME/conf/spark-env.sh")"
-# Ensure the cluster restores original worker counts upon unexpected EXIT/Ctrl+C
-trap 'echo -e "\nRestoring $DEFAULT_PER_NODE executor(s) per node ..."; set_executors_per_node "$DEFAULT_PER_NODE"' EXIT
+source "$(dirname "${BASH_SOURCE[0]}")/cmds_baseline_NativeSpark_Jobs_Clusters.sh"
 
 echo -e "\n===================================================================="
 echo "0. Checking the Cluster, then Copying Input Files of All Groups to All Workers..."
-# Iterate through configured GROUP_IDS to sync every required file exactly once.
 for g in $GROUP_IDS; do
     var_files="INPUT_FILES$g"
     var_keys="KEY_COLUMN_NAMES$g"
@@ -168,14 +150,16 @@ for g in $GROUP_IDS; do
     var_files="INPUT_FILES$g"
     var_keys="KEY_COLUMN_NAMES$g"
     var_jobs="REDUCER_JOBS$g"
-    var_execs="EXECUTORS_PER_NODE$g"
-    var_validx="VALUE_COLUMN_INDEX$g"
+    var_workers="NUM_WORKERS$g"
     
 	# Extract settings indirectly to avoid deep copying redundancies.
     CURRENT_GROUP_FILES="${!var_files}"
     CURRENT_GROUP_KEYS="${!var_keys}"
     CURRENT_GROUP_JOBS="${!var_jobs}"
-    CURRENT_GROUP_EXECUTORS="${!var_execs}"
+    CURRENT_GROUP_WORKERS="${!var_workers}"
+	
+	# Export specific properties globally
+	var_validx="VALUE_COLUMN_INDEX$g"
     export VALUE_COLUMN_INDEX="${!var_validx}"
     var_vstr="VALUE_STRING$g"
     export VALUE_STRING="${!var_vstr}"
@@ -185,63 +169,54 @@ for g in $GROUP_IDS; do
     echo ">>> Passing Complete Files: $CURRENT_GROUP_FILES"
     echo ">>> Passing Complete Jobs: ${CURRENT_GROUP_JOBS:-"Shuffle-Only"}"
     echo ">>> Current VALUE_COLUMN_INDEX: $VALUE_COLUMN_INDEX"
+	echo ">>> Workers: $CURRENT_GROUP_WORKERS"
     echo "===================================================================="
 
-    # [Inner Loop: Iterate over Loops Stages]
-    for k in $CURRENT_GROUP_EXECUTORS; do
-        workers=$(( k * ${#WORKERS[@]} ))
-        
-        echo -e "\n--------------------------------------------------------------------"
-        echo ">>> Loops Step for Group $g: $workers workers ($k executor(s) per node)"
-        echo "--------------------------------------------------------------------"
-        
-		# Ensure fresh local state before dynamically restructuring the executors.
-        clean_spark_local
-        set_executors_per_node "$k"
-        check_cluster "$workers"
+    # Ensure fresh local state before sending the batch.
+    clean_spark_local
+    check_cluster "$CURRENT_GROUP_WORKERS"
 
-        CURRENT_RETRY=0
-        JOB_SUCCESS=false
+    CURRENT_RETRY=0
+    JOB_SUCCESS=false
 
-		# Retry Guard Loop (preserves reliability mechanism from original loops script)
-        while [ $CURRENT_RETRY -lt $MAX_RETRIES ]; do
-            if [ $CURRENT_RETRY -gt 0 ]; then
-                echo "     [Retry] Attempt $((CURRENT_RETRY + 1)) of $MAX_RETRIES for Group $g with $workers workers..."
-            fi
-
-			# Run experiment
-            run_nativespark "$CURRENT_GROUP_FILES" "$CURRENT_GROUP_KEYS" "$CURRENT_GROUP_JOBS" "$workers"
-            EXIT_CODE=$?
-
-            if [ $EXIT_CODE -eq 0 ]; then
-                echo "     [✓] Group $g with $workers workers completed successfully!"
-                JOB_SUCCESS=true
-                break
-            else
-                echo "     [Warning] Group $g ($workers workers) crashed with exit code $EXIT_CODE."
-                CURRENT_RETRY=$((CURRENT_RETRY + 1))
-
-                TIMESTAMP=$(date +"%Y-%m-%d %H:%M:%S")
-                echo "CRASHED, Group_$g, Workers:$workers, Retry:$CURRENT_RETRY, ExitCode:$EXIT_CODE, $TIMESTAMP" >> "$PWD/result_plot/result.csv"
-
-                if [ $CURRENT_RETRY -lt $MAX_RETRIES ]; then
-                    echo "     Cleaning Spark temporary directories and sleeping for 60s..."
-                    clean_spark_local
-                    sleep 60
-                fi
-            fi
-        done
-
-        if [ "$JOB_SUCCESS" = false ]; then
-            echo "[Error] Group $g failed completely at scale step $workers. Skipping to the next step..."
-            echo "FATAL, Group_$g, Workers:$workers failed to complete after all retries." >> "$PWD/result_plot/result.csv"
-            clean_spark_local
-            sleep 10
+    # Retry Guard Loop to ensure resilience for massive data batches
+    while [ $CURRENT_RETRY -lt $MAX_RETRIES ]; do
+        if [ $CURRENT_RETRY -gt 0 ]; then
+            echo "     [Retry] Attempt $((CURRENT_RETRY + 1)) of $MAX_RETRIES for Group $g..."
         fi
-        
-		# Post-Loops step pause to ensure safe enclave lifecycle shutdown.
-        sleep 10
+
+        # Run experiment
+        run_nativespark "$CURRENT_GROUP_FILES" "$CURRENT_GROUP_KEYS" "$CURRENT_GROUP_JOBS" "$CURRENT_GROUP_WORKERS"
+        EXIT_CODE=$?
+
+        if [ $EXIT_CODE -eq 0 ]; then
+            echo "     [✓] Data Loops Group $g completed successfully!"
+            JOB_SUCCESS=true
+            break
+        else
+            echo "     [Warning] Data Loops Group $g crashed with exit code $EXIT_CODE."
+            CURRENT_RETRY=$((CURRENT_RETRY + 1))
+
+            TIMESTAMP=$(date +"%Y-%m-%d %H:%M:%S")
+            echo "CRASHED, Group_$g, Retry:$CURRENT_RETRY, ExitCode:$EXIT_CODE, $TIMESTAMP" >> "$PWD/result_plot/result.csv"
+
+            if [ $CURRENT_RETRY -lt $MAX_RETRIES ]; then
+                echo "     Cleaning Spark temporary directories and sleeping for 60s to release OS cache pressure..."
+                clean_spark_local
+                sleep 60
+            fi
+        fi
     done
+
+    if [ "$JOB_SUCCESS" = false ]; then
+        echo "[Error] Group $g failed completely. Skipping to the next group..."
+        echo "FATAL, Group_$g failed to complete after all retries." >> "$PWD/result_plot/result.csv"
+        clean_spark_local
+        sleep 10
+    fi
+    
+    # Graceful cooldown phase between large data group runs to avoid OOM or GC stall overlap.
+    sleep 10
 done
 
 echo -e "\n===================================================================="
