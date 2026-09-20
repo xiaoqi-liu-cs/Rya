@@ -13,7 +13,7 @@ object RyaProtocol {
 
   // ===============================================================================================
   def runRya(
-      // FixedLengthRecord bytes are constructed before this protocol starts.  The
+      // FixedLengthText bytes are constructed before this protocol starts.  The
       // weaver protocol only reads the key and moves the payload by reference.
       recordsRDD: RDD[(Int, Array[Byte])],
       config: RyaConfig,
@@ -21,7 +21,7 @@ object RyaProtocol {
       numUniqueKeys: Int,
       metrics: RyaMetrics,
       nGlobalTotal: Int,
-      recordBytes: Int   // PUBLIC wire size of every weaver -> reducer pair (FixedLengthRecord)
+      recordBytes: Int   // PUBLIC wire size of every weaver -> reducer pair (FixedLengthText)
   )(implicit sc: SparkContext): (RDD[(Int, Array[Byte])], Array[Int]) = {
 
     // ===============================================================================================
@@ -196,13 +196,6 @@ object RyaProtocol {
 
         // Flatten the SoA partitions back to Tuples for Spark
         // (ReducerID, (Key, Array[String]) encoded as recordBytes bytes)
-        // [TIMING FIX] Materialising the output tuples that the shuffle writer will consume is
-        // part of this phase's cost, and Opaque's COLUMNSORT already charges the identical work to
-        // its shuffle accumulator (inside permute's flatMap), five times over. Leaving it uncounted
-        // here made the protocol-phase numbers of the two arms measure different things. It is timed
-        // in fixed 64K chunks so the memory footprint stays bounded (the previous lazy iterator
-        // never held more than one tuple) and so System.nanoTime is amortised over 65536 elements
-        // instead of being called per element, where it would dominate the work it measures.
         val TIMED_CHUNK = 65536
         partitions.indices.iterator.flatMap { rIdx =>
           val (pKeys, pRecords) = partitions(rIdx)
@@ -213,11 +206,11 @@ object RyaProtocol {
           (0 until size by TIMED_CHUNK).iterator.flatMap { off =>
             val tOut = System.nanoTime()
             val len = math.min(TIMED_CHUNK, size - off)
-            val buf = new Array[(Int, Array[Byte])](len)
+            val buf = new Array[(Int, (Int, Array[Byte]))](len)
             var i = 0
-            // The records are already FixedLengthRecord bytes (Step 1), reals and the shared dummy alike:
+            // The records are already FixedLengthText bytes (Step 1), reals and the shared dummy alike:
             // every slot costs the same reference copy.
-            while (i < len) { buf(i) = (rIdx, pRecords(off + i)); i += 1 }
+            while (i < len) { buf(i) = (rIdx, (pKeys(off + i), pRecords(off + i))); i += 1 }
             val dOut = System.nanoTime() - tOut
             metrics.oallocTimeAcc.add(dOut)   // part of the phase total
             metrics.oallocOutAcc.add(dOut)    // and separately attributed to output build
@@ -238,7 +231,7 @@ object RyaProtocol {
     //    network volume varies depending on the underlying data distribution.
     //    However, in Rya OALLOC, we meticulously shaped the traffic matrix. Because of the
     //    dummy records padding, every Weaver sends EXACTLY pairQuota(w, j) records to every Reducer
-    //    (OALLOC Phase 2), and every record is a byte array of the same length (FixedLengthRecord).
+    //    (OALLOC Phase 2), and every record is a byte array of the same length (FixedLengthText).
     //    When partitionBy executes, Spark's network layer (Netty) will transfer completely uniform
     //    byte blocks across the cluster. An adversary observing the network switch will see a uniform
     //    traffic matrix, fully hiding the actual skewed data distribution.
@@ -248,7 +241,7 @@ object RyaProtocol {
     // read from its fixed offset. It is decoded only where a job needs a field or a result has to be
     // shown, so a reducer never holds 2N/r records as Array[String] (~1 KB each for NY Taxi).
     val finalReducerRDD = oallocResultRDD.partitionBy(new HashPartitioner(config.numReducers))
-      .mapPartitions(_.map { case (_, bytes) => (FixedLengthRecord.key(bytes), bytes) }, preservesPartitioning = true)
+      .mapPartitions(_.map(_._2), preservesPartitioning = true)
 
     // Free Memory
     recordsRDD_Shuffled = null

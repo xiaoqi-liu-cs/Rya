@@ -158,8 +158,8 @@ object WeaveJobs {
       // Sample the JVM memory metrics every second instead of only on the heartbeat, so that
       // [5] MEMORY BREAKDOWN reports a real peak and not a value from a quiet moment.
       .set("spark.executor.metrics.pollingInterval", "1s")
-      // Enable high-performance Kryo serialization
-      .set("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+      // Disable High-performance Kryo serialization (Cause it will slowdown our performance a lot in our case).
+      .set("spark.serializer", "org.apache.spark.serializer.JavaSerializer")
       // spark.kryoserializer.buffer.max and maxResultSize to prevent Buffer Overflow on huge datasets
       .set("spark.kryoserializer.buffer.max", "2047m")
       .set("spark.driver.maxResultSize", "0")
@@ -183,7 +183,12 @@ object WeaveJobs {
       // repeated measurements stop being comparable. A site-wide spark-defaults.conf on a real cluster often overrides them.
       .set("spark.speculation", "false")
       .set("spark.dynamicAllocation.enabled", "false")
-      .registerKryoClasses(Array(classOf[Array[Int]], classOf[Array[Array[String]]], classOf[Array[(Int, Int)]]))
+      // ============== 👇👇👇 Modify START 👇👇👇 ==============
+      // Reason: SparkConf.registerKryoClasses() also sets spark.serializer to
+      //         KryoSerializer, so this call would silently undo the JavaSerializer
+      //         selected above. Disabled, not deleted.  |  Approved: 2026-09-19
+      // .registerKryoClasses(Array(classOf[Array[Int]], classOf[Array[Array[String]]], classOf[Array[(Int, Int)]]))
+      // ============== 👆👆👆  Modify END  👆👆👆 ==============
       
 
     // Apply strict Direct RPC parameters ONLY for ITERATIVE algorithms (PAGERANK) to 
@@ -454,9 +459,13 @@ object WeaveJobs {
             // Load base Weave Config (will be dynamically reloaded for each InputFile, numWorkers and ReducerJob)
 			val config = WeaveConfig.load(isPrint = true)
             // PUBLIC wire size of every weaver -> reducer pair: the largest encoded record, or ALLOC's dummy.
-            val recordBytes = math.max(recordsRDD.map(r => FixedLengthRecord.size(r._2)).max(),
-                                       FixedLengthRecord.size(Array.fill(numFields)("DUMMY")))
-            println(s"[Config] RECORD_BYTES         : $recordBytes   (every weaver -> reducer pair is padded to this size)\n")
+            // ============== 👇👇👇 Modify START 👇👇👇 ==============
+            // Reason: same record format and same shuffle wire shape as Opaque and as the official Weave
+//         prototype: FixedLengthText records and (dest, (key, rec)) pairs.  |  Approved: 2026-09-19
+            val recordBytes = math.max(recordsRDD.map(r => FixedLengthText.width(r._2)).max(),
+                                       FixedLengthText.width(Array.fill(numFields)("DUMMY")))
+            println(s"[Config] RECORD_BYTES         : $recordBytes   (FixedLengthText; every weaver -> reducer pair is padded to this width)\n")
+            // ============== 👆👆👆  Modify END  👆👆👆 ==============
 
             // Weave's per-key median emits min(k, n) slots per reducer, the same public length as Rya
             // k = number of distinct keys, computed exactly as RyaJobs computes numUniqueKeys
@@ -500,7 +509,11 @@ object WeaveJobs {
                   val started = System.nanoTime()
                   while (iter.hasNext && bufferSize < chunkSize) {
                     val (key, record) = iter.next()
-                    buffer(bufferSize) = (key, FixedLengthRecord.encode(key, record, recordBytes))
+                    // ============== 👇👇👇 Modify START 👇👇👇 ==============
+                    // Reason: same record format and same shuffle wire shape as Opaque and as the official Weave
+//         prototype: FixedLengthText records and (dest, (key, rec)) pairs.  |  Approved: 2026-09-19
+                    buffer(bufferSize) = (key, FixedLengthText.encode(record, recordBytes))
+                    // ============== 👆👆👆  Modify END  👆👆👆 ==============
                     bufferSize += 1
                   }
                   val elapsed = System.nanoTime() - started
@@ -537,7 +550,7 @@ object WeaveJobs {
             println("\n[Step 0.5] Encoding fixed-length records before WEAVE Protocol ...")
             val encodedCount = recordsBytesRDD.count()
             require(encodedCount == nGlobalTotal,
-              s"FixedLengthRecord encoding changed record count: $encodedCount != $nGlobalTotal")
+              s"FixedLengthText encoding changed record count: $encodedCount != $nGlobalTotal")
             
             // Explicit type declaration before assigning
             // jobRunRDD is what the run triggers and times; jobResultRDD is the same result as
@@ -551,7 +564,7 @@ object WeaveJobs {
             // ===============================================================================================
             println(s"\n[Step 1] Executing WEAVE Protocol ...")
             
-            // finalReducerRDD: (Key, FixedLengthRecord bytes), already partitioned by reducer
+            // finalReducerRDD: (Key, FixedLengthText bytes), already partitioned by reducer
             var (finalReducerRDD, globalHistogram) = WeaveProtocol.runWeave(recordsBytesRDD, config, numFields, nGlobalTotal, metrics, recordBytes)
             
             // In industry, DO NOT persist an RDD unless it is strictly consumed by MULTIPLE downstream actions.

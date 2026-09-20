@@ -213,11 +213,11 @@ object RyaProtocol {
           (0 until size by TIMED_CHUNK).iterator.flatMap { off =>
             val tOut = System.nanoTime()
             val len = math.min(TIMED_CHUNK, size - off)
-            val buf = new Array[(Int, Array[Byte])](len)
+            val buf = new Array[(Int, (Int, Array[Byte]))](len)
             var i = 0
-            // The records are already FixedLengthRecord bytes (Step 1), reals and the shared dummy alike:
+            // The records are already FixedLengthText bytes (Step 1), reals and the shared dummy alike:
             // every slot costs the same reference copy.
-            while (i < len) { buf(i) = (rIdx, pRecords(off + i)); i += 1 }
+            while (i < len) { buf(i) = (rIdx, (pKeys(off + i), pRecords(off + i))); i += 1 }
             val dOut = System.nanoTime() - tOut
             metrics.oallocTimeAcc.add(dOut)   // part of the phase total
             metrics.oallocOutAcc.add(dOut)    // and separately attributed to output build
@@ -248,7 +248,7 @@ object RyaProtocol {
     // read from its fixed offset. It is decoded only where a job needs a field or a result has to be
     // shown, so a reducer never holds 2N/r records as Array[String] (~1 KB each for NY Taxi).
     val finalReducerRDD = oallocResultRDD.partitionBy(new HashPartitioner(config.numReducers))
-      .mapPartitions(_.map { case (_, bytes) => (FixedLengthRecord.key(bytes), bytes) }, preservesPartitioning = true)
+      .mapPartitions(_.map(_._2), preservesPartitioning = true)
 
     // Free Memory
     recordsRDD_Shuffled = null

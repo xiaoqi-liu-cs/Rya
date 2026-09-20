@@ -53,7 +53,7 @@ export REDUCER_JOBS=",histogram,globalsort,median,invertedindex,pagerank" # Can 
 export DOC_ID_COLUMN_INDEX="1" # Only for REDUCER_JOB="invertedindex"
 # Specify which column holds the value whose per-key median the "median" job computes.
 # Must be an INTEGER column (0-based index): a value that does not parse counts as 0, and the
-# median correctness check then fails. NY Taxi: 8 (dolocationid); random_*Cols.csv: 1.
+# median correctness check then fails. NY Taxi: 16 (total_amount); random_*Cols.csv: 1.
 export VALUE_COLUMN_INDEX="1" # Only for REDUCER_JOB="median"
 # --------------------------------------------------------
 

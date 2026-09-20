@@ -158,8 +158,8 @@ object OpaqueJobs {
       // Sample the JVM memory metrics every second instead of only on the heartbeat, so that
       // [5] MEMORY BREAKDOWN reports a real peak and not a value from a quiet moment.
       .set("spark.executor.metrics.pollingInterval", "1s")
-      // Enable high-performance Kryo serialization
-      .set("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+      // Disable High-performance Kryo serialization (Cause it will slowdown our performance a lot in our case).
+      .set("spark.serializer", "org.apache.spark.serializer.JavaSerializer")
       // spark.kryoserializer.buffer.max and maxResultSize to prevent Buffer Overflow on huge datasets
       .set("spark.kryoserializer.buffer.max", "2047m")
       .set("spark.driver.maxResultSize", "0")
@@ -183,7 +183,6 @@ object OpaqueJobs {
       // repeated measurements stop being comparable. A site-wide spark-defaults.conf on a real cluster often overrides them.
       .set("spark.speculation", "false")
       .set("spark.dynamicAllocation.enabled", "false")
-      .registerKryoClasses(Array(classOf[Array[Int]], classOf[Array[Array[Byte]]], classOf[Array[(Int, Int)]]))
       
 
     // Apply strict Direct RPC parameters ONLY for ITERATIVE algorithms (PAGERANK) to 

@@ -12,14 +12,14 @@ object WeaveProtocol {
   // Start Weave Protocol
   // ===============================================================================================
   def runWeave(
-      // FixedLengthRecord bytes are built before WeaveProtocol starts, so the
+      // FixedLengthText bytes are built before WeaveProtocol starts, so the
       // random shuffle, histogram, and allocator never retain Array[String] rows.
       recordsRDD: RDD[(Int, Array[Byte])],
       config: WeaveConfig,
       numFields: Int,
       nGlobalTotal: Int,
       metrics: WeaveMetrics,
-      recordBytes: Int   // PUBLIC wire size of every weaver -> reducer pair (FixedLengthRecord)
+      recordBytes: Int   // PUBLIC wire size of every weaver -> reducer pair (FixedLengthText)
   )(implicit sc: SparkContext): (RDD[(Int, Array[Byte])], scala.collection.Map[Int, Int]) = {
 
     // ===============================================================================================
@@ -194,6 +194,7 @@ object WeaveProtocol {
         
         // Direct allocation using Scala ArrayBuilder
         var reducerRecords = Array.fill(config.numReducers)(scala.collection.mutable.ArrayBuilder.make[Array[Byte]]())
+        var reducerKeys = Array.fill(config.numReducers)(scala.collection.mutable.ArrayBuilder.make[Int]())
         
         // 2. Populate real items
         // Process records directly from the iterator.
@@ -205,13 +206,13 @@ object WeaveProtocol {
           // If key was completely missed by 1% sampling, fallback to hash-based routing safely
           val targetReducer = assignmentMap.getOrElse(key, math.abs(key.hashCode) % config.numReducers)
           reducerRecords(targetReducer) += record
+          reducerKeys(targetReducer) += key
         }
         metrics.allocInAcc.add(System.nanoTime() - tIn)
         
         // 3. Populate Dummy items using a shared reference
         // The dummy is already in the same fixed-length byte representation as
         // a real input record, matching Rya's OALLOC representation.
-        val sharedDummyRecord = FixedLengthRecord.encode(Int.MaxValue, Array.fill(numFields)("DUMMY"), recordBytes)
         val w_prob = 1.0 / config.numWeavers
         // Seeded random for deterministic coin flips if necessary, or just standard random
         val rand = new scala.util.Random(config.globalSeed ^ wIdx)
@@ -220,8 +221,8 @@ object WeaveProtocol {
           val d_val = math.max(0, nr_global_final - cGlobalLoads(r)) // Remaining capacity
           for (_ <- 0 until d_val) {
             if (rand.nextDouble() < w_prob) {
-              // Use Int.MinValue as the universal identifier for Dummies
-              reducerRecords(r) += sharedDummyRecord // Inject Dummy Element for balanced network traffic
+              reducerRecords(r) += FixedLengthText.filler(numFields, recordBytes) // Inject Dummy Element for balanced network traffic
+              reducerKeys(r) += Int.MaxValue         // the dummy tag the reducer jobs already filter on
             }
           }
         }
@@ -242,19 +243,22 @@ object WeaveProtocol {
         reducerRecords.indices.iterator.flatMap { rIdx =>
           val recordsArr = reducerRecords(rIdx).result()
           val size = recordsArr.length
+          val keysArr = reducerKeys(rIdx).result()
+          reducerKeys(rIdx).clear()
+          reducerKeys(rIdx) = null
 
           // Free Memory
           reducerRecords(rIdx).clear()
           reducerRecords(rIdx) = null
 
-          // (ReducerID, FixedLengthRecord bytes); no String -> bytes conversion
+          // (ReducerID, (key, FixedLengthText bytes)); no String -> bytes conversion
           // remains inside the allocator.
           (0 until size by TIMED_CHUNK).iterator.flatMap { off =>
             val tOut = System.nanoTime()
             val len = math.min(TIMED_CHUNK, size - off)
-            val buf = new Array[(Int, Array[Byte])](len)
+            val buf = new Array[(Int, (Int, Array[Byte]))](len)
             var i = 0
-            while (i < len) { buf(i) = (rIdx, recordsArr(off + i)); i += 1 }
+            while (i < len) { buf(i) = (rIdx, (keysArr(off + i), recordsArr(off + i))); i += 1 }
             val dOut = System.nanoTime() - tOut
             metrics.allocTimeAcc.add(dOut)   // part of the phase total
             metrics.allocOutAcc.add(dOut)    // and separately attributed to output build
@@ -277,7 +281,7 @@ object WeaveProtocol {
     //    However, in Step 3 (Weave ALLOC), we meticulously shaped the traffic matrix. Because of the
     //    dummy records padding, every Weaver sends the same number of records to every Reducer in
     //    expectation (the 1/w coin above), and every record is a byte array of the same length
-    //    (FixedLengthRecord), so a dummy costs exactly as many bytes on the wire as a real record.
+    //    (FixedLengthText), so a dummy costs exactly as many bytes on the wire as a real record.
     //    When partitionBy executes, Spark's network layer (Netty) will transfer completely uniform
     //    byte blocks across the cluster. An adversary observing the network switch will see a uniform 
     //    traffic matrix, fully hiding the actual skewed data distribution. 
@@ -287,7 +291,7 @@ object WeaveProtocol {
     // read from its fixed offset (the same as Rya): decoded only where a job reads a field or a result
     // is shown, so a reducer never holds all its records as Array[String] (~1 KB each for NY Taxi).
     val finalReducerRDD = allocResultRDD.partitionBy(new HashPartitioner(config.numReducers))
-      .mapPartitions(_.map { case (_, bytes) => (FixedLengthRecord.key(bytes), bytes) }, preservesPartitioning = true)
+      .mapPartitions(_.map(_._2), preservesPartitioning = true)
 
     // Free Memory
     recordsRDD_Shuffled = null

@@ -249,9 +249,9 @@ object RyaJobs {
     val warmupLocalHist = warmupKeys.map(k => warmupDataInts.count(_ == k))
     val warmupGlobalHist = warmupKeys.map(k => warmupDataInts.count(_ == k) * numWeavers)
     val warmupKeysArr = warmupDataInts
-    // Weaver records are FixedLengthRecord bytes (see RyaProtocol, Step 1); 32 B holds this 2-field record and the dummy.
+    // Weaver records are FixedLengthText bytes (see RyaProtocol, Step 1)
     val warmupRecordBytes = 32
-    val warmupRecordsArr = warmupDataInts.map(k => FixedLengthRecord.encode(k, Array(k.toString, "dummy"), warmupRecordBytes))
+    val warmupRecordsArr = warmupDataInts.map(k => FixedLengthText.encode(Array(k.toString, "dummy"), warmupRecordBytes))
 
     for (_ <- 1 to 2) {
       // Warmup whichever histogram method OHIST_METHOD selects
@@ -291,8 +291,8 @@ object RyaJobs {
       // Sample the JVM memory metrics every second instead of only on the heartbeat, so that
       // [5] MEMORY BREAKDOWN reports a real peak and not a value from a quiet moment.
       .set("spark.executor.metrics.pollingInterval", "1s")
-      // Enable high-performance Kryo serialization
-      .set("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+      // Disable High-performance Kryo serialization (Cause it will slowdown our performance a lot in our case).
+      .set("spark.serializer", "org.apache.spark.serializer.JavaSerializer")
       // spark.kryoserializer.buffer.max and maxResultSize to prevent Buffer Overflow on huge datasets
       .set("spark.kryoserializer.buffer.max", "2047m")
       .set("spark.driver.maxResultSize", "0")
@@ -316,7 +316,6 @@ object RyaJobs {
       // repeated measurements stop being comparable. A site-wide spark-defaults.conf on a real cluster often overrides them.
       .set("spark.speculation", "false")
       .set("spark.dynamicAllocation.enabled", "false")
-      .registerKryoClasses(Array(classOf[Array[Int]], classOf[Array[Array[String]]], classOf[Array[(Int, Int)]]))
 
 
     // Apply strict Direct RPC parameters ONLY for ITERATIVE algorithms (PAGERANK) to
@@ -493,9 +492,10 @@ object RyaJobs {
             // Load base Rya Config (will be dynamically reloaded for each InputFile, numWorkers and ReducerJob)
             val config = RyaConfig.load(nGlobalTotal, numUniqueKeys, isPrint = true)
             // PUBLIC wire size of every weaver -> reducer pair: the largest encoded record, or OALLOC's dummy.
-            val recordBytes = math.max(recordsRDD.map(r => FixedLengthRecord.size(r._2)).max(),
-                                       FixedLengthRecord.size(Array.fill(numFields)("DUMMY")))
-            println(s"[Config] RECORD_BYTES         : $recordBytes   (every weaver -> reducer pair is padded to this size)\n")
+            // FixedLengthText records and (dest, (key, rec)) pairs.
+            val recordBytes = math.max(recordsRDD.map(r => FixedLengthText.width(r._2)).max(),
+                                       FixedLengthText.width(Array.fill(numFields)("DUMMY")))
+            println(s"[Config] RECORD_BYTES         : $recordBytes   (FixedLengthText; every weaver -> reducer pair is padded to this width)\n")
 
             // If checkCorrectness is enabled, we collect the Int Keys to the Driver for further checkCorrectness.
             var inKeys: Array[Int] = null
@@ -537,7 +537,7 @@ object RyaJobs {
                   val started = System.nanoTime()
                   while (iter.hasNext && bufferSize < chunkSize) {
                     val (key, record) = iter.next()
-                    buffer(bufferSize) = (key, FixedLengthRecord.encode(key, record, recordBytes))
+                    buffer(bufferSize) = (key, FixedLengthText.encode(record, recordBytes))
                     bufferSize += 1
                   }
                   val elapsed = System.nanoTime() - started
@@ -572,7 +572,7 @@ object RyaJobs {
             println("\n[Step 0.5] Encoding fixed-length records before RYA Protocol ...")
             val encodedCount = recordsBytesRDD.count()
             require(encodedCount == nGlobalTotal,
-              s"FixedLengthRecord encoding changed record count: $encodedCount != $nGlobalTotal")
+              s"FixedLengthText encoding changed record count: $encodedCount != $nGlobalTotal")
 
             // Explicit type declaration before assigning
             // jobRunRDD is what the run triggers and times; jobResultRDD is the same result as
@@ -586,7 +586,7 @@ object RyaJobs {
             // ===============================================================================================
             println(s"\n[Step 1] Executing RYA Protocol ...")
 
-            // finalReducerRDD: (Key, FixedLengthRecord bytes), already partitioned by reducer
+            // finalReducerRDD: (Key, FixedLengthText bytes), already partitioned by reducer
             var (finalReducerRDD, globalHistogram) = RyaProtocol.runRya(recordsBytesRDD, config, numFields, numUniqueKeys, metrics, nGlobalTotal, recordBytes)
 
             // In industry, DO NOT persist an RDD unless it is strictly consumed by MULTIPLE downstream actions.

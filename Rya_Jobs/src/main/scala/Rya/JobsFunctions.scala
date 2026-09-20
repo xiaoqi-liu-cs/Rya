@@ -27,10 +27,10 @@ object JobsFunctions {
     // Every job returns
     //   _1  the RDD the run triggers and times,
     //   _2  the same result as (key, record), for printing, checking and saving. Where _1 still holds
-    //       FixedLengthRecord bytes, _2 decodes them lazily: only the untimed steps after the run
+    //       FixedLengthText bytes, _2 decodes them lazily: only the untimed steps after the run
     //       ever build the Array[String] records.
     //   _3  results the trusted driver computed itself (histogram, pagerank).
-    def decoded(rdd: RDD[(Int, Array[Byte])]): RDD[(Int, Array[String])] = rdd.mapValues(FixedLengthRecord.record)
+    def decoded(rdd: RDD[(Int, Array[Byte])]): RDD[(Int, Array[String])] = rdd.mapValues(FixedLengthText.decode)
     val noRecords = Array.empty[(Int, Array[String])]
 
     jobType.toLowerCase match {
@@ -127,7 +127,7 @@ object JobsFunctions {
       
       // Oblivious Streaming! Use buffer only for Netty transfer
       val metaList = scala.collection.mutable.ArrayBuilder.make[Long]()
-      // The records stay FixedLengthRecord bytes: OSORT moves references and never reads a record.
+      // The records stay FixedLengthText bytes: OSORT moves references and never reads a record.
       val recordsList = scala.collection.mutable.ArrayBuilder.make[Array[Byte]]()
       
       // ===============================================================================================
@@ -251,8 +251,8 @@ object JobsFunctions {
         val diff = key ^ Int.MaxValue
         val isReal = ((diff | -diff) >>> 31) & 1L
         val isDummy = 1L - isReal
-        // Only the value column is read out of the FixedLengthRecord; the record itself stays bytes.
-        val v = packValue(FixedLengthRecord.field(tuple._2, valueCol)) * isReal
+        // Only the value column is read out of the FixedLengthText; the record itself stays bytes.
+        val v = packValue(FixedLengthText.field(tuple._2, valueCol)) * isReal
         metaList += ((key.toLong << 32) | (isDummy << 31) | v)
         recordsList += tuple._2
       }
@@ -309,7 +309,7 @@ object JobsFunctions {
           val mask = -p
           // Every one of the outLen slots is decoded, real median or tail padding alike, so the
           // work per slot does not depend on how many keys this reducer actually holds.
-          val cand = FixedLengthRecord.record(records(i))
+          val cand = FixedLengthText.decode(records(i))
           out(i) = ((k & mask) | (Int.MaxValue & ~mask), if (p == 1) cand else dummyTemplate)
           i += 1
         }
@@ -346,7 +346,7 @@ object JobsFunctions {
         val isDummy = 1L - isReal
         metaList += ((key.toLong << 32) | (isDummy << 31))
         // The doc-ID column is read out of every record, real or dummy, before choosing.
-        val docId = FixedLengthRecord.field(tuple._2, docIDColumnIndex)
+        val docId = FixedLengthText.field(tuple._2, docIDColumnIndex)
         val docIdStr = if (isReal == 1L) docId else "DUMMY"
         recordsList += Array(docIdStr)
       }
@@ -423,7 +423,7 @@ object JobsFunctions {
           metaList += ((eKey.toLong << 32) | (isDummy << 31) | (1L << 30))
           
           // PageRank rewrites record slots, so it works on the decoded record (pokec: 3 small fields).
-          val r = FixedLengthRecord.record(tuple._2)
+          val r = FixedLengthText.decode(tuple._2)
           val rLen = r.length
           
           // Strict Fixed-Length Padding 
@@ -560,7 +560,7 @@ object JobsFunctions {
         while(iter.hasNext) {
             val tuple = iter.next()
             sList += (tuple._1)
-            tList += FixedLengthRecord.field(tuple._2, 1)
+            tList += FixedLengthText.field(tuple._2, 1)
         }
         
         val sources = sList.result()

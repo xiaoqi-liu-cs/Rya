@@ -150,8 +150,8 @@ object NativeSparkJobs {
       // Sample the JVM memory metrics every second instead of only on the heartbeat, so that
       // [5] MEMORY BREAKDOWN reports a real peak and not a value from a quiet moment.
       .set("spark.executor.metrics.pollingInterval", "1s")
-      // Enable high-performance Kryo serialization
-      .set("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+      // Disable High-performance Kryo serialization (Cause it will slowdown our performance a lot in our case).
+      .set("spark.serializer", "org.apache.spark.serializer.JavaSerializer")
       // spark.kryoserializer.buffer.max and maxResultSize to prevent Buffer Overflow on huge datasets
       .set("spark.kryoserializer.buffer.max", "2047m")
       .set("spark.driver.maxResultSize", "0")
@@ -175,7 +175,6 @@ object NativeSparkJobs {
       // repeated measurements stop being comparable. A site-wide spark-defaults.conf on a real cluster often overrides them.
       .set("spark.speculation", "false")
       .set("spark.dynamicAllocation.enabled", "false")
-      .registerKryoClasses(Array(classOf[Array[Int]], classOf[Array[Array[String]]], classOf[Array[(Int, Int)]]))
       
 
     // Apply strict Direct RPC parameters ONLY for ITERATIVE algorithms (PAGERANK) to 
@@ -459,7 +458,49 @@ object NativeSparkJobs {
             // =================================
             
             
-            // <<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<<
+            val widestRecord = recordsRDD.map(r => FixedLengthText.width(r._2)).max()
+            println(s"[Config] WIDEST_RECORD        : $widestRecord   (FixedLengthText; records are NOT padded in this arm)\n")
+
+            // Encode before the shuffle, with the chunked iterator the other arms use. `recordsRDD` is
+            // released before the byte cache is materialised, so the two full representations never coexist.
+            var recordsBytesRDD: RDD[(Int, Array[Byte])] = recordsRDD.mapPartitions { iter =>
+              val chunkSize = 65536
+              val buffer = new Array[(Int, Array[Byte])](chunkSize)
+              new Iterator[(Int, Array[Byte])] {
+                private var bufferSize = 0
+                private var bufferPtr = 0
+
+                private def loadNextChunk(): Unit = {
+                  bufferSize = 0
+                  bufferPtr = 0
+                  while (iter.hasNext && bufferSize < chunkSize) {
+                    val (key, record) = iter.next()
+                    // Own width: no padding.
+                    buffer(bufferSize) = (key, FixedLengthText.encode(record, FixedLengthText.width(record)))
+                    bufferSize += 1
+                  }
+                }
+
+                override def hasNext: Boolean = {
+                  if (bufferPtr >= bufferSize) loadNextChunk()
+                  bufferPtr < bufferSize
+                }
+
+                override def next(): (Int, Array[Byte]) = {
+                  if (!hasNext) throw new NoSuchElementException("End of encoded records")
+                  val result = buffer(bufferPtr)
+                  buffer(bufferPtr) = null
+                  bufferPtr += 1
+                  result
+                }
+              }
+            }.persist(StorageLevel.MEMORY_AND_DISK_SER)
+
+            recordsRDD.unpersist(blocking = true)
+            recordsRDD = null
+            println("          [JVM] Released parsed Array[String] cache before encoding.")
+            forceGcAndCooldown(4000)
+
             // <<<<< THE MASTER CLOCK STARTS: End-to-End Execution Started >>>>>
             val startTotalTime = System.nanoTime()
 	    
@@ -469,6 +510,14 @@ object NativeSparkJobs {
             // Instantiate Hardware Listener into current Spark Context
             val hwListener = new HardwareListener()
             sc.addSparkListener(hwListener)
+
+            println("\n[Step 0.5] Encoding records before the Native Spark Shuffle ...")
+            val encodedCount = recordsBytesRDD.count()
+            require(encodedCount == nGlobalTotal,
+              s"encoding changed the record count: $encodedCount != $nGlobalTotal")
+            // jobRunRDD is what the run triggers and times; jobResultRDD is the same result as
+            // (key, record), built lazily for printing, checking and saving.
+            var jobRunRDD: RDD[_] = null
           
             // Explicit type declaration before assigning
             var jobResultRDD: RDD[(Int, Array[String])] = null
@@ -487,13 +536,13 @@ object NativeSparkJobs {
             // Dynamic Shuffling Strategy: For jobs we need a globalsort, Spark must use RangePartitioner to shuffle in order.
             val sparkPartitioner = if (config.jobType == "globalsort" || config.jobType == "median") {
                 println(s"         Detected a Job needs GlobalSort: ${config.jobType}. Shuffling Strategy = RangePartitioner!\n")
-                new org.apache.spark.RangePartitioner(config.numReducers, recordsRDD)
+                new org.apache.spark.RangePartitioner(config.numReducers, recordsBytesRDD)
             } else {
                 println(s"         Default Shuffling Strategy = HashPartitioner.\n")
                 new org.apache.spark.HashPartitioner(config.numReducers)
             }
 
-            var finalReducerRDD = recordsRDD.partitionBy(sparkPartitioner)
+            var finalReducerRDD = recordsBytesRDD.partitionBy(sparkPartitioner)
             
             // In industry, DO NOT persist an RDD unless it is strictly consumed by MULTIPLE downstream actions.
             // finalReducerRDD will be used in checkCorrectness, thus we persist it to prevent recomputations of Weave Protocol.
@@ -514,14 +563,16 @@ object NativeSparkJobs {
             val resTuple = NativeSparkJobsFunctions.runReducerJob(
               config.jobType, finalReducerRDD, metrics, config.numReducers, config.docIDColumnIndex, numFields, nGlobalTotal
             )
-            jobResultRDD = resTuple._1
-            finalCollectedData = resTuple._2
+            jobRunRDD = resTuple._1
+            jobResultRDD = resTuple._2
+            finalCollectedData = resTuple._3
             
             // jobResultRDD will be used in checkCorrectness & saveResult, thus we persist it to prevent recomputations of ReducerJob.
             if (config.checkCorrectness || config.saveResult || config.storeInCache) {
-              if (jobResultRDD != null) {
+              if (jobRunRDD != null) {
                 println(s"      [Lazy Evaluation] STORE_IN_CACHE=${config.storeInCache}. Persisting result from Reducer-Side Job 'jobResultRDD' for further use.")
-                jobResultRDD.persist(StorageLevel.MEMORY_AND_DISK_SER)
+                // Persisting what the run computes also serves jobResultRDD, which is derived from it lazily.
+                jobRunRDD.persist(StorageLevel.MEMORY_AND_DISK_SER)
               }
             }
             
@@ -531,7 +582,7 @@ object NativeSparkJobs {
             // ===============================================================================================
             // We force Spark to execute all transformations above (WEAVE Protocol + Reducer Job). 
             println(s"\n      [Lazy Evaluation] Triggering WEAVE Protocol + Reducer Job ...")
-            if (jobResultRDD != null) jobResultRDD.count()
+            if (jobRunRDD != null) jobRunRDD.count()
             
             // <<<<< THE MASTER CLOCK STOPS: End-to-End Execution Finished >>>>>
             val totalWallClock = System.nanoTime() - startTotalTime
@@ -635,6 +686,8 @@ object NativeSparkJobs {
             if(jobResultRDD != null) { jobResultRDD = null }
             if(finalReducerRDD != null) { finalReducerRDD = null }
             if(recordsRDD != null) { recordsRDD = null }
+            if(jobRunRDD != null) { jobRunRDD = null }
+            if(recordsBytesRDD != null) { recordsBytesRDD = null }
             // Destroys the entire SparkContext & BlockManager.
             sc.stop()
             // Spark's Tungsten engine dynamically generates classes. The Thread ContextClassLoader 

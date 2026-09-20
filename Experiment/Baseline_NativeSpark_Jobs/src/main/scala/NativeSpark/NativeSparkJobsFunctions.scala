@@ -19,48 +19,55 @@ object NativeSparkJobsFunctions {
   // ===============================================================================================
   // Dispatcher to execute Reducer Job and return (RDD[Tuple], Array[Tuple])
   // ===============================================================================================
+  // Reason: byte records, as in the other arms; only the field a job reads is decoded.  |  Approved: 2026-09-19
+  //   _1  the RDD the run triggers and times,
+  //   _2  the same result as (key, record), decoded lazily for printing, checking and saving,
+  //   _3  results the driver computed itself (pagerank).
   def runReducerJob(
       jobType: String,
-      finalReducerRDD: RDD[(Int, Array[String])],
+      finalReducerRDD: RDD[(Int, Array[Byte])],
       metrics: NativeSparkMetrics,
       numReducers: Int,
       docIDColumnIndex: Int,
       numFields: Int,
       nGlobalTotal: Int
-  )(implicit sc: SparkContext): (RDD[(Int, Array[String])], Array[(Int, Array[String])]) = {
+  )(implicit sc: SparkContext): (RDD[_], RDD[(Int, Array[String])], Array[(Int, Array[String])]) = {
+    def decoded(rdd: RDD[(Int, Array[Byte])]): RDD[(Int, Array[String])] = rdd.mapValues(FixedLengthText.decode)
+    val noRecords = Array.empty[(Int, Array[String])]
+
     jobType.toLowerCase match {
-    
+
       case "histogram" =>
         val jobResultRDD = runHistogram(finalReducerRDD, metrics)
-        (jobResultRDD, Array.empty[(Int, Array[String])])
-    
+        (jobResultRDD, jobResultRDD, noRecords)
+
       case "globalsort" =>
-        val jobResultRDD = runGlobalSort(finalReducerRDD, metrics, numReducers)
+        val sorted = runGlobalSort(finalReducerRDD, metrics, numReducers)
         // Spark uses RangePartitioner to shuffle in order
-        (jobResultRDD, Array.empty[(Int, Array[String])])
-        
+        (sorted, decoded(sorted), noRecords)
+
       case "median" =>
         // This arm does not pad, so the bound only caps the array it allocates.
         val jobResultRDD = runMedian(finalReducerRDD, metrics, numFields, Int.MaxValue)
-        (jobResultRDD, Array.empty[(Int, Array[String])])
+        (jobResultRDD, jobResultRDD, noRecords)
 
       case "invertedindex" =>
         val jobResultRDD = runInvertedIndex(finalReducerRDD, metrics, docIDColumnIndex, numFields)
-        (jobResultRDD, Array.empty[(Int, Array[String])])
+        (jobResultRDD, jobResultRDD, noRecords)
 
       case "pagerank" =>
         val numIter = sys.props.getOrElse("PR_ITER", "10").toInt
         println(s"[PageRank] Executing $numIter Broadcast-Iterations...")
         val (jobResultRDD, collectedArr) = runPageRankFull(finalReducerRDD, metrics, numIter, numFields, numReducers)
-        (jobResultRDD, collectedArr)
+        (jobResultRDD, jobResultRDD, collectedArr)
 
       case "" | "none" =>
         println(Console.YELLOW + s"Job Type is empty. Skipping Reducer-Side Job!" + Console.RESET)
-        (finalReducerRDD, Array.empty[(Int, Array[String])])
+        (finalReducerRDD, decoded(finalReducerRDD), noRecords)
 
       case _ =>
         println(Console.RED + s"Unknown Job Type: $jobType. Skip Reducer-Side Job!" + Console.RESET)
-        (finalReducerRDD, Array.empty[(Int, Array[String])])
+        (finalReducerRDD, decoded(finalReducerRDD), noRecords)
     }
   }
 
@@ -82,7 +89,7 @@ object NativeSparkJobsFunctions {
   // ===============================================================================================
   // Job: Histogram
   // ===============================================================================================
-  def runHistogram(shuffledRDD: RDD[(Int, Array[String])], metrics: NativeSparkMetrics)(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
+  def runHistogram(shuffledRDD: RDD[(Int, Array[Byte])], metrics: NativeSparkMetrics)(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
     shuffledRDD.mapPartitions { iter =>
       // Start tracking Reducer Job CPU time
       val start = System.nanoTime()
@@ -118,7 +125,7 @@ object NativeSparkJobsFunctions {
   // ===============================================================================================
   // Job: Global Sort
   // ===============================================================================================
-  def runGlobalSort(shuffledRDD: RDD[(Int, Array[String])], metrics: NativeSparkMetrics, numReducers: Int)(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
+  def runGlobalSort(shuffledRDD: RDD[(Int, Array[Byte])], metrics: NativeSparkMetrics, numReducers: Int)(implicit sc: SparkContext): RDD[(Int, Array[Byte])] = {
     shuffledRDD.mapPartitions { iter =>
       // Start tracking Reducer Job CPU time
       val start = System.nanoTime()
@@ -126,7 +133,7 @@ object NativeSparkJobsFunctions {
       // Struct of Arrays (SoA) Initialization:
       // We separate the Integer keys and String arrays into parallel primitive builders.
       var keysBuilder = scala.collection.mutable.ArrayBuilder.make[Int]()
-      var recordsBuilder = scala.collection.mutable.ArrayBuilder.make[Array[String]]()
+      var recordsBuilder = scala.collection.mutable.ArrayBuilder.make[Array[Byte]]()
       
       // Stream through the partition.
       val tIn = System.nanoTime()
@@ -177,7 +184,7 @@ object NativeSparkJobsFunctions {
       
       // Recombine sorted Keys and Records into the expected Tuple format.
       val tOut = System.nanoTime()
-      val resultArr = new Array[(Int, Array[String])](keys.length)
+      val resultArr = new Array[(Int, Array[Byte])](keys.length)
       for (i <- 0 until keys.length) {
           resultArr(i) = (keys(i), records(i))
       }
@@ -210,7 +217,7 @@ object NativeSparkJobsFunctions {
   // record per distinct key it owns. That is the cost floor the oblivious arms are measured against.
   // ===============================================================================================
   def runMedian(
-      shuffledRDD: RDD[(Int, Array[String])],
+      shuffledRDD: RDD[(Int, Array[Byte])],
       metrics: NativeSparkMetrics,
       numFields: Int,
       numUniqueKeys: Int
@@ -221,13 +228,13 @@ object NativeSparkJobsFunctions {
       val start = System.nanoTime()
 
       var n = 0
-      val groups = scala.collection.mutable.HashMap[Int, scala.collection.mutable.ArrayBuffer[Array[String]]]()
+      val groups = scala.collection.mutable.HashMap[Int, scala.collection.mutable.ArrayBuffer[Array[Byte]]]()
       val tIn = System.nanoTime()
       while (iter.hasNext) {
         val record = iter.next()
         n += 1
         if (record._1 != Int.MaxValue)
-          groups.getOrElseUpdate(record._1, scala.collection.mutable.ArrayBuffer.empty[Array[String]]) += record._2
+          groups.getOrElseUpdate(record._1, scala.collection.mutable.ArrayBuffer.empty[Array[Byte]]) += record._2
       }
       metrics.reducerInAcc.add(System.nanoTime() - tIn)
 
@@ -236,8 +243,10 @@ object NativeSparkJobsFunctions {
       val result = new Array[(Int, Array[String])](outLen)
       var w = 0
       for ((key, rows) <- groups if w < outLen) {
-        val sorted = rows.sortBy { r => try r(valueCol).toInt catch { case _: Throwable => 0 } }
-        result(w) = (key, sorted((sorted.length - 1) / 2))
+        // The value column is read out of each record's bytes once, then the rows are ordered by it
+        // (a stable sort, as before), exactly as Weave's byte-record median does.
+        val sorted = rows.map { r => (try FixedLengthText.field(r, valueCol).toInt catch { case _: Throwable => 0 }, r) }.sortBy(_._1)
+        result(w) = (key, FixedLengthText.decode(sorted((sorted.length - 1) / 2)._2))
         w += 1
       }
       groups.clear()
@@ -254,7 +263,7 @@ object NativeSparkJobsFunctions {
   // The FLAT stream of <Word, DocID> pairs, grouped by word: a word's postings form one contiguous
   // run and the master cuts the stream where the word changes. No padding in this arm.
   // ===============================================================================================
-  def runInvertedIndex(shuffledRDD: RDD[(Int, Array[String])], metrics: NativeSparkMetrics, docIDColumnIndex: Int, numFields: Int)(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
+  def runInvertedIndex(shuffledRDD: RDD[(Int, Array[Byte])], metrics: NativeSparkMetrics, docIDColumnIndex: Int, numFields: Int)(implicit sc: SparkContext): RDD[(Int, Array[String])] = {
     shuffledRDD.mapPartitions { iter =>
       val start = System.nanoTime()
 
@@ -265,7 +274,7 @@ object NativeSparkJobsFunctions {
         val record = iter.next()
         n += 1
         if (record._1 != Int.MaxValue) {
-          val docId = if (docIDColumnIndex < record._2.length) record._2(docIDColumnIndex) else "DUMMY"
+          val docId = FixedLengthText.field(record._2, docIDColumnIndex)
           pairs += ((record._1, docId))
         }
       }
@@ -289,7 +298,7 @@ object NativeSparkJobsFunctions {
   // SparkShuffle to build Graph -> Iterative Broadcast of Ranks.
   // ===============================================================================================
   def runPageRankIteration(
-      localGraphRDD: RDD[(Int, Array[String])], 
+      localGraphRDD: RDD[(Int, Array[Byte])], 
       broadcastRanks: Broadcast[scala.collection.mutable.HashMap[Int, Double]],
       metrics: NativeSparkMetrics,
       isFirstIter: Boolean
@@ -311,7 +320,7 @@ object NativeSparkJobsFunctions {
       while(iter.hasNext) {
         val record = iter.next()
         cList += (ranksMap.getOrElse(record._1, 0.0))
-        if (isFirstIter) tList += (record._2(1))
+        if (isFirstIter) tList += FixedLengthText.field(record._2, 1)
       }
       
       // Directly extract the primitive array
@@ -331,7 +340,7 @@ object NativeSparkJobsFunctions {
   // Job: PageRank Full (Driver Management)
   // ===============================================================================================
   def runPageRankFull(
-      shuffledRDD: RDD[(Int, Array[String])], 
+      shuffledRDD: RDD[(Int, Array[Byte])], 
       metrics: NativeSparkMetrics, 
       numIter: Int, 
       numFields: Int, 
@@ -349,7 +358,7 @@ object NativeSparkJobsFunctions {
         while(iter.hasNext) {
             val tuple = iter.next()
             sList += (tuple._1)
-            tList += (tuple._2(1))
+            tList += FixedLengthText.field(tuple._2, 1)
         }
         
         val sources = sList.result()

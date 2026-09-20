@@ -25,98 +25,44 @@ export RE_BUILD="true"
 # Must be under /opt/rya for direct/sgx: the only data path the enclaves mount.
 export INPUT_DIRECTORY="/opt/rya/data/"
 
-# NUM_WORKERS = weavers = reducers = executors (1 core each, 4 per worker node), at most 32.
-# Below 32 the standalone Master does not spread the executors evenly over the nodes;
-# NativeSparkJobsClusters prints where they landed ("[Executors] ... 10.52.x.x x4 | ...").
-# Optional per group: CHECK_CORRECTNESS<g> overrides CHECK_CORRECTNESS (see [Other Configure]).
-# The check collects data to the 96g driver, which limits the sizes it can be enabled for:
-#   shuffle / histogram / globalsort : keys only (2^29 keys = 2 GB)            -> any size
-#   invertedindex                    : every <word, docID> posting (2n of them) -> 2^25 at most
-#   median                           : every input record (~1.4 KB each)        -> 2^24 at most
-
 # Groups run in this order, each in its own driver JVM (in sgx: its own 128G driver enclave, ~7 min).
 # The jobs of one group run one after another in that driver, each with a new SparkContext (new
 # executor enclaves, ~2.5 min) and all in the group's log.txt. A job that aborts ends its group, so the
 # jobs most likely to succeed come first.
-# Run a subset without editing this file:  GROUP_IDS="5 6" ./run_baseline_NativeSpark_Jobs_Clusters_Loops.sh
-GROUP_IDS="${GROUP_IDS:-1 2 3 4 5 6 7 8}"
+# Run a subset without editing this file:  GROUP_IDS="5 6" ./run_Rya_Jobs_Clusters_Loops.sh
+GROUP_IDS="${GROUP_IDS:-1 2 3}"
 
 # A crashed group is retried until it has run MAX_RETRIES times in total.
-export MAX_RETRIES="1"
+export MAX_RETRIES="3"
 
-# ===== Phase 1: NativeSpark shuffle only (REDUCER_JOBS="") =====
 # --- Group 1 Configuration ---
-export INPUT_FILES1="yellow_tripdata_20152026_Rya_Input_2^27.csv"
-export KEY_COLUMN_NAMES1="pulocationid"
-export REDUCER_JOBS1=""
-export NUM_WORKERS1="32"
-export CHECK_CORRECTNESS1="true"
+export INPUT_FILES1="Enron_Exploded_Rya_Input_2^27.csv"
+export KEY_COLUMN_NAMES1="Word"
+export REDUCER_JOBS1=",histogram,globalsort,median,invertedindex"
+export VALUE_COLUMN_INDEX1="1"	    # Only for REDUCER_JOB="median", Enron: 1 -> Message-ID
+export EXECUTORS_PER_NODE1="1 2 4"
 
 # --- Group 2 Configuration ---
-export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^28.csv"
+export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES2="pulocationid"
-export REDUCER_JOBS2=""
-export NUM_WORKERS2="32"
-export CHECK_CORRECTNESS2="true"
+export REDUCER_JOBS2=",histogram,globalsort,median,invertedindex"
+export VALUE_COLUMN_INDEX2="16"	    # Only for REDUCER_JOB="median", NY Taxi: 16 -> total_amount
+export EXECUTORS_PER_NODE2="1 2 4"
 
 # --- Group 3 Configuration ---
-export INPUT_FILES3="yellow_tripdata_20152026_Rya_Input_2^29.csv"
-export KEY_COLUMN_NAMES3="pulocationid"
-export REDUCER_JOBS3=""
-export NUM_WORKERS3="32"
-export CHECK_CORRECTNESS3="false"
+export INPUT_FILES3="pokec-relations_Rya_Input.csv"
+export KEY_COLUMN_NAMES3="source_node"
+export REDUCER_JOBS3="pagerank"
+export VALUE_COLUMN_INDEX3="1"      # [Fallback to prevent NullPointer/Parse errors]
+export EXECUTORS_PER_NODE3="1 2 4"
+# ----------------------------------------------------------------------
 
 
-# ===== Phase 2: reducer-side jobs. One group per dataset and check setting, so its jobs share one driver enclave =====
-# --- Group 4 Configuration ---
-export INPUT_FILES4="yellow_tripdata_20152026_Rya_Input_2^27.csv"
-export KEY_COLUMN_NAMES4="pulocationid"
-export REDUCER_JOBS4="histogram,globalsort"
-export NUM_WORKERS4="32"
-export CHECK_CORRECTNESS4="true"
-
-# --- Group 5 Configuration ---
-export INPUT_FILES5="yellow_tripdata_20152026_Rya_Input_2^28.csv"
-export KEY_COLUMN_NAMES5="pulocationid"
-export REDUCER_JOBS5="histogram,invertedindex,globalsort,median"
-export NUM_WORKERS5="32"
-export CHECK_CORRECTNESS5="false"
-
-# --- Group 6 Configuration ---
-export INPUT_FILES6="yellow_tripdata_20152026_Rya_Input_2^29.csv"
-export KEY_COLUMN_NAMES6="pulocationid"
-export REDUCER_JOBS6="histogram,invertedindex,globalsort,median"
-export NUM_WORKERS6="32"
-export CHECK_CORRECTNESS6="false"
-
-
-# ===== Phase 3: small datasets (PageRank; full correctness checks of median and invertedindex) =====
-# --- Group 7 Configuration ---
-export INPUT_FILES7="pokec-relations_Rya_Input_2^24.csv"
-export KEY_COLUMN_NAMES7="source_node"
-export REDUCER_JOBS7="pagerank"
-export NUM_WORKERS7="32"
-export CHECK_CORRECTNESS7="true"
-
-# --- Group 8 Configuration ---
-export INPUT_FILES8="yellow_tripdata_20152026_Rya_Input_2^24.csv"
-export KEY_COLUMN_NAMES8="pulocationid"
-export REDUCER_JOBS8="median,invertedindex"
-export NUM_WORKERS8="32"
-export CHECK_CORRECTNESS8="true"
-
-# Other real datasets:
-#   INPUT_FILES="Enron_Exploded_Rya_Input_2^26.csv"  KEY_COLUMN_NAMES="Word"
-# --------------------------------------------------------
 
 # ------------ [Configure Reducer-side Job] --------------
 # Specify which column do you want to consider as docID when processing invertedIndex Job.
 # Must be an integer, the index of the column you want.
 export DOC_ID_COLUMN_INDEX="1" # Only for REDUCER_JOB="invertedindex"
-# Specify which column holds the value whose per-key median the "median" job computes.
-# Must be an INTEGER column (0-based index): a value that does not parse counts as 0, and the
-# median correctness check then fails. NY Taxi: 8 (dolocationid); random_*Cols.csv: 1.
-export VALUE_COLUMN_INDEX="8" # Only for REDUCER_JOB="median"
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------
@@ -147,11 +93,6 @@ export SLEEPING_TIME="20000"       # Milliseconds, here "3000" -> 3s
 # --------------------------------------------------------
 
 # ------------------ [Configure Memory] ------------------
-# Heaps are cluster-wide settings in $SPARK_HOME/conf/spark-defaults.conf
-# (Clusters_Setup/01-setup-spark-scala.sh), identical for every arm:
-#   driver   spark.driver.memory   = 96g  (128G driver enclave on the master)
-#   executor spark.executor.memory = 25g  (32G enclave per executor)
-#
 # Spark's default 0.6 / 0.5 assigns 60% of the heap to Spark's own storage/execution pools, leaving
 # only 40% for the algorithm's own arrays (a task materialises its whole partition as Java objects).
 # We can manually assign the max memory for Spark, like 0.1 -> 10%, leaving 90% for the algorithm.
@@ -167,6 +108,8 @@ export MEMORY_MONITOR="false"
 # --------------------------------------------------------
 
 # ------------------- [Next Arm] -------------------------
+# "true": start ../Baseline_Opaque_Jobs_Clusters/run_baseline_Opaque_Jobs_Clusters_Loops.sh when NativeSpark is done.
+export RUN_OPAQUE_AFTER="true"
 # --------------------------------------------------------
 
 
@@ -174,19 +117,34 @@ export MEMORY_MONITOR="false"
 # ===================================================================
 # Start Running Experiment
 # ===================================================================
-source "$(dirname "${BASH_SOURCE[0]}")/cmds_baseline_NativeSpark_Jobs_Clusters.sh"
+source "$(dirname "${BASH_SOURCE[0]}")/cmds_Rya_Jobs_Clusters.sh"
+
+# Restart the Worker daemons of every node with $1 instances and wait until the Master sees all of them.
+set_executors_per_node() {
+    local k=$1 n=$(( $1 * ${#WORKERS[@]} )) state=""
+    all_workers "$SPARK_HOME/sbin/stop-worker.sh > /dev/null; for i in \$(seq $k); do $SPARK_HOME/sbin/spark-daemon.sh start org.apache.spark.deploy.worker.Worker \$i --webui-port \$((8080 + i)) spark://$MASTER_IP:7077 > /dev/null; done" \
+        || die "Restarting the Worker daemons failed."
+    for _ in $(seq 60); do
+        state="$(curl -s "http://$MASTER_IP:8080/json/" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["aliveworkers"], d["cores"])')"
+        [[ "$state" == "$n$n" ]] && { echo "  [✓] $k executor(s) on each of ${#WORKERS[@]} worker nodes: $n Worker daemons alive"; return 0; }
+        sleep 5
+    done
+    die "Expected $n alive Worker daemons with $n cores, the Master reports '$state' (alive, cores)."
+}
+
+DEFAULT_PER_NODE="$(sed -n 's/^export SPARK_WORKER_INSTANCES=//p' "$SPARK_HOME/conf/spark-env.sh")"
+# Ensure the cluster restores original worker counts upon unexpected EXIT/Ctrl+C
+trap 'echo -e "\nRestoring $DEFAULT_PER_NODE executor(s) per node ..."; set_executors_per_node "$DEFAULT_PER_NODE"' EXIT
 
 echo -e "\n===================================================================="
 echo "0. Checking the Cluster, then Copying Input Files of All Groups to All Workers..."
-ALL_WORKERS=""
-for g in $GROUP_IDS; do var_workers="NUM_WORKERS$g"; ALL_WORKERS+="${!var_workers},"; done
-check_cluster "$ALL_WORKERS"
+# Iterate through configured GROUP_IDS to sync every required file exactly once.
 for g in $GROUP_IDS; do
     var_files="INPUT_FILES$g"
     var_keys="KEY_COLUMN_NAMES$g"
     sync_inputs "${!var_files}" "${!var_keys}"
 done
-echo "All Groups and Input Files validated successfully."
+echo "All Input Files validated successfully."
 echo "===================================================================="
 
 echo -e "\n===================================================================="
@@ -199,99 +157,104 @@ echo "2. Preparing Environment: Mode = ${EXEC_MODE^^}..."
 prepare_mode
 echo "===================================================================="
 
-echo -e "\n===================================================================="
-echo "3. Starting NativeSpark Spark Jobs"
-echo "# ------------------ [System Configure] -------------------"
-echo "Input Directory: $INPUT_DIRECTORY"
-echo "Driver: ${DRIVER_CMD[*]} on $MASTER_IP, heap $DRIVER_MEM"
-echo "Executors: RYA_ENCLAVE_MODE=$EXECUTOR_MODE on ${#WORKERS[@]} worker nodes"
-echo "# ------------------- [NativeSpark Configure] ---------------------"
-echo -e "====================================================================\n"
+# Initialize an empty result tracking file
+[[ -f result_plot/result.csv ]] && mv result_plot/result.csv "result_plot/result_before_loops_$(date +%m%d-%H%M).csv"
 
-
-
-DEFAULT_CHECK_CORRECTNESS="$CHECK_CORRECTNESS"
-# Outer Loop: Run multiple times, once for each complete Group configuration
+# [Outer Loop: Iterate over multiple Groups]
 for g in $GROUP_IDS; do
     var_files="INPUT_FILES$g"
     var_keys="KEY_COLUMN_NAMES$g"
     var_jobs="REDUCER_JOBS$g"
-    var_workers="NUM_WORKERS$g"
-
-    # Extract full strings directly (keeping all commas intact for Java-side parsing)
+    var_execs="EXECUTORS_PER_NODE$g"
+    var_validx="VALUE_COLUMN_INDEX$g"
+    
+	# Extract settings indirectly to avoid deep copying redundancies.
     CURRENT_GROUP_FILES="${!var_files}"
     CURRENT_GROUP_KEYS="${!var_keys}"
     CURRENT_GROUP_JOBS="${!var_jobs}"
-    CURRENT_GROUP_WORKERS="${!var_workers}"
-    var_check="CHECK_CORRECTNESS$g"
-    CHECK_CORRECTNESS="${!var_check:-$DEFAULT_CHECK_CORRECTNESS}"
+    CURRENT_GROUP_EXECUTORS="${!var_execs}"
+    export VALUE_COLUMN_INDEX="${!var_validx}"
 
-    echo "===================================================================="
+    echo -e "\n===================================================================="
     echo ">>> Starting Complete Group Run $g"
     echo ">>> Passing Complete Files: $CURRENT_GROUP_FILES"
-    echo ">>> Passing Complete Workers: $CURRENT_GROUP_WORKERS"
     echo ">>> Passing Complete Jobs: ${CURRENT_GROUP_JOBS:-"Shuffle-Only"}"
-    echo ">>> Check Correctness: $CHECK_CORRECTNESS"
+    echo ">>> Current VALUE_COLUMN_INDEX: $VALUE_COLUMN_INDEX"
     echo "===================================================================="
 
-    CURRENT_RETRY=0
-    JOB_SUCCESS=false
-
-    # Retry Loop: Wrap the entire group execution inside the Check Loop guard
-    while [ $CURRENT_RETRY -lt $MAX_RETRIES ]; do
-
-        if [ $CURRENT_RETRY -gt 0 ]; then
-            echo "     [Retry] Attempt $((CURRENT_RETRY + 1)) of $MAX_RETRIES for Group $g..."
-        fi
-
-        # Start the driver with all comma-separated variables untouched
-        run_nativespark "$CURRENT_GROUP_FILES" "$CURRENT_GROUP_KEYS" "$CURRENT_GROUP_JOBS" "$CURRENT_GROUP_WORKERS"
-        EXIT_CODE=$?
-
-        if [ $EXIT_CODE -eq 0 ]; then
-            echo "     [✓] Group $g completed successfully!"
-            JOB_SUCCESS=true
-            break
-        else
-            echo "     [Warning] Group $g crashed with exit code $EXIT_CODE."
-            CURRENT_RETRY=$((CURRENT_RETRY + 1))
-
-            # Write a detailed crash report into result.csv's bottom without dropping metadata
-            TIMESTAMP=$(date +"%Y-%m-%d %H:%M:%S")
-            echo "CRASHED, Group_$g, Retry:$CURRENT_RETRY, ExitCode:$EXIT_CODE, $TIMESTAMP" >> "$PWD/result_plot/result.csv"
-
-            if [ $CURRENT_RETRY -lt $MAX_RETRIES ]; then
-                echo "     Cleaning Spark temporary directories on all nodes and sleeping for 60 seconds to release memory..."
-                clean_spark_local
-                sleep 60
-            fi
-        fi
-    done
-
-    # Non-blocking constraint: Log the failure and continue to the next group instead of halting the entire pipeline
-    if [ "$JOB_SUCCESS" = false ]; then
-        echo "[Error] Group $g failed completely after $MAX_RETRIES attempts. Skipping to the next group..."
-
-        # Log the final failure for this group but DO NOT exit 1
-        echo "FATAL, Group_$g failed to complete after all retries." >> "$PWD/result_plot/result.csv"
-
-        # Clean up temp files before moving to the next group to ensure a clean slate
+    # [Inner Loop: Iterate over Scaling Stages]
+    for k in $CURRENT_GROUP_EXECUTORS; do
+        workers=$(( k * ${#WORKERS[@]} ))
+        
+        echo -e "\n--------------------------------------------------------------------"
+        echo ">>> Scaling Step for Group $g: $workers workers ($k executor(s) per node)"
+        echo "--------------------------------------------------------------------"
+        
+		# Ensure fresh local state before dynamically restructuring the executors.
         clean_spark_local
+        set_executors_per_node "$k"
+        check_cluster "$workers"
+
+        CURRENT_RETRY=0
+        JOB_SUCCESS=false
+
+		# Retry Guard Loop (preserves reliability mechanism from original loops script)
+        while [ $CURRENT_RETRY -lt $MAX_RETRIES ]; do
+            if [ $CURRENT_RETRY -gt 0 ]; then
+                echo "     [Retry] Attempt $((CURRENT_RETRY + 1)) of $MAX_RETRIES for Group $g with $workers workers..."
+            fi
+
+			# Run experiment
+            run_nativespark "$CURRENT_GROUP_FILES" "$CURRENT_GROUP_KEYS" "$CURRENT_GROUP_JOBS" "$workers"
+            EXIT_CODE=$?
+
+            if [ $EXIT_CODE -eq 0 ]; then
+                echo "     [✓] Group $g with $workers workers completed successfully!"
+                JOB_SUCCESS=true
+                break
+            else
+                echo "     [Warning] Group $g ($workers workers) crashed with exit code $EXIT_CODE."
+                CURRENT_RETRY=$((CURRENT_RETRY + 1))
+
+                TIMESTAMP=$(date +"%Y-%m-%d %H:%M:%S")
+                echo "CRASHED, Group_$g, Workers:$workers, Retry:$CURRENT_RETRY, ExitCode:$EXIT_CODE, $TIMESTAMP" >> "$PWD/result_plot/result.csv"
+
+                if [ $CURRENT_RETRY -lt $MAX_RETRIES ]; then
+                    echo "     Cleaning Spark temporary directories and sleeping for 60s..."
+                    clean_spark_local
+                    sleep 60
+                fi
+            fi
+        done
+
+        if [ "$JOB_SUCCESS" = false ]; then
+            echo "[Error] Group $g failed completely at scale step $workers. Skipping to the next step..."
+            echo "FATAL, Group_$g, Workers:$workers failed to complete after all retries." >> "$PWD/result_plot/result.csv"
+            clean_spark_local
+            sleep 10
+        fi
+        
+		# Post-scaling step pause to ensure safe enclave lifecycle shutdown.
         sleep 10
-
-        # Continue to the next iteration of the group loop
-        continue
-    fi
-
-    # Post-group pause: let the previous executors (and their enclaves) exit
-    sleep 10
+    done
 done
 
-echo "===================================================================="
-echo "All Experiment Groups execution finished. Check result.csv for status."
+echo -e "\n===================================================================="
+echo "All Experiment Groups and Scaling execution finished."
+echo "Check result_plot/result.csv for output status."
 echo "===================================================================="
 
 
 echo -e "\n===================================================================="
 echo ">>> NativeSpark Jobs Complete."
 echo "===================================================================="
+
+if [ "$RUN_OPAQUE_AFTER" == "true" ]; then
+    echo ">>> Transitioning to Phase 4: Opaque Jobs..."
+	# Change directory to where Opaque is located
+    cd ../Baseline_Opaque_Jobs_Clusters || { echo "[Fatal Error] Directory ../Baseline_Opaque_Jobs_Clusters not found!"; exit 1; }
+	
+	# Execute the next script
+    chmod u+x run_baseline_Opaque_Jobs_Clusters_Loops.sh
+    ./run_baseline_Opaque_Jobs_Clusters_Loops.sh
+fi

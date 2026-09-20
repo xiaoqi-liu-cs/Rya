@@ -11,7 +11,7 @@ object OALLOC {
   // ======================================================================================================
   def runOALLOC(
       // Replaced `inKeys` and `inRecords` with a direct Iterator to avoid Memory Bloat
-      // (key, FixedLengthRecord bytes): the weaver never holds a record as Array[String]
+      // (key, FixedLengthText bytes): the weaver never holds a record as Array[String]
       iter: Iterator[(Int, Array[Byte])],
       localHistogram: Array[Int],
       globalHistogram: Array[Int],
@@ -63,10 +63,6 @@ object OALLOC {
     }
     if (dbgIn != null) dbgIn.add(System.nanoTime() - tDbgIn)
 
-    // Use shared dummy for massive memory reduction
-    // One dummy, already in its wire form: key Int.MaxValue and numFields x "DUMMY", exactly the bytes
-    // the weaver used to encode for every dummy slot on output, so the wire content is unchanged.
-    val sharedDummyRecord = FixedLengthRecord.encode(Int.MaxValue, Array.fill(numFields)("DUMMY"), recordBytes)
     // `i` is exactly `my_n` after the Iterator loop
     var writeIdx = i
     for (j <- 0 until numReducers) {
@@ -74,7 +70,7 @@ object OALLOC {
         for (_ <- 0 until gen_dummies(j)) {
             // Pack Dummy items: Key in high 32 bits, isDummy (1L) in bit 31
             L_w_meta(writeIdx) = (dKey << 32) | (1L << 31)
-            L_w_records(writeIdx) = sharedDummyRecord
+            L_w_records(writeIdx) = FixedLengthText.filler(numFields, recordBytes)
             writeIdx += 1
         }
     }

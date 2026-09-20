@@ -32,9 +32,9 @@ object NonObliviousJobsFunctions {
     // Every job returns (as in Rya's JobsFunctions)
     //   _1  the RDD the run triggers and times,
     //   _2  the same result as (key, record), for printing, checking and saving; decoded lazily where
-    //       _1 still holds FixedLengthRecord bytes, so only the untimed steps build Array[String]s,
+    //       _1 still holds FixedLengthText bytes, so only the untimed steps build Array[String]s,
     //   _3  results the driver computed itself.
-    def decoded(rdd: RDD[(Int, Array[Byte])]): RDD[(Int, Array[String])] = rdd.mapValues(FixedLengthRecord.record)
+    def decoded(rdd: RDD[(Int, Array[Byte])]): RDD[(Int, Array[String])] = rdd.mapValues(FixedLengthText.decode)
     jobType.toLowerCase match {
     
       case "histogram" =>
@@ -197,7 +197,7 @@ object NonObliviousJobsFunctions {
       // Struct of Arrays (SoA) Initialization:
       // We separate the Integer keys and String arrays into parallel primitive builders.
       var keysBuilder = scala.collection.mutable.ArrayBuilder.make[Int]()
-      // The records stay FixedLengthRecord bytes: the sort moves references and never reads a record.
+      // The records stay FixedLengthText bytes: the sort moves references and never reads a record.
       var recordsBuilder = scala.collection.mutable.ArrayBuilder.make[Array[Byte]]()
       // Dummies are temporarily segregated
       // In Weave, memory access patterns inside the executor are considered safe. 
@@ -320,8 +320,8 @@ object NonObliviousJobsFunctions {
       var w = 0
       for ((key, rows) <- groups if w < outLen) {
         // The value column is read out of each record's bytes once, then the rows are ordered by it.
-        val sorted = rows.map { r => (try FixedLengthRecord.field(r, valueCol).toInt catch { case _: Throwable => 0 }, r) }.sortBy(_._1)
-        result(w) = (key, FixedLengthRecord.record(sorted((sorted.length - 1) / 2)._2))
+        val sorted = rows.map { r => (try FixedLengthText.field(r, valueCol).toInt catch { case _: Throwable => 0 }, r) }.sortBy(_._1)
+        result(w) = (key, FixedLengthText.decode(sorted((sorted.length - 1) / 2)._2))
         w += 1
       }
       groups.clear()
@@ -354,7 +354,7 @@ object NonObliviousJobsFunctions {
         val record = iter.next()
         n += 1
         if (record._1 != Int.MaxValue) {
-          val docId = FixedLengthRecord.field(record._2, docIDColumnIndex)
+          val docId = FixedLengthText.field(record._2, docIDColumnIndex)
           pairs += ((record._1, docId))
         }
       }
@@ -399,7 +399,7 @@ object NonObliviousJobsFunctions {
         val record = iter.next()
         if (record._1 != Int.MaxValue) { // Real
           cList += (ranksMap.getOrElse(record._1, 0.0))
-          if (isFirstIter) tList += FixedLengthRecord.field(record._2, 1)
+          if (isFirstIter) tList += FixedLengthText.field(record._2, 1)
         } else { // Dummy filler for Volume Pattern Protection
           cList += (0.0)
           if (isFirstIter) tList += ("DUMMY")
@@ -444,7 +444,7 @@ object NonObliviousJobsFunctions {
         while(iter.hasNext) {
             val tuple = iter.next()
             sList += (tuple._1)
-            tList += FixedLengthRecord.field(tuple._2, 1)
+            tList += FixedLengthText.field(tuple._2, 1)
         }
         
         val sources = sList.result()

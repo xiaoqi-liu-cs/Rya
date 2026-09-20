@@ -157,8 +157,8 @@ object OpaqueJobsClusters {
       .set("spark.ui.enabled", "false") // Prevent Spark Web UI from leaking massive DAG history in memory
       .set("spark.network.timeout", "1200s") // Prevent Netty Shuffle Fetch Deadlocks during heavy GC
       .set("spark.executor.heartbeatInterval", "100s") // Prevent executor silent drops
-      // Enable high-performance Kryo serialization
-      .set("spark.serializer", "org.apache.spark.serializer.KryoSerializer")
+      // Disable High-performance Kryo serialization (Cause it will slowdown our performance a lot in our case).
+      .set("spark.serializer", "org.apache.spark.serializer.JavaSerializer")
       // spark.kryoserializer.buffer.max and maxResultSize to prevent Buffer Overflow on huge datasets
       .set("spark.kryoserializer.buffer.max", "2047m")
       .set("spark.driver.maxResultSize", "0")
@@ -182,7 +182,6 @@ object OpaqueJobsClusters {
       // repeated measurements stop being comparable. A site-wide spark-defaults.conf on a real cluster often overrides them.
       .set("spark.speculation", "false")
       .set("spark.dynamicAllocation.enabled", "false")
-      .registerKryoClasses(Array(classOf[Array[Int]], classOf[Array[Array[Byte]]], classOf[Array[(Int, Int)]]))
       
 
     // Apply strict Direct RPC parameters ONLY for ITERATIVE algorithms (PAGERANK) to 

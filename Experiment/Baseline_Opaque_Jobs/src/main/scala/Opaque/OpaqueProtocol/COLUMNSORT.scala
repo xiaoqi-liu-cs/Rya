@@ -224,7 +224,6 @@ object COLUMNSORT {
       // layout.realCountOf(col), a public function of N and r.
       val meta = new Array[Long](r)
       val recs = new Array[Array[Byte]](r)
-      val dummyRec = FixedLengthText.filler(numFields, recordWidth)
       var i = 0
       while (iter.hasNext) {
         val (key, rec) = iter.next()._2
@@ -234,7 +233,7 @@ object COLUMNSORT {
       }
       while (i < r) {
         meta(i) = (DUMMY_KEY.toLong << 32) | i.toLong
-        recs(i) = dummyRec
+        recs(i) = FixedLengthText.filler(numFields, recordWidth)
         i += 1
       }
       inNanos.add(System.nanoTime() - t0)
@@ -398,15 +397,14 @@ object COLUMNSORT {
       val t0 = System.nanoTime()
       val meta = new Array[Long](r)
       val recs = new Array[Array[Byte]](r)
-      val fillerRec = FixedLengthText.filler(numFields, recordWidth)
       // Pre-fill the two filler blocks. Both are at fixed, public positions: the top h slots of
       // column 0 become -inf and the bottom h slots of column s become +inf.
       var i = 0
       while (i < r) {
         val isNegInf = (col == 0) && (i < h)
         val isPosInf = (col == s) && (i >= h)
-        if (isNegInf) { meta(i) = (NEG_INF_KEY.toLong << 32) | i.toLong; recs(i) = fillerRec }
-        else if (isPosInf) { meta(i) = (DUMMY_KEY.toLong << 32) | i.toLong; recs(i) = fillerRec }
+        if (isNegInf) { meta(i) = (NEG_INF_KEY.toLong << 32) | i.toLong; recs(i) = FixedLengthText.filler(numFields, recordWidth) }
+        else if (isPosInf) { meta(i) = (DUMMY_KEY.toLong << 32) | i.toLong; recs(i) = FixedLengthText.filler(numFields, recordWidth) }
         i += 1
       }
       // The arrival region is therefore a function of `col` alone: [h, r) for column 0, [0, h) for
