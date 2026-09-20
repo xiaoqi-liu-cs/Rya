@@ -187,12 +187,12 @@ for g in $GROUP_IDS; do
     echo ">>> Current VALUE_COLUMN_INDEX: $VALUE_COLUMN_INDEX"
     echo "===================================================================="
 
-    # [Inner Loop: Iterate over Scaling Stages]
+    # [Inner Loop: Iterate over Loops Stages]
     for k in $CURRENT_GROUP_EXECUTORS; do
         workers=$(( k * ${#WORKERS[@]} ))
         
         echo -e "\n--------------------------------------------------------------------"
-        echo ">>> Scaling Step for Group $g: $workers workers ($k executor(s) per node)"
+        echo ">>> Loops Step for Group $g: $workers workers ($k executor(s) per node)"
         echo "--------------------------------------------------------------------"
         
 		# Ensure fresh local state before dynamically restructuring the executors.
@@ -239,13 +239,13 @@ for g in $GROUP_IDS; do
             sleep 10
         fi
         
-		# Post-scaling step pause to ensure safe enclave lifecycle shutdown.
+		# Post-Loops step pause to ensure safe enclave lifecycle shutdown.
         sleep 10
     done
 done
 
 echo -e "\n===================================================================="
-echo "All Experiment Groups and Scaling execution finished."
+echo "All Experiment Groups and Loops execution finished."
 echo "Check result_plot/result.csv for output status."
 echo "===================================================================="
 
