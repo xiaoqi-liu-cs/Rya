@@ -212,6 +212,7 @@ for g in $GROUP_IDS; do
             echo "CRASHED, Group_$g, Retry:$CURRENT_RETRY, ExitCode:$EXIT_CODE, $TIMESTAMP" >> "$PWD/result_plot/result.csv"
 
             if [ $CURRENT_RETRY -lt $MAX_RETRIES ]; then
+                recover_cluster "$CURRENT_GROUP_WORKERS"
                 echo "     Cleaning Spark temporary directories and sleeping for 60s to release OS cache pressure..."
                 clean_spark_local
                 sleep 60

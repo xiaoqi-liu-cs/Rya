@@ -42,50 +42,49 @@ export REDUCER_JOBS1=""
 export OPAQUE_LOCAL_SORT1="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export NUM_WORKERS1="32"
 
-# --- Group 2 Configuration ---
-export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^20.csv,yellow_tripdata_20152026_Rya_Input_2^21.csv,yellow_tripdata_20152026_Rya_Input_2^22.csv,yellow_tripdata_20152026_Rya_Input_2^23.csv,yellow_tripdata_20152026_Rya_Input_2^24.csv,yellow_tripdata_20152026_Rya_Input_2^25.csv,yellow_tripdata_20152026_Rya_Input_2^26.csv,yellow_tripdata_20152026_Rya_Input_2^27.csv,yellow_tripdata_20152026_Rya_Input_2^28.csv"
-export KEY_COLUMN_NAMES2="pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid"
+# --- Group 2 Configuration (same data as Group 1, OsortWhole) ---
+export INPUT_FILES2="Enron_Exploded_Rya_Input_2^20.csv,Enron_Exploded_Rya_Input_2^21.csv,Enron_Exploded_Rya_Input_2^22.csv,Enron_Exploded_Rya_Input_2^23.csv,Enron_Exploded_Rya_Input_2^24.csv,Enron_Exploded_Rya_Input_2^25.csv,Enron_Exploded_Rya_Input_2^26.csv,Enron_Exploded_Rya_Input_2^27.csv"
+export KEY_COLUMN_NAMES2="Word,Word,Word,Word,Word,Word,Word,Word"
 export REDUCER_JOBS2=""
-export OPAQUE_LOCAL_SORT2="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
+export OPAQUE_LOCAL_SORT2="OsortWhole"       # Oblivious without OM.
 export NUM_WORKERS2="32"
 
 # --- Group 3 Configuration ---
-export INPUT_FILES3="yellow_tripdata_20152026_Rya_Input_2^29.csv"
-export KEY_COLUMN_NAMES3="pulocationid"
+export INPUT_FILES3="yellow_tripdata_20152026_Rya_Input_2^20.csv,yellow_tripdata_20152026_Rya_Input_2^21.csv,yellow_tripdata_20152026_Rya_Input_2^22.csv,yellow_tripdata_20152026_Rya_Input_2^23.csv,yellow_tripdata_20152026_Rya_Input_2^24.csv,yellow_tripdata_20152026_Rya_Input_2^25.csv,yellow_tripdata_20152026_Rya_Input_2^26.csv,yellow_tripdata_20152026_Rya_Input_2^27.csv,yellow_tripdata_20152026_Rya_Input_2^28.csv"
+export KEY_COLUMN_NAMES3="pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid"
 export REDUCER_JOBS3=""
 export OPAQUE_LOCAL_SORT3="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export NUM_WORKERS3="32"
 
-# --- Group 4 Configuration ---
-export INPUT_FILES4="yellow_tripdata_20112026_Rya_Input_2^30.csv"
-export KEY_COLUMN_NAMES4="pulocationid"
+# --- Group 4 Configuration (same data as Group 3, OsortWhole) ---
+export INPUT_FILES4="yellow_tripdata_20152026_Rya_Input_2^20.csv,yellow_tripdata_20152026_Rya_Input_2^21.csv,yellow_tripdata_20152026_Rya_Input_2^22.csv,yellow_tripdata_20152026_Rya_Input_2^23.csv,yellow_tripdata_20152026_Rya_Input_2^24.csv,yellow_tripdata_20152026_Rya_Input_2^25.csv,yellow_tripdata_20152026_Rya_Input_2^26.csv,yellow_tripdata_20152026_Rya_Input_2^27.csv,yellow_tripdata_20152026_Rya_Input_2^28.csv"
+export KEY_COLUMN_NAMES4="pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid"
 export REDUCER_JOBS4=""
-export OPAQUE_LOCAL_SORT4="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
+export OPAQUE_LOCAL_SORT4="OsortWhole"       # Oblivious without OM.
 export NUM_WORKERS4="32"
 
-
-# --- Group 5 Configuration (same data as Group 1, OsortWhole) ---
-export INPUT_FILES5="Enron_Exploded_Rya_Input_2^20.csv,Enron_Exploded_Rya_Input_2^21.csv,Enron_Exploded_Rya_Input_2^22.csv,Enron_Exploded_Rya_Input_2^23.csv,Enron_Exploded_Rya_Input_2^24.csv,Enron_Exploded_Rya_Input_2^25.csv,Enron_Exploded_Rya_Input_2^26.csv,Enron_Exploded_Rya_Input_2^27.csv"
-export KEY_COLUMN_NAMES5="Word,Word,Word,Word,Word,Word,Word,Word"
+# --- Group 5 Configuration ---
+export INPUT_FILES5="yellow_tripdata_20152026_Rya_Input_2^29.csv"
+export KEY_COLUMN_NAMES5="pulocationid"
 export REDUCER_JOBS5=""
-export OPAQUE_LOCAL_SORT5="OsortWhole"       # Oblivious without OM.
+export OPAQUE_LOCAL_SORT5="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export NUM_WORKERS5="32"
 
-# --- Group 6 Configuration (same data as Group 2, OsortWhole) ---
-export INPUT_FILES6="yellow_tripdata_20152026_Rya_Input_2^20.csv,yellow_tripdata_20152026_Rya_Input_2^21.csv,yellow_tripdata_20152026_Rya_Input_2^22.csv,yellow_tripdata_20152026_Rya_Input_2^23.csv,yellow_tripdata_20152026_Rya_Input_2^24.csv,yellow_tripdata_20152026_Rya_Input_2^25.csv,yellow_tripdata_20152026_Rya_Input_2^26.csv,yellow_tripdata_20152026_Rya_Input_2^27.csv,yellow_tripdata_20152026_Rya_Input_2^28.csv"
-export KEY_COLUMN_NAMES6="pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid,pulocationid"
+# --- Group 6 Configuration (same data as Group 5, OsortWhole) ---
+export INPUT_FILES6="yellow_tripdata_20152026_Rya_Input_2^29.csv"
+export KEY_COLUMN_NAMES6="pulocationid"
 export REDUCER_JOBS6=""
 export OPAQUE_LOCAL_SORT6="OsortWhole"       # Oblivious without OM.
 export NUM_WORKERS6="32"
 
-# --- Group 7 Configuration (same data as Group 3, OsortWhole) ---
-export INPUT_FILES7="yellow_tripdata_20152026_Rya_Input_2^29.csv"
+# --- Group 7 Configuration ---
+export INPUT_FILES7="yellow_tripdata_20112026_Rya_Input_2^30.csv"
 export KEY_COLUMN_NAMES7="pulocationid"
 export REDUCER_JOBS7=""
-export OPAQUE_LOCAL_SORT7="OsortWhole"       # Oblivious without OM.
+export OPAQUE_LOCAL_SORT7="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export NUM_WORKERS7="32"
 
-# --- Group 8 Configuration (same data as Group 4, OsortWhole) ---
+# --- Group 8 Configuration (same data as Group 7, OsortWhole) ---
 export INPUT_FILES8="yellow_tripdata_20112026_Rya_Input_2^30.csv"
 export KEY_COLUMN_NAMES8="pulocationid"
 export REDUCER_JOBS8=""
@@ -259,6 +258,7 @@ for g in $GROUP_IDS; do
             echo "CRASHED, Group_$g, Retry:$CURRENT_RETRY, ExitCode:$EXIT_CODE, $TIMESTAMP" >> "$PWD/result_plot/result.csv"
 
             if [ $CURRENT_RETRY -lt $MAX_RETRIES ]; then
+                recover_cluster "$CURRENT_GROUP_WORKERS"
                 echo "     Cleaning Spark temporary directories and sleeping for 60s to release OS cache pressure..."
                 clean_spark_local
                 sleep 60

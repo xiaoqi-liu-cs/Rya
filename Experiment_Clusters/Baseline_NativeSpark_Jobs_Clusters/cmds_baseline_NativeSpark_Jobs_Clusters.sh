@@ -308,3 +308,45 @@ clean_spark_local() {
     rm -rf /var/tmp/spark-local/*
     all_workers "rm -rf /var/tmp/spark-local/*"
 }
+
+# -----------------------------------------------------------------------------
+# Bring the cluster back after a crashed attempt.
+# $1 = the group's NUM_WORKERS, "32" or "8,16,32"; the largest value is what has to come back.
+# -----------------------------------------------------------------------------
+recover_cluster() {
+    local want i state alive cores free
+    want="$(tr ', ' '\n\n' <<< "${1:-0}" | grep -v '^$' | sort -n | tail -1)"
+    [[ -n "$want" ]] || want=0
+
+    # The driver's command line contains org.apache.spark.deploy.SparkSubmit in every mode: native
+    # runs it as `java ... SparkSubmit ...`, direct and sgx as `gramine-* rya-driver ... SparkSubmit`.
+    # The Master and Worker daemons are deploy.master.Master / deploy.worker.Worker, so they do not
+    # match and are left to stop-all.sh below.
+    echo "     [Recover] Killing the leftover driver and executors ..."
+    pkill -9 -f '[S]parkSubmit' || true
+    all_workers "pkill -9 -f '[C]oarseGrainedExecutorBackend'" || true
+    sleep 5
+
+    echo "     [Recover] Restarting the cluster so the Master forgets the dead executors ..."
+    "$SPARK_HOME/sbin/stop-all.sh"  > /dev/null 2>&1
+    sleep 5
+    "$SPARK_HOME/sbin/start-all.sh" > /dev/null 2>&1
+
+    # Poll rather than sleep a fixed amount: the daemons are back in a few seconds on a good day and
+    # in half a minute on a bad one, and one fixed wait is wrong in both directions.
+    for i in $(seq 30); do
+        sleep 5
+        state="$(curl -s "http://$MASTER_IP:8080/json/" \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["aliveworkers"], d["cores"], d["cores"]-d["coresused"])' 2>/dev/null)"
+        [[ -z "$state" ]] && continue
+        read -r alive cores free <<< "$state"
+        (( free >= want )) && break
+    done
+
+    echo "     [Recover] alive workers: ${alive:-?}  cores: ${cores:-?}  free: ${free:-?}  (need $want)"
+    grep -h "authentication" "$SPARK_HOME"/logs/*Master*.out 2>/dev/null | tail -1
+    if [[ -z "$free" ]] || (( free < want )); then
+        echo "     [Recover] [!] The cluster did not come back with $want free cores. The next attempt"
+        echo "     [Recover]     will probably fail too - check the Worker logs on the nodes."
+    fi
+}

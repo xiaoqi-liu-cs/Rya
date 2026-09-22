@@ -79,9 +79,15 @@ cd $EC/Rya_Jobs_Clusters
         同一文件 shuffle-only 的 TOTAL WALL CLOCK：native 31 s，direct 47 s，sgx 138 s
 
         中途要停：
-        pkill -f '[r]un_Rya_Jobs_Clusters'							# 先停脚本，避免它继续下一组
-        pkill -9 -f '[S]parkSubmit'								# master 上的 driver
-        on_workers "pkill -9 -f '[C]oarseGrainedExecutorBackend'"		# worker 上残留的 executor
+pkill -f '[r]un_Rya_Jobs_Clusters'							# 先停脚本，避免它继续下一组
+pkill -9 -f '[S]parkSubmit'								# master 上的 driver
+on_workers "pkill -9 -f '[C]oarseGrainedExecutorBackend'"		# worker 上残留的 executor
+
+	有些worker nodes可能会在运行过程间自动升级JDK，从而使sgx签名不一致，导致运行失败。锁住 openjdk，别再让它偷偷升级：
+for h in $(cat ~/Rya/Experiment_Clusters/Clusters_Setup/{master,workers}.txt); do ssh $h 'sudo apt-mark hold openjdk-17-jre-headless openjdk-17-jdk-headless openjdk-17-jdk openjdk-17-jre'; done
+
+	如果sgx中途停了：
+pgrep -af 'gramine/sgx/loader'							# 检查有没有僵尸进程
 
 
 ===============================================================================
@@ -124,10 +130,10 @@ du -sb /opt/rya/data; on_workers "du -sb /opt/rya/data"                # 9 台�
 ===============================================================================
 
 
-五、扩展性测试：每台节点 1 / 2 / 4 个 executor（8 / 16 / 32 workers）
+五、Rya-Experiments
 
 cd $EC/Rya_Jobs_Clusters
-nohup setsid ./run_Rya_Jobs_Clusters_Scaling.sh > logs/scaling.out 2>&1 < /dev/null &
+./run_Rya_Jobs_Clusters_Loops.sh
 
         脚本每一步先把每台节点的 Worker 进程重启成 1 / 2 / 4 个，再用对应的 NUM_WORKERS 跑一个 driver；
         全部跑完（出错或 Ctrl-C 也一样）会恢复成 spark-env.sh 里的 SPARK_WORKER_INSTANCES。

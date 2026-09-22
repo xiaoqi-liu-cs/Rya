@@ -42,35 +42,35 @@ export REDUCER_JOBS1=",histogram,globalsort"
 export OPAQUE_LOCAL_SORT1="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export NUM_WORKERS1="8,16,32"
 
-# --- Group 2 Configuration ---
-export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^27.csv"
-export KEY_COLUMN_NAMES2="pulocationid"
+# --- Group 2 Configuration (same data as Group 1, OsortWhole) ---
+export INPUT_FILES2="Enron_Exploded_Rya_Input_2^27.csv"
+export KEY_COLUMN_NAMES2="Word"
 export REDUCER_JOBS2=",histogram,globalsort"
-export OPAQUE_LOCAL_SORT2="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
+export OPAQUE_LOCAL_SORT2="OsortWhole"       # Oblivious without OM.
 export NUM_WORKERS2="8,16,32"
 
 # --- Group 3 Configuration ---
-export INPUT_FILES3="pokec-relations_Rya_Input.csv"
-export KEY_COLUMN_NAMES3="source_node"
-export REDUCER_JOBS3="pagerank"
+export INPUT_FILES3="yellow_tripdata_20152026_Rya_Input_2^27.csv"
+export KEY_COLUMN_NAMES3="pulocationid"
+export REDUCER_JOBS3=",histogram,globalsort"
 export OPAQUE_LOCAL_SORT3="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export NUM_WORKERS3="8,16,32"
 
-# --- Group 4 Configuration (same data as Group 1, OsortWhole) ---
-export INPUT_FILES4="Enron_Exploded_Rya_Input_2^27.csv"
-export KEY_COLUMN_NAMES4="Word"
+# --- Group 4 Configuration (same data as Group 3, OsortWhole) ---
+export INPUT_FILES4="yellow_tripdata_20152026_Rya_Input_2^27.csv"
+export KEY_COLUMN_NAMES4="pulocationid"
 export REDUCER_JOBS4=",histogram,globalsort"
 export OPAQUE_LOCAL_SORT4="OsortWhole"       # Oblivious without OM.
 export NUM_WORKERS4="8,16,32"
 
-# --- Group 5 Configuration (same data as Group 2, OsortWhole) ---
-export INPUT_FILES5="yellow_tripdata_20152026_Rya_Input_2^27.csv"
-export KEY_COLUMN_NAMES5="pulocationid"
-export REDUCER_JOBS5=",histogram,globalsort"
-export OPAQUE_LOCAL_SORT5="OsortWhole"       # Oblivious without OM.
+# --- Group 5 Configuration ---
+export INPUT_FILES5="pokec-relations_Rya_Input.csv"
+export KEY_COLUMN_NAMES5="source_node"
+export REDUCER_JOBS5="pagerank"
+export OPAQUE_LOCAL_SORT5="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export NUM_WORKERS5="8,16,32"
 
-# --- Group 6 Configuration (same data as Group 3, OsortWhole) ---
+# --- Group 6 Configuration (same data as Group 5, OsortWhole) ---
 export INPUT_FILES6="pokec-relations_Rya_Input.csv"
 export KEY_COLUMN_NAMES6="source_node"
 export REDUCER_JOBS6="pagerank"
@@ -211,11 +211,7 @@ for g in $GROUP_IDS; do
     echo ">>> Starting Complete Group Run $g"
     echo ">>> Passing Complete Files: $CURRENT_GROUP_FILES"
     echo ">>> Passing Complete Jobs: ${CURRENT_GROUP_JOBS:-"Shuffle-Only"}"
-    # ============== 👇👇👇 Modify START 👇👇👇 ==============
-    # Reason: VALUE_COLUMN_INDEX is no longer set in this script - Opaque runs no median - so the
-    #         echo printed an empty value.  |  Approved: 2026-09-20
     echo ">>> Current OPAQUE_LOCAL_SORT: $OPAQUE_LOCAL_SORT"
-    # ============== 👆👆👆  Modify END  👆👆👆 ==============
     echo ">>> Workers: $CURRENT_GROUP_WORKERS"
     echo "===================================================================="
 
@@ -248,6 +244,12 @@ for g in $GROUP_IDS; do
             echo "CRASHED, Group_$g, Retry:$CURRENT_RETRY, ExitCode:$EXIT_CODE, $TIMESTAMP" >> "$PWD/result_plot/result.csv"
 
             if [ $CURRENT_RETRY -lt $MAX_RETRIES ]; then
+                # ============== 👇👇👇 Modify START 👇👇👇 ==============
+                # Reason: the retry used to reuse whatever survived the crash, so a run that lost
+                #         Worker daemons or left executors holding cores crashed again for the same
+                #         reason. Recover the cluster first, then clean and pause.  |  Approved: 2026-09-22
+                recover_cluster "$CURRENT_GROUP_WORKERS"
+                # ============== 👆👆👆  Modify END  👆👆👆 ==============
                 echo "     Cleaning Spark temporary directories and sleeping for 60s to release OS cache pressure..."
                 clean_spark_local
                 sleep 60
