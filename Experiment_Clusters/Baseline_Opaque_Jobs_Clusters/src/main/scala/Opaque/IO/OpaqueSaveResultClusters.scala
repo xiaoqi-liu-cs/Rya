@@ -62,10 +62,10 @@ object OpaqueSaveResultClusters {
     config.jobType.toLowerCase match {
       // Opaque's HistogramCount comes out of the distributed OAGG operator, so its result is an
       // RDD of (key, count) rows padded with dummies, not a driver-side array as in Rya.
-      // Master-side assembly from the reducers' RDD, the same flow as saveMedian.
+      // Master-side assembly from the reducers' RDD, the same flow as saveGlobalMedian.
       case "histogram" => saveHistogram(OpaqueJobsFunctions.mergeHistogram(jobResultRDD.filter(_._1 != Int.MaxValue).collect()))
       case "globalsort" | "" | "none" => saveRecords(jobResultRDD, originalHeader, numFields)
-      case "median" => saveMedian(finalCollectedData, originalHeader)
+      case "globalmedian" => saveGlobalMedian(finalCollectedData, originalHeader)
       case "invertedindex" => saveInvertedIndex(jobResultRDD, numFields)
       case "pagerank" => savePageRank(jobResultRDD, numFields)
       case _ => println(Console.YELLOW + s"      [!] No save method implemented for ${config.jobType}." + Console.RESET)
@@ -152,11 +152,11 @@ object OpaqueSaveResultClusters {
   }
   
   // ===============================================================================================
-  // Save Median, writing to single Master file
+  // Save Global Median, writing to single Master file
   // ===============================================================================================
-  private def saveMedian(data: Array[(Int, Array[String])], header: Array[String]): Unit = {
+  private def saveGlobalMedian(data: Array[(Int, Array[String])], header: Array[String]): Unit = {
     if (data.nonEmpty) {
-      val outputFile = new File("./Reducer_Results/median.csv")
+      val outputFile = new File("./Reducer_Results/median_global.csv")
       val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
       bw.write(DataLoader.formatCsvRow(header) + "\n")
       bw.write(DataLoader.formatCsvRow(data(0)._2) + "\n")

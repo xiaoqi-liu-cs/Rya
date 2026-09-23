@@ -32,25 +32,32 @@ ifeq ($(SGX),1)
 all: nativespark-driver.manifest.sgx
 endif
 
-nativespark-driver.manifest: $(TEMPLATE) Makefile
-	gramine-manifest \
-		-Dlog_level=error \
-		-Djava_home=$(JAVA_HOME) \
-		-Dspark_home=$(SPARK_HOME) \
-		-Drya_root=$(RYA_ROOT) \
-		-Dworker_dir=$(SPARK_HOME)/work \
-		-Dscript_dir=$(CURDIR) \
-		-Dstart_dir=$(CURDIR) \
-		-Dspark_local_ip=$(LOCAL_IP) \
-		-Darch_libdir=/lib/x86_64-linux-gnu \
-		-Denclave_size=$(ENCLAVE_SIZE) \
-		-Dmax_threads=$(MAX_THREADS) \
-		$< $@
+# $(JAVA_HOME)/bin/java is a prerequisite on purpose. The manifest lists the JVM as a
+# TRUSTED file, by hash: an unattended openjdk security upgrade (17.0.20+8 -> 17.0.20.1+1 on
+# 2026-09-23) replaces the binary and the signed manifest no longer matches it, so the driver
+# dies before Spark starts with
+#     [P1:T1:] error: libos_init() failed in init_exec_handle: Operation not permitted (EPERM)
+# Without this prerequisite make sees only the template and this Makefile, finds both
+# unchanged, and happily reuses the stale signature.
+nativespark-driver.manifest: $(TEMPLATE) Makefile $(JAVA_HOME)/bin/java
+        gramine-manifest \
+                -Dlog_level=error \
+                -Djava_home=$(JAVA_HOME) \
+                -Dspark_home=$(SPARK_HOME) \
+                -Drya_root=$(RYA_ROOT) \
+                -Dworker_dir=$(SPARK_HOME)/work \
+                -Dscript_dir=$(CURDIR) \
+                -Dstart_dir=$(CURDIR) \
+                -Dspark_local_ip=$(LOCAL_IP) \
+                -Darch_libdir=/lib/x86_64-linux-gnu \
+                -Denclave_size=$(ENCLAVE_SIZE) \
+                -Dmax_threads=$(MAX_THREADS) \
+                $< $@
 
 nativespark-driver.manifest.sgx: nativespark-driver.manifest
-	gramine-sgx-sign --manifest $< --output $@
+        gramine-sgx-sign --manifest $< --output $@
 
 clean:
-	rm -f nativespark-driver.manifest nativespark-driver.manifest.sgx nativespark-driver.sig
+        rm -f nativespark-driver.manifest nativespark-driver.manifest.sgx nativespark-driver.sig
 
 .PHONY: all clean

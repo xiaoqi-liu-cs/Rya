@@ -16,7 +16,8 @@ object NativeSparkJobsCheckCorrectness {
     jobType.toLowerCase match {
       case "histogram" => checkHistogramRDD(jobResultRDD, inKeys)
       case "globalsort" => checkGlobalSort(jobResultRDD, inKeys)
-      case "median" => checkMedian(jobResultRDD, inKeys, inRecords)
+      case "median" | "perkeymedian" => checkPerKeyMedian(jobResultRDD, inKeys, inRecords)
+      case "globalmedian" => checkGlobalMedian(finalCollectedData, inKeys)
       case "invertedindex" => checkInvertedIndex(jobResultRDD, inKeys)
       case "pagerank" =>
         // inKeys.distinct.length ONLY counts Source Nodes!
@@ -123,12 +124,47 @@ object NativeSparkJobsCheckCorrectness {
     }
   }
   // ===============================================================================================
-  // Check Correctness for Median (per key)
+  // Check Correctness for Global Median
+  // The job returns ONE pair: the element at rank floor(N/2) of the key-ordered dataset. The check
+  // recomputes that rank in the clear from the input keys.
+  //
+  // Only the KEY is verified. When several records share the median key, which of them sits at
+  // rank floor(N/2) depends on how the local sort broke the tie, so the record is not unique while
+  // the key is. The check therefore also reports the record that came back.
+  // ===============================================================================================
+  def checkGlobalMedian(finalCollectedData: Array[(Int, Array[String])], inKeys: Array[Int]): Unit = {
+    println("\n      [Check Correctness] Validating Global Median...")
+    if (inKeys == null || inKeys.isEmpty) {
+      println(Console.RED + "      [X] Failed: no input keys!" + Console.RESET); return
+    }
+    if (finalCollectedData == null || finalCollectedData.length != 1) {
+      println(Console.RED + s"      [X] Failed: expected exactly 1 result pair, got " +
+              s"${if (finalCollectedData == null) 0 else finalCollectedData.length}." + Console.RESET)
+      return
+    }
+    val n = inKeys.length
+    val expectedKey = inKeys.sorted.apply(n / 2)
+    val gotKey = finalCollectedData(0)._1
+    val gotRec = finalCollectedData(0)._2
+
+    println(f"      N=$n, median rank=${n / 2}, expected key=$expectedKey, got key=$gotKey")
+    if (gotKey == Int.MaxValue) {
+      println(Console.RED + "      [X] Global Median Check FAILED: the returned pair is a DUMMY." + Console.RESET)
+    } else if (gotKey != expectedKey) {
+      println(Console.RED + s"      [X] Global Median Check FAILED: expected key $expectedKey, got $gotKey." + Console.RESET)
+    } else {
+      println(Console.GREEN + s"      [OK] Global Median Check Passed: rank ${n / 2} of $n carries key " +
+              s"$expectedKey; record = ${gotRec.mkString(",")}" + Console.RESET)
+    }
+  }
+
+  // ===============================================================================================
+  // Check Correctness for Per-Key Median
   //
   // The reducers emit a PUBLIC number of slots, min(numUniqueKeys, n) each, of which the real ones
   // carry one median per distinct key. The check recomputes every group median in the clear.
   // ===============================================================================================
-  def checkMedian(jobResultRDD: RDD[(Int, Array[String])], inKeys: Array[Int],
+  def checkPerKeyMedian(jobResultRDD: RDD[(Int, Array[String])], inKeys: Array[Int],
                   inRecords: Array[Array[String]]): Unit = {
     println("\n      [Check Correctness] Validating per-key Median...")
     if (inKeys == null || inKeys.isEmpty) {

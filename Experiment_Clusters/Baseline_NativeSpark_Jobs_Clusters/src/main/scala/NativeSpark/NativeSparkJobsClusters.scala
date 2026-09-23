@@ -98,6 +98,10 @@ object HardwareListener {
 class NativeSparkMetrics()(implicit sc: SparkContext) extends Serializable {
   // Measured as three disjoint parts (consume shuffle input / CPU / output build), the same shape
   // the oblivious baselines report, so the CPU columns line up. This arm has no protocol phase.
+  // The encode and the distribution shuffle are reported in DISTRIB, the column the other arms use.
+  val distribTimeAcc = sc.longAccumulator("NativeSpark_Distribution_Total")
+  val distribInAcc = sc.longAccumulator("NativeSpark_Distribution_In")
+  val distribOutAcc = sc.longAccumulator("NativeSpark_Distribution_Out")
   val reducerJobTimeAcc = sc.longAccumulator("NativeSpark_ReducerJob_Total")
   val reducerInAcc = sc.longAccumulator("NativeSpark_ReducerJob_In")
   val reducerOutAcc = sc.longAccumulator("NativeSpark_ReducerJob_Out")
@@ -519,8 +523,10 @@ object NativeSparkJobsClusters {
             var inRecords: Array[Array[String]] = null
             if (config.checkCorrectness) {
                 inKeys = recordsRDD.map(_._1).collect()
-                // Only the per-key median needs the input VALUES.
-                if (config.jobType.toLowerCase == "median") inRecords = recordsRDD.map(_._2).collect()
+                // Only the per-key median needs the input VALUES; Global Median is verified on the
+                // KEY order alone.
+                val jt = config.jobType.toLowerCase
+                if (jt == "median" || jt == "perkeymedian") inRecords = recordsRDD.map(_._2).collect()
             }
             
             // Quick Free Memory after loading data, before executing & recording Native Spark Shuffle
@@ -534,6 +540,14 @@ object NativeSparkJobsClusters {
             val widestRecord = recordsRDD.map(r => FixedLengthText.width(r._2)).max()
             println(s"[Config] WIDEST_RECORD        : $widestRecord   (FixedLengthText; records are NOT padded in this arm)\n")
 
+            // Registered before the master clock starts, as in the other three arms.
+            // Spark Accumulators to avoid attaching execution times to records
+            val metrics = new NativeSparkMetrics()
+
+            // Instantiate Hardware Listener into current Spark Context
+            val hwListener = new HardwareListener()
+            sc.addSparkListener(hwListener)
+
             // Encode before the shuffle, with the chunked iterator the other arms use. `recordsRDD` is
             // released before the byte cache is materialised, so the two full representations never coexist.
             var recordsBytesRDD: RDD[(Int, Array[Byte])] = recordsRDD.mapPartitions { iter =>
@@ -546,12 +560,17 @@ object NativeSparkJobsClusters {
                 private def loadNextChunk(): Unit = {
                   bufferSize = 0
                   bufferPtr = 0
+                  // The encode and the distribution shuffle are reported in DISTRIB, the column the other arms use.
+                  val started = System.nanoTime()
                   while (iter.hasNext && bufferSize < chunkSize) {
                     val (key, record) = iter.next()
                     // Own width: no padding.
                     buffer(bufferSize) = (key, FixedLengthText.encode(record, FixedLengthText.width(record)))
                     bufferSize += 1
                   }
+                  val elapsed = System.nanoTime() - started
+                  metrics.distribTimeAcc.add(elapsed)   // part of the phase total
+                  metrics.distribOutAcc.add(elapsed)    // and separately attributed to output build
                 }
 
                 override def hasNext: Boolean = {
@@ -576,13 +595,6 @@ object NativeSparkJobsClusters {
 
             // <<<<< THE MASTER CLOCK STARTS: End-to-End Execution Started >>>>>
             val startTotalTime = System.nanoTime()
-	    
-            // Spark Accumulators to avoid attaching execution times to records
-            val metrics = new NativeSparkMetrics()
-            
-            // Instantiate Hardware Listener into current Spark Context
-            val hwListener = new HardwareListener()
-            sc.addSparkListener(hwListener)
 
             println("\n[Step 0.5] Encoding records before the Native Spark Shuffle ...")
             val encodedCount = recordsBytesRDD.count()
@@ -607,7 +619,10 @@ object NativeSparkJobsClusters {
             println(s"\n[Step 1] Executing Native Spark Shuffle (Mapper -> Reducer) distributed across ${config.numReducers} Reducers...")
 
             // Dynamic Shuffling Strategy: For jobs we need a globalsort, Spark must use RangePartitioner to shuffle in order.
-            val sparkPartitioner = if (config.jobType == "globalsort" || config.jobType == "median") {
+            // Global Median needs the reducers to hold contiguous key ranges, so it takes the same
+            // RangePartitioner globalsort does; the per-key jobs only need a key to land whole.
+            val sparkPartitioner = if (config.jobType == "globalsort" || config.jobType == "median" ||
+                                       config.jobType == "perkeymedian" || config.jobType == "globalmedian") {
                 println(s"         Detected a Job needs GlobalSort: ${config.jobType}. Shuffling Strategy = RangePartitioner!\n")
                 new org.apache.spark.RangePartitioner(config.numReducers, recordsBytesRDD)
             } else {
@@ -716,7 +731,10 @@ object NativeSparkJobsClusters {
             // Calculate CPU Time
             def phase(name: String, totalAcc: Long, inAcc: Long, outAcc: Long, nodes: Double) =
               PhaseTime(name, inAcc / nodes / 1e9, (totalAcc - inAcc - outAcc) / nodes / 1e9, outAcc / nodes / 1e9)
-            val phases = Seq.empty[PhaseTime]   // this arm has no protocol phase
+            // The encode and the distribution shuffle are reported in DISTRIB, the column the other arms use.
+            val phases = Seq(phase("DISTRIB", metrics.distribTimeAcc.value,
+                                   metrics.distribInAcc.value, metrics.distribOutAcc.value,
+                                   config.numReducers.toDouble))
             val reducerPhase = phase("REDUCER", metrics.reducerJobTimeAcc.value, metrics.reducerInAcc.value, metrics.reducerOutAcc.value, config.numReducers.toDouble)
             val totalSec = totalWallClock / 1e9
             // Calculate Hardware Time

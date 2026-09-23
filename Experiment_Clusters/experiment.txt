@@ -83,12 +83,13 @@ pkill -f '[r]un_Rya_Jobs_Clusters'							# 先停脚本，避免它继续下一�
 pkill -9 -f '[S]parkSubmit'								# master 上的 driver
 on_workers "pkill -9 -f '[C]oarseGrainedExecutorBackend'"		# worker 上残留的 executor
 
-	有些worker nodes可能会在运行过程间自动升级JDK，从而使sgx签名不一致，导致运行失败。锁住 openjdk，别再让它偷偷升级：
-for h in $(cat ~/Rya/Experiment_Clusters/Clusters_Setup/{master,workers}.txt); do ssh $h 'sudo apt-mark hold openjdk-17-jre-headless openjdk-17-jdk-headless openjdk-17-jdk openjdk-17-jre'; done
-
 	如果sgx中途停了：
 pgrep -af 'gramine/sgx/loader'							# 检查有没有僵尸进程
 
+	有些worker nodes可能会在运行过程间自动升级JDK，从而使sgx签名不一致，导致运行失败。锁住 openjdk，别再让它偷偷升级：
+for h in $(cat ~/Rya/Experiment_Clusters/Clusters_Setup/{master,workers}.txt); do ssh $h 'sudo apt-mark hold openjdk-17-jre-headless openjdk-17-jdk-headless openjdk-17-jdk openjdk-17-jre'; done
+	关掉nodes的自动更新
+for h in $(cat ~/Rya/Experiment_Clusters/Clusters_Setup/workers.txt); do ssh -n $h 'sudo systemctl disable --now apt-daily-upgrade.timer apt-daily.timer'; done; sudo systemctl disable --now apt-daily-upgrade.timer apt-daily.timer
 
 ===============================================================================
 ===============================================================================

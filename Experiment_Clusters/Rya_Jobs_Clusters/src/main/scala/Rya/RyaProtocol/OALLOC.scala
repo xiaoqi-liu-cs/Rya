@@ -51,9 +51,10 @@ object OALLOC {
 
     // Populate real items directly from Spark Iterator into OSORT Arrays
     var i = 0
-    val tDbgIn = System.nanoTime()
-    while (iter.hasNext) {
-        val tuple = iter.next()
+    // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+    val iterTimed = TimedIO.pull(iter, dbgIn, null)
+    while (iterTimed.hasNext) {
+        val tuple = iterTimed.next()
         val key = tuple._1
         val record = tuple._2
         // Pack Real items: Key in high 32 bits, isDummy (0L) in bit 31
@@ -61,7 +62,6 @@ object OALLOC {
         L_w_records(i) = record
         i += 1
     }
-    if (dbgIn != null) dbgIn.add(System.nanoTime() - tDbgIn)
 
 
     // `i` is exactly `my_n` after the Iterator loop

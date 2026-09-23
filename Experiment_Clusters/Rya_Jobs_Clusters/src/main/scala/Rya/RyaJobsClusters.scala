@@ -250,11 +250,8 @@ object RyaJobsClusters {
     val warmupKeysArr = warmupDataInts
     // Weaver records are FixedLengthText bytes (see RyaProtocol, Step 1); 32 B holds this 2-field record and the dummy.
     val warmupRecordBytes = 32
-    // ============== 👇👇👇 Modify START 👇👇👇 ==============
-    // Reason: same record format and same shuffle wire shape as Opaque and as the official Weave
-//         prototype: FixedLengthText records and (dest, (key, rec)) pairs.  |  Approved: 2026-09-19
+    // Same record format and wire shape as Opaque and the official Weave prototype.
     val warmupRecordsArr = warmupDataInts.map(k => FixedLengthText.encode(Array(k.toString, "dummy"), warmupRecordBytes))
-    // ============== 👆👆👆  Modify END  👆👆👆 ==============
 
     for (_ <- 1 to 2) {
       // Warmup whichever histogram method OHIST_METHOD selects
@@ -582,7 +579,9 @@ object RyaJobsClusters {
             var inRecords: Array[Array[String]] = null
             if (config.checkCorrectness) {
                 inKeys = recordsRDD.map(_._1).collect()
-                if (config.jobType.toLowerCase == "median") inRecords = recordsRDD.map(_._2).collect()
+                // Global Median is verified on the KEY order alone, so it needs no input values.
+                val jt = config.jobType.toLowerCase
+                if (jt == "median" || jt == "perkeymedian") inRecords = recordsRDD.map(_._2).collect()
                 // Only used for checkCorrectness, thus not violate obliviousness
                 globalKeys = inKeys.distinct.sorted
             }
@@ -664,7 +663,7 @@ object RyaJobsClusters {
             println(s"\n[Step 1] Executing RYA Protocol ...")
 
             // finalReducerRDD: (Key, FixedLengthText bytes), already partitioned by reducer
-            var (finalReducerRDD, globalHistogram) = RyaProtocol.runRya(recordsBytesRDD, config, numFields, numUniqueKeys, metrics, nGlobalTotal, recordBytes)
+            var (finalReducerRDD, globalHistogram, realCounts) = RyaProtocol.runRya(recordsBytesRDD, config, numFields, numUniqueKeys, metrics, nGlobalTotal, recordBytes)
 
             // In industry, DO NOT persist an RDD unless it is strictly consumed by MULTIPLE downstream actions.
             // finalReducerRDD will be used in checkCorrectness, thus we persist it to prevent recomputations of Weave Protocol.
@@ -684,7 +683,8 @@ object RyaJobsClusters {
 
             val resTuple = JobsFunctions.runReducerJob(
               config.jobType, finalReducerRDD, metrics, config.numReducers,
-              nGlobalTotal, globalHistogram, config.alpha, config.docIDColumnIndex, numFields
+              nGlobalTotal, globalHistogram, realCounts, config.alpha, config.docIDColumnIndex,
+              numFields, recordBytes
             )
             jobRunRDD = resTuple._1
             jobResultRDD = resTuple._2

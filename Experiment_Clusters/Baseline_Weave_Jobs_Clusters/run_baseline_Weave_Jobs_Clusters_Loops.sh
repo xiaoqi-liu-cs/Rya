@@ -39,15 +39,15 @@ export MAX_RETRIES="3"
 export INPUT_FILES1="Enron_Exploded_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES1="Word"
 export REDUCER_JOBS1=",histogram,globalsort,median,invertedindex"
-export VALUE_COLUMN_INDEX1="1"	    # Only for REDUCER_JOB="median", Enron: 1 -> Message-ID
-export VALUE_STRING1="true"         # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
+export VALUE_COLUMN_INDEX1="1"	    # Only for REDUCER_JOB="perkeymedian", Enron: 1 -> Message-ID
+export VALUE_STRING1="true"         # Only for REDUCER_JOB="perkeymedian", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
 export NUM_WORKERS1="8,16,32"
 
 # --- Group 2 Configuration ---
 export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES2="pulocationid"
 export REDUCER_JOBS2=",histogram,globalsort,median,invertedindex"
-export VALUE_COLUMN_INDEX2="16"	    # Only for REDUCER_JOB="median", NY Taxi: 16 -> total_amount
+export VALUE_COLUMN_INDEX2="16"	    # Only for REDUCER_JOB="perkeymedian", NY Taxi: 16 -> total_amount
 export VALUE_STRING2="false"        # [Fallback to prevent NullPointer/Parse errors]
 export NUM_WORKERS2="8,16,32"
 
@@ -65,7 +65,7 @@ export NUM_WORKERS3="8,16,32"
 # ------------------ [Configure Weave] -------------------
 # Weave Specific Parameters (Matching Paper Definitions)
 export ALPHA="2"        # Capacity threshold (e.g., 2x)
-# Must be BETA="1" when running REDUCER_JOBS="median"&"globalsort"
+# Must be BETA="1" when running REDUCER_JOBS="perkeymedian"/"globalmedian"/"globalsort"
 export BETA="1"         # Histogram sampling rate (e.g., 1% = 0.01, 100% = 1 => exact global histogram)
 export DELTA="0"        # Noise compensation for estimation variance (e.g., 5% = 0.05)
 export GLOBAL_SEED="42" # Random Seed

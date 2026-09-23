@@ -44,7 +44,7 @@ export NUM_WORKERS="32"
 # ------------------ [Configure Weave] -------------------
 # Weave Specific Parameters (Matching Paper Definitions)
 export ALPHA="2"        # Capacity threshold (e.g., 2x)
-# Must be BETA="1" when running REDUCER_JOBS="median"&"globalsort"
+# Must be BETA="1" when running REDUCER_JOBS="perkeymedian"/"globalmedian"/"globalsort"
 export BETA="1"         # Histogram sampling rate (e.g., 1% = 0.01, 100% = 1 => exact global histogram)
 export DELTA="0"        # Noise compensation for estimation variance (e.g., 5% = 0.05)
 export GLOBAL_SEED="42" # Random Seed
@@ -52,7 +52,10 @@ export GLOBAL_SEED="42" # Random Seed
 
 # ------------ [Configure Reducer-side Job] --------------
 # The specific Reducer-side Job to run.
-# Options: "histogram", "globalsort", "median", "invertedindex", "pagerank".
+# Options: "histogram", "globalsort", "perkeymedian", "globalmedian", "invertedindex", "pagerank".
+#          "perkeymedian" = one median per distinct key. "globalmedian" = the single pair at the
+#          midpoint of the globally sorted data. "median" is still accepted as the old spelling
+#          of "perkeymedian".
 # Set REDUCER_JOB="" to skip the Reducer-Side Job, only do the Weave shuffle
 export REDUCER_JOBS=",histogram,globalsort,median,invertedindex,pagerank" # Can choose multiple REDUCER_JOB to run step by step.
 
@@ -60,13 +63,14 @@ export REDUCER_JOBS=",histogram,globalsort,median,invertedindex,pagerank" # Can 
 # Specify which column do you want to consider as docID when processing invertedIndex Job.
 # Must be an integer, the index of the column you want.
 export DOC_ID_COLUMN_INDEX="1" # Only for REDUCER_JOB="invertedindex"
-# Specify which column holds the value whose per-key median the "median" job computes.
+# Specify which column holds the value whose per-key median the "perkeymedian" job computes.
+# "globalmedian" does not read it: it selects by POSITION in the key order, not by value.
 # 0-based index. A number (integer or up to 2 decimals) unless VALUE_STRING below says text.
 # NY Taxi: 16 (total_amount); Enron: 1 (Message-ID, text); random_*Cols.csv: 1.
-export VALUE_COLUMN_INDEX="1" # Only for REDUCER_JOB="median"
+export VALUE_COLUMN_INDEX="1" # Only for REDUCER_JOB="perkeymedian"
 # VALUE_STRING="true": the VALUE_COLUMN_INDEX is a STRING.
 # Enron + VALUE_COLUMN_INDEX=1 -> Message-ID (43 characters).
-export VALUE_STRING="false"   # Only for REDUCER_JOB="median", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
+export VALUE_STRING="false"   # Only for REDUCER_JOB="perkeymedian", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------

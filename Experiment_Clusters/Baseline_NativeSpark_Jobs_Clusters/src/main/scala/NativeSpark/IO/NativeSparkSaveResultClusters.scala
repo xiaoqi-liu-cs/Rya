@@ -60,10 +60,11 @@ object NativeSparkSaveResultClusters {
     }
 
     config.jobType.toLowerCase match {
-      // Master-side assembly from the reducers' RDD, the same flow as saveMedian.
+      // Master-side assembly from the reducers' RDD, the same flow as savePerKeyMedian.
       case "histogram" => saveHistogram(NativeSparkJobsFunctions.mergeHistogram(jobResultRDD.filter(_._1 != Int.MaxValue).collect()))
       case "globalsort" | "" | "none" => saveRecords(jobResultRDD, originalHeader, numFields)
-      case "median" => saveMedian(jobResultRDD, originalHeader)
+      case "median" | "perkeymedian" => savePerKeyMedian(jobResultRDD, originalHeader)
+      case "globalmedian" => saveGlobalMedian(finalCollectedData, originalHeader)
       case "invertedindex" => saveInvertedIndex(jobResultRDD, numFields)
       case "pagerank" => savePageRank(jobResultRDD, numFields)
       case _ => println(Console.YELLOW + s"      [!] No save method implemented for ${config.jobType}." + Console.RESET)
@@ -119,7 +120,7 @@ object NativeSparkSaveResultClusters {
     }
   }
   // ===============================================================================================
-  // MASTER-SIDE ASSEMBLY - Median (per key)
+  // MASTER-SIDE ASSEMBLY - Per-Key Median
   //
   // Every reducer emitted exactly n_r slots so that its output volume carries no information about
   // how many distinct keys it holds. Of those slots, the real ones each carry the median record of
@@ -127,16 +128,31 @@ object NativeSparkSaveResultClusters {
   // them here reveals only the size of the FINAL RESULT (the number of distinct keys in the whole
   // dataset), which is the output size and is released to the client anyway.
   // ===============================================================================================
-  private def saveMedian(rdd: RDD[(Int, Array[String])], header: Array[String]): Unit = {
+  private def savePerKeyMedian(rdd: RDD[(Int, Array[String])], header: Array[String]): Unit = {
     if (rdd == null) return
     val medians = rdd.filter(_._1 != Int.MaxValue).collect().sortBy(_._1)
     if (medians.isEmpty) return
-    val outputFile = new File("./Reducer_Results/median.csv")
+    val outputFile = new File("./Reducer_Results/median_perkey.csv")
     val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
     bw.write(DataLoader.formatCsvRow(header) + "\n")
     medians.foreach { case (_, rec) => bw.write(DataLoader.formatCsvRow(rec) + "\n") }
     bw.close()
     println(Console.GREEN + s"      [OK] Saved ${medians.length} per-key medians to ${outputFile.getPath}" + Console.RESET)
+  }
+  // ===============================================================================================
+  // MASTER-SIDE ASSEMBLY - Global Median
+  //
+  // The driver already read the median out of the target reducer inside the job, so there is a
+  // single pair to write here.
+  // ===============================================================================================
+  private def saveGlobalMedian(finalCollectedData: Array[(Int, Array[String])], header: Array[String]): Unit = {
+    if (finalCollectedData == null || finalCollectedData.isEmpty) return
+    val outputFile = new File("./Reducer_Results/median_global.csv")
+    val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
+    bw.write(DataLoader.formatCsvRow(header) + "\n")
+    finalCollectedData.foreach { case (_, rec) => bw.write(DataLoader.formatCsvRow(rec) + "\n") }
+    bw.close()
+    println(Console.GREEN + s"      [OK] Saved the global median to ${outputFile.getPath}" + Console.RESET)
   }
   // ===============================================================================================
   // MASTER-SIDE ASSEMBLY - Inverted Index (per key)

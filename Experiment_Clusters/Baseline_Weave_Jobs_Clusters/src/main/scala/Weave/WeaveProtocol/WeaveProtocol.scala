@@ -127,16 +127,16 @@ object WeaveProtocol {
       // missing measurement, it is what fusing the two costs looks like. Rya's OHIST must
       // materialise the key array first and then run the oblivious bin-and-sum over it, so its
       // two costs are separable and both appear.
-      val tIn = System.nanoTime()
-      while (iter.hasNext) {
-         val tuple = iter.next()
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, metrics.histInAcc, null)
+      while (iterTimed.hasNext) {
+         val tuple = iterTimed.next()
          val k = tuple._1
          if (rand.nextDouble() < config.beta) {
            // Use serialization-safe getOrElse
            localHist.update(k, localHist.getOrElse(k, 0) + 1)
          }
       }
-      metrics.histInAcc.add(System.nanoTime() - tIn)
       
       // End Record time for the current Weaver's Hist (CPU + I/O)
       metrics.histTimeAcc.add(System.nanoTime() - startHIST)
@@ -198,9 +198,10 @@ object WeaveProtocol {
         
         // 2. Populate real items
         // Process records directly from the iterator.
-        val tIn = System.nanoTime()
-        while (recordsIter.hasNext) {
-          val tuple = recordsIter.next()
+        // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+        val recordsIterTimed = TimedIO.pull(recordsIter, metrics.allocInAcc, null)
+        while (recordsIterTimed.hasNext) {
+          val tuple = recordsIterTimed.next()
           val key = tuple._1
           val record = tuple._2
           // If key was completely missed by 1% sampling, fallback to hash-based routing safely
@@ -208,7 +209,6 @@ object WeaveProtocol {
           reducerRecords(targetReducer) += record
           reducerKeys(targetReducer) += key
         }
-        metrics.allocInAcc.add(System.nanoTime() - tIn)
         
         // 3. Populate Dummy items using a shared reference
         // The dummy is already in the same fixed-length byte representation as

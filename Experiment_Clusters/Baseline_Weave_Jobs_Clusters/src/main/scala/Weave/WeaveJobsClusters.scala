@@ -538,8 +538,10 @@ object WeaveJobsClusters {
             var inRecords: Array[Array[String]] = null
             if (config.checkCorrectness) {
                 inKeys = recordsRDD.map(_._1).collect()
-                // Only the per-key median needs the input VALUES.
-                if (config.jobType.toLowerCase == "median") inRecords = recordsRDD.map(_._2).collect()
+                // Only the per-key median needs the input VALUES; Global Median is verified on the
+                // KEY order alone.
+                val jt = config.jobType.toLowerCase
+                if (jt == "median" || jt == "perkeymedian") inRecords = recordsRDD.map(_._2).collect()
             }
             
             // Spark Accumulators to avoid attaching execution times to records.
@@ -643,7 +645,7 @@ object WeaveJobsClusters {
             val resTuple = NonObliviousJobsFunctions.runReducerJob(
               config.jobType, finalReducerRDD, metrics, config.numReducers, config.docIDColumnIndex, numFields, nGlobalTotal,
               globalHistogram, config.alpha, config.delta,
-              numUniqueKeys, config.beta
+              numUniqueKeys, config.beta, recordBytes
             )
             jobRunRDD = resTuple._1
             jobResultRDD = resTuple._2

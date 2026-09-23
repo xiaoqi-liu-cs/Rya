@@ -91,6 +91,25 @@ check_cluster() {
     [[ "$LOCAL_IP" == "$MASTER_IP" ]] || die "Run this on the master ($MASTER_IP), not on $LOCAL_IP."
     case "$EXEC_MODE" in native|direct|sgx) ;; *) die "EXEC_MODE must be native, direct or sgx." ;; esac
 
+    # A driver from an earlier run that is still alive - stopped with Ctrl+Z, left behind by a
+    # killed terminal, or simply never reaped - keeps its whole enclave alive, and without EDMM
+    # that enclave is committed: its backing store stays resident in this node's memory (Shmem in
+    # /proc/meminfo, ~90G for the 128G driver). The next sgx run then finds neither EPC nor RAM
+    # for its own enclave, and Gramine reports that in ways that look like anything but memory:
+    #   "PalStreamOpen / PalStreamWaitForClient failed: Operation denied (PAL_ERROR_DENIED)"
+    #   "pthread_create failed (EAGAIN)" -> "OutOfMemoryError: unable to create native thread"
+    #   "Input path does not exist: file:/opt/rya/data/....csv"  for a file that IS there,
+    #       because java.io.File.exists() returns false for any stat that fails.
+    # Refuse to start instead of debugging that again.
+    local stale
+    stale="$(pgrep -f 'gramine/sgx/loader .*libpal\.so init' | tr '\n' ' ')"
+    [[ -z "$stale" ]] || die "A Gramine driver enclave from an earlier run is still alive: PID(s) $stale
+       It pins its enclave in this node's memory, so this run would fail with PAL_ERROR_DENIED,
+       'unable to create native thread' or a missing input file. Stop it and wait for the kernel
+       to release the enclave (about a minute):
+           kill -9 $stale
+           grep Shmem: /proc/meminfo        # a few MB when the memory is really back"
+
     # The driver heap is the cluster-wide setting from 01-setup-spark-scala.sh. spark-submit would turn
     # it into -Xmx; this script starts the driver JVM itself (the only way to put it in an enclave).
     DRIVER_MEM="$(awk '$1 == "spark.driver.memory" {print $2}' "$defaults" 2>/dev/null)"
@@ -177,6 +196,41 @@ prepare_mode() {
         make SGX=$([[ "$EXEC_MODE" == sgx ]] && echo 1 || echo 0) >/dev/null || die "Building the driver manifest failed (make)."
         all_workers "test -f $RYA_ROOT/manifests/executor.manifest.sgx -a -x $RYA_ROOT/enclave-java/bin/java" \
             || die "Executor enclave missing on a worker. Run Test_Gramine_SparkPi/build.sh on every worker."
+        # The signed manifests list the real JVM binary as a TRUSTED file, by hash. An unattended
+        # openjdk security upgrade (17.0.20+8 -> 17.0.20.1+1, which hit 3 workers on 2026-09-22 and
+        # the master + 1 more worker at 06:10 on 2026-09-23) replaces that binary and Gramine then
+        # refuses to start the enclave with
+        #     [P1:T1:] error: libos_init() failed in init_exec_handle: Operation not permitted (EPERM)
+        # On a WORKER that message appears only in /opt/spark/work/<appId>/<execId>/stderr, never in
+        # the driver log: the executor exits with code 1, the Master launches another one, and
+        # because maxExecutorRetries counts only CONSECUTIVE failures the healthy nodes keep
+        # resetting it, so it respawns forever (ids past 130) while the driver waits for
+        # minRegisteredResourcesRatio=1.0 and eventually reports "only 28 of 32 executors
+        # registered". On the MASTER the driver dies with no Spark output at all.
+        # Compare the hashes here instead. One sha256 of a 14 KB file per node.
+        if [[ "$EXEC_MODE" == sgx ]]; then
+            all_workers 'M=/opt/rya/manifests/executor.manifest; J=$(sed -n "s/^entrypoint = \"\(.*\)\"$/\1/p" $M | head -1); W=$(grep -A1 -F "uri = \"file:$J\"" $M | sed -n "s/.*sha256 = \"\(.*\)\"/\1/p" | head -1); A=$(sha256sum "$J" | cut -d" " -f1); [ -n "$W" ] && [ "$W" = "$A" ]' \
+                || die "A worker's JVM no longer matches its signed executor enclave - usually an unattended openjdk upgrade.
+       Find the odd node(s):
+           for w in \$(cat ../Clusters_Setup/workers.txt); do echo -n \"\$w \"; ssh -n \$w 'sha256sum /usr/lib/jvm/java-17-openjdk-amd64/bin/java'; done
+       Re-sign on each of them:
+           ssh <node> 'cd ~/Rya/Experiment_Clusters/Test_Gramine_SparkPi && JAVA_HOME_REAL=/usr/lib/jvm/java-17-openjdk-amd64 ./build.sh'
+       To stop it recurring:
+           sudo apt-mark hold openjdk-17-jre-headless openjdk-17-jdk-headless openjdk-17-jdk openjdk-17-jre
+       NOTE the master cannot ssh to itself, so a 'for h in \$(cat {master,workers}.txt)' loop
+       silently skips it - run the hold on the master locally, without ssh."
+            # Same check for the DRIVER's own manifest here on the master. The Makefile now lists
+            # $(JAVA_HOME)/bin/java as a prerequisite, so the `make` above re-signs by itself; this
+            # catches a stale signature that slipped through anyway.
+            local dm dj dw da
+            dm="${DRIVER_CMD[1]}.manifest"
+            dj="$(sed -n 's/^entrypoint = "\(.*\)"$/\1/p' "$dm" 2>/dev/null | head -1)"
+            dw="$(grep -A1 -F "uri = \"file:$dj\"" "$dm" 2>/dev/null | sed -n 's/.*sha256 = "\(.*\)"/\1/p' | head -1)"
+            da="$([[ -n "$dj" ]] && sha256sum "$dj" | cut -d' ' -f1)"
+            [[ -n "$dw" && "$dw" == "$da" ]] \
+                || die "The driver manifest $dm no longer matches $dj - the master's JVM changed.
+       Re-sign it:  make clean && make"
+        fi
     fi
     echo "  [✓] mode $EXEC_MODE: driver '${DRIVER_CMD[*]}', executors RYA_ENCLAVE_MODE=$EXECUTOR_MODE"
 }
@@ -352,4 +406,3 @@ recover_cluster() {
         echo "     [Recover]     will probably fail too - check the Worker logs on the nodes."
     fi
 }
-# ============== 👆👆👆  Modify END  👆👆👆 ==============

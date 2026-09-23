@@ -156,7 +156,8 @@ object OpaquePrintResult {
           println(s"Sorted Key: ${record._1} | Data: ${record._2.mkString(",")}")
         }
       
-      case "median" =>
+      case "globalmedian" =>
+        // ONE row for the whole dataset: the pair at the midpoint of the key-ordered data.
         sampleData.foreach { record =>
           println(Console.GREEN + s"     >>> GLOBAL MEDIAN RECORD | Key: ${record._1} | Data: ${record._2.mkString(",")}" + Console.RESET)
         }
