@@ -1,0 +1,397 @@
+#!/usr/bin/env bash
+
+# ==============================================================================
+# 4 Arms + Jobs Fair Comparison -- cross-node, several groups of experiments in a row
+#   driver on the master, NUM_WORKERS executors (= weavers = reducers) on the workers
+#
+# Run on the master, with the Spark cluster already started ($SPARK_HOME/sbin/start-all.sh).
+# ==============================================================================
+
+# =============== [CONFIGURATION SECTION] ================
+# -------------- [Configure Execution Mode] --------------
+# Execution Mode Selection: "native" (no gramine), "direct" (gramine-direct), or "sgx" (gramine-sgx)
+# Applies to the driver on the master AND to every executor on the workers.
+EXEC_MODE="sgx"
+
+# --------------------- [re-build?] ----------------------
+# Only rebuild java .jar on the master. It is copied to every node either way,
+# and the driver manifest is only re-signed when its template changes.
+export RE_BUILD="true"
+# --------------------------------------------------------
+
+# ------------------ [Configure Input & Jobs Groups] -------------------
+# Every node reads its input from its own disk, so the files are copied from the master
+# to the same path on every worker before the run (skipped when already identical).
+# Must be under /opt/rya for direct/sgx: the only data path the enclaves mount.
+export INPUT_DIRECTORY="/opt/rya/data/"
+
+# Groups run in this order, each in its own driver JVM (in sgx: its own 128G driver enclave, ~7 min).
+# The jobs of one group run one after another in that driver, each with a new SparkContext (new
+# executor enclaves, ~2.5 min) and all in the group's log.txt. A job that aborts ends its group, so the
+# jobs most likely to succeed come first.
+# Run a subset without editing this file:  GROUP_IDS="5 6" ./run_Rya_Jobs_Clusters_Loops.sh
+GROUP_IDS="${GROUP_IDS:-1 2 3 4 5}"
+
+# A crashed group is retried until it has run MAX_RETRIES times in total.
+export MAX_RETRIES="3"
+
+# --- Group 1 Configuration ---
+# Enron: shuffle-only, histogram, global sort, and global median; no per-key median.
+export INPUT_FILES1="Enron_Exploded_Rya_Input_2^27.csv"
+export KEY_COLUMN_NAMES1="Word"
+export REDUCER_JOBS1=",histogram,globalsort,globalmedian"
+export OHIST_METHOD1="Sort+Align"            # For k > 2^14, Enron-k = 521,885
+export VALUE_COLUMN_INDEX1="1"               # [Fallback to prevent NullPointer/Parse errors]
+export NUM_WORKERS1="8,16,32"
+export EXPERIMENTS1="Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark"
+
+# --- Group 2 Configuration ---
+# NY Taxi: shuffle-only, histogram, and global sort; no global median.
+export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^27.csv"
+export KEY_COLUMN_NAMES2="pulocationid"
+export REDUCER_JOBS2=",histogram,globalsort"
+export OHIST_METHOD2="OHIST"                 # For k <= 2^14, NY Taxi-k = 264
+export VALUE_COLUMN_INDEX2="1"               # [Fallback to prevent NullPointer/Parse errors]
+export NUM_WORKERS2="8,16,32"
+export EXPERIMENTS2="Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark"
+
+# --- Group 3 Configuration ---
+# Pokec PageRank uses source_node as its shuffle key.
+export INPUT_FILES3="pokec-relations_Rya_Input.csv"
+export KEY_COLUMN_NAMES3="source_node"
+export REDUCER_JOBS3="pagerank"
+export OHIST_METHOD3="Sort+Align"            # For k <= 2^14, Pokec-k = 1,432,693
+export VALUE_COLUMN_INDEX3="1"               # [Fallback to prevent NullPointer/Parse errors]
+export NUM_WORKERS3="8,16,32"
+export EXPERIMENTS3="Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark"
+
+# --- Group 4 Configuration ---
+# Enron inverted index: Opaque does not support this reducer job.
+export INPUT_FILES4="Enron_Exploded_Rya_Input_2^27.csv"
+export KEY_COLUMN_NAMES4="Word"
+export REDUCER_JOBS4="invertedindex"
+export OHIST_METHOD4="Sort+Align"            # For k > 2^14, Enron-k = 521,885
+export VALUE_COLUMN_INDEX4="1"               # [Fallback to prevent NullPointer/Parse errors]
+export NUM_WORKERS4="8,16,32"
+export EXPERIMENTS4="Weave,Rya,NativeSpark"
+
+# --- Group 5 Configuration ---
+# NY Taxi inverted index and per-key median; Opaque supports neither job.
+export INPUT_FILES5="yellow_tripdata_20152026_Rya_Input_2^27.csv"
+export KEY_COLUMN_NAMES5="pulocationid"
+export REDUCER_JOBS5="invertedindex,perkeymedian"
+export OHIST_METHOD5="OHIST"                 # For k <= 2^14, NY Taxi-k = 264
+export VALUE_COLUMN_INDEX5="16"              # Only for REDUCER_JOB="perkeymedian", NY Taxi: 16 -> total_amount
+export NUM_WORKERS5="8,16,32"
+export EXPERIMENTS5="Weave,Rya,NativeSpark"
+# ----------------------------------------------------------------------
+
+# ---------------- [Configure Algorithms] ----------------
+# Shared settings
+# OSORT_ALGO: "bitonic", "bucket", or "bucket_strict".
+export OSORT_ALGO="bitonic"
+# OCOMPACT_ALGO: "orcompact" or "tight"; orcompact was measured faster.
+export OCOMPACT_ALGO="orcompact"
+# OSHUFFLE_ALGO: "orshuffle" or "bitonic"; orshuffle was measured faster.
+export OSHUFFLE_ALGO="orshuffle"
+
+# OHIST_METHOD is selected per group above:
+#   "OHIST"      two sorts per batch plus a butterfly; cost grows with k.
+#   "Sort+Align" one whole-partition sort followed by OALIGN; independent of k.
+# The original Rya launcher recommends OHIST for k <= 2^14.
+# Cache-blocking budget for ONE bitonic block, in KB (0 disables).
+# The three bitonic sorts carry different payload sizes and strides:
+#   BitonicSort 4 B/element; KeyCounterPair 8 B; Record about 12 B.
+# 256 KB was recommended for the SGX server's 1.25 MiB/core L2 cache.
+export BITONIC_BLOCK_KB="256"
+# --------------------------------------------------------
+
+# ------------------- [Configure Rya] --------------------
+# numUniqueKeys makes the OHIST batch size depend on the input's key count.
+export BATCH_SIZE="numUniqueKeys"
+export ALPHA="2"                           # Dummy factor for OALLOC
+# --------------------------------------------------------
+
+# ------------------ [Configure Weave] -------------------
+# BETA=1 means a 100% sample and an exact global histogram. The sort and
+# median reducer jobs need this exact histogram. DELTA controls noise
+# compensation for sampling; with BETA=1 it is set to zero.
+export BETA="1"
+export DELTA="0"
+export GLOBAL_SEED="42"
+# --------------------------------------------------------
+
+# ----------------- [Configure PageRank] -----------------
+# PageRank iteration count is shared by every selected arm.
+export PR_ITER="10"
+# --------------------------------------------------------
+
+# ------------------ [Configure Opaque] ------------------
+# Size of Opaque's oblivious memory in records. IntraSort uses half of this
+# as its local sort block size; OsortWhole sorts the whole local column.
+export OM_SIZE_RECORDS="524288"
+# Opaque's two sort variants are selected by the EXPERIMENTS group entries:
+# Opaque-IntraSort and Opaque-OsortWhole. Main sets the matching Opaque
+# driver/executor sort property immediately before invoking that arm.
+# --------------------------------------------------------
+
+# ------------ [Configure Reducer-side Job] --------------
+# REDUCER_JOBS may contain an initial empty entry (shuffle-only), histogram,
+# globalsort, globalmedian, invertedindex, perkeymedian, or pagerank.
+# Opaque does not support invertedindex/perkeymedian. Enron omits perkeymedian;
+# NY Taxi omits globalmedian. Those combinations are rejected by validate_groups.
+# Inverted index reads the document ID from this zero-based input column.
+export DOC_ID_COLUMN_INDEX="1"
+# VALUE_COLUMN_INDEX is selected per group; only perkeymedian reads it.
+# NY Taxi's column 16 (total_amount) is numeric. Enron perkeymedian is omitted.
+export VALUE_STRING="false"
+export VALUE_STRING_WIDTH="0"
+# --------------------------------------------------------
+
+# ------------------ [Other Configure] -------------------
+# In SGX, optionally verify the actual enclave mode on all executors.
+export VERIFY_ENCLAVES="false"
+# Compression would expose size differences before encryption; keep it off
+# for the cross-arm comparison.
+export SPARK_COMPRESSION="false"
+# Avoid caching intermediate data for the timing comparison.
+export STORE_IN_CACHE="false"
+export CHECK_CORRECTNESS="false"
+export SAVE_RESULT="false"                   # Reducer_Results only; timing CSVs are still saved
+
+# REPETITIONS is the total count. The first repetition is a warm-up:
+#   4 -> 1 warm-up + 3 measured, median of 3 (current setting)
+#   2 -> 1 warm-up + 1 measured; 1 -> one measured run without a warm-up.
+# Each repetition creates a SparkContext and, in SGX mode, executor enclaves.
+export REPETITIONS="4"
+# Give memory time to be released between repetitions (milliseconds).
+export SLEEPING_TIME="10000"
+# --------------------------------------------------------
+
+# ------------------ [Configure Memory] ------------------
+# These settings have the same meaning as in the single-arm cluster launchers.
+# Spark's default memory.fraction=0.6 reserves most of the heap for its pools;
+# setting the fraction to 0.1 leaves more room for algorithm arrays.
+# Keep MANUALLY_SET_SPARK_MEMORY=false to use Spark's configured defaults;
+# enable the override only when a run encounters an OutOfMemoryError.
+# The cluster setup supplies 96 GB driver and 25 GB executor heaps, with
+# 128 GB driver and 32 GB executor enclaves in SGX mode.
+export MANUALLY_SET_SPARK_MEMORY="false"
+export SPARK_MEMORY_FRACTION="0.1"
+export SPARK_MEMORY_STORAGE_FRACTION="0.5"
+# Set true to collect per-repetition executor memory breakdowns.
+export MEMORY_MONITOR="false"
+# --------------------------------------------------------
+
+# Resolve a group-specific setting such as INPUT_FILES3 or EXPERIMENTS5.
+# Keeping this helper also makes --print-plan safe without sourcing cluster commands.
+group_value() {
+    local variable="$1$2"
+    printf '%s' "${!variable}"
+}
+
+# Reject unsupported job/arm combinations before copying files or starting SGX.
+validate_groups() {
+    local g files keys jobs workers arms job arm
+    for g in $GROUP_IDS; do
+        [[ "$g" =~ ^[1-5]$ ]] || { echo "Invalid GROUP_IDS entry: $g" >&2; return 1; }
+        files="$(group_value INPUT_FILES "$g")"
+        keys="$(group_value KEY_COLUMN_NAMES "$g")"
+        jobs="$(group_value REDUCER_JOBS "$g")"
+        workers="$(group_value NUM_WORKERS "$g")"
+        arms="$(group_value EXPERIMENTS "$g")"
+        [[ -n "$files" && -n "$keys" && -n "$workers" && -n "$arms" ]] \
+            || { echo "Incomplete configuration for group $g" >&2; return 1; }
+        [[ "$workers" =~ ^[0-9]+(,[0-9]+)*$ ]] \
+            || { echo "Invalid NUM_WORKERS$g: $workers" >&2; return 1; }
+        IFS=',' read -r -a arm_array <<< "$arms"
+        for arm in "${arm_array[@]}"; do
+            case "$arm" in Weave|Rya|Opaque-IntraSort|Opaque-OsortWhole|NativeSpark) ;;
+                *) echo "Unknown arm in group $g: $arm" >&2; return 1;; esac
+        done
+        IFS=',' read -r -a job_array <<< "$jobs"
+        for job in "${job_array[@]}"; do
+            case "$job" in ''|histogram|globalsort|globalmedian|perkeymedian|invertedindex|pagerank) ;;
+                *) echo "Unknown reducer job in group $g: $job" >&2; return 1;; esac
+        done
+        if [[ "$files" == Enron_* && ",$jobs," == *,perkeymedian,* ]]; then
+            echo "Enron perkeymedian is excluded from this comparison (group $g)." >&2; return 1
+        fi
+        if [[ "$files" == yellow_tripdata_* && ",$jobs," == *,globalmedian,* ]]; then
+            echo "NY Taxi globalmedian is excluded from this comparison (group $g)." >&2; return 1
+        fi
+        if [[ ",$arms," == *,Opaque-* && ",$jobs," == *,invertedindex,* ]]; then
+            echo "Opaque cannot run invertedindex (group $g)." >&2; return 1
+        fi
+        if [[ ",$arms," == *,Opaque-* && ",$jobs," == *,perkeymedian,* ]]; then
+            echo "Opaque cannot run perkeymedian (group $g)." >&2; return 1
+        fi
+    done
+}
+
+validate_groups || exit 2
+[[ "$MAX_RETRIES" =~ ^[1-9][0-9]*$ ]] || { echo "MAX_RETRIES must be positive" >&2; exit 2; }
+
+# Inspect all five group settings without contacting the cluster or changing files.
+if [[ "${1:-}" == "--print-plan" ]]; then
+    for g in $GROUP_IDS; do
+        printf 'Group %s | %s | key=%s | jobs=%s | workers=%s | arms=%s | OHIST=%s | valueColumn=%s\n' \
+            "$g" "$(group_value INPUT_FILES "$g")" "$(group_value KEY_COLUMN_NAMES "$g")" \
+            "$(group_value REDUCER_JOBS "$g")" "$(group_value NUM_WORKERS "$g")" \
+            "$(group_value EXPERIMENTS "$g")" "$(group_value OHIST_METHOD "$g")" \
+            "$(group_value VALUE_COLUMN_INDEX "$g")"
+    done
+    exit 0
+fi
+[[ $# -eq 0 ]] || { echo "Usage: $0 [--print-plan]" >&2; exit 2; }
+
+# ===================================================================
+# Start Running Experiment
+# ===================================================================
+source "$(dirname "${BASH_SOURCE[0]}")/cmds_4Arms_All_Together_Clusters.sh"
+
+# Check the Spark cluster against every requested worker count before syncing.
+echo -e "\n===================================================================="
+echo "0. Checking the Cluster, then Copying Input Files of All Groups to All Workers..."
+check_cluster "$(for g in $GROUP_IDS; do group_value NUM_WORKERS "$g"; printf ','; done)"
+
+# Iterate through configured GROUP_IDS to sync every required file exactly once.
+# sync_inputs recognizes files already present and identical on worker nodes.
+for g in $GROUP_IDS; do
+    var_files="INPUT_FILES$g"
+    var_keys="KEY_COLUMN_NAMES$g"
+    sync_inputs "${!var_files}" "${!var_keys}"
+done
+echo "All Input Files validated successfully."
+echo "===================================================================="
+
+echo -e "\n===================================================================="
+echo "1. Building FourArmsJobs.jar and Copying it to All Nodes..."
+build_and_distribute_jar
+echo "===================================================================="
+
+echo -e "\n===================================================================="
+echo "2. Preparing Environment: Mode = ${EXEC_MODE^^}..."
+prepare_mode
+echo "===================================================================="
+
+# Initialize a clean set of named timing result files for this loops run.
+# Main temporarily links result_plot/result.csv to the active arm's CSV when
+# the original arm SaveResult code writes timings. It removes that link later.
+# Preserve files from a prior run in one timestamped archive directory.
+mkdir -p result_plot logs Reducer_Results
+archive="result_plot/archive/$(date +%Y%m%d-%H%M%S)-$$"
+for arm in Weave Rya Opaque-IntraSort Opaque-OsortWhole NativeSpark; do
+    if [[ -f "result_plot/$arm.csv" ]]; then
+        mkdir -p "$archive"
+        mv "result_plot/$arm.csv" "$archive/$arm.csv" || die "Cannot archive old $arm results"
+    fi
+done
+
+# A failed driver may have written timing rows before exiting. Restore the five
+# CSVs to their sizes before that attempt, so a retry cannot count partial rows.
+declare -A before_size
+snapshot_results() {
+    local arm
+    for arm in Weave Rya Opaque-IntraSort Opaque-OsortWhole NativeSpark; do
+        if [[ -f "result_plot/$arm.csv" ]]; then
+            before_size[$arm]="$(stat -c %s "result_plot/$arm.csv")"
+        else
+            before_size[$arm]=-1
+        fi
+    done
+}
+rollback_results() {
+    local arm
+    for arm in Weave Rya Opaque-IntraSort Opaque-OsortWhole NativeSpark; do
+        if (( before_size[$arm] < 0 )); then
+            rm -f "result_plot/$arm.csv"
+        elif [[ -f "result_plot/$arm.csv" ]]; then
+            truncate -s "${before_size[$arm]}" "result_plot/$arm.csv"
+        else
+            die "Cannot restore missing result_plot/$arm.csv after a failed attempt"
+        fi
+    done
+    if [[ -L result_plot/result.csv ]]; then rm -f result_plot/result.csv; fi
+}
+
+# [Outer Loop: Iterate over multiple Groups]
+echo -e "\n===================================================================="
+echo "3. Starting Four-Arm Spark Jobs for Configured Groups..."
+echo "===================================================================="
+failed_groups=()
+for g in $GROUP_IDS; do
+    var_files="INPUT_FILES$g"
+    var_keys="KEY_COLUMN_NAMES$g"
+    var_jobs="REDUCER_JOBS$g"
+    var_workers="NUM_WORKERS$g"
+    var_arms="EXPERIMENTS$g"
+
+    # Extract this group's input, jobs, worker counts, and arm order indirectly.
+    files="${!var_files}"
+    keys="${!var_keys}"
+    jobs="${!var_jobs}"
+    workers="${!var_workers}"
+    arms="${!var_arms}"
+
+    # cmds_4Arms_All_Together_Clusters.sh passes these settings to Main.
+    var_ohist="OHIST_METHOD$g"
+    var_validx="VALUE_COLUMN_INDEX$g"
+    export OHIST_METHOD="${!var_ohist}"
+    export VALUE_COLUMN_INDEX="${!var_validx}"
+
+    echo -e "\n===================================================================="
+    echo ">>> Starting Complete Group Run $g"
+    echo ">>> Passing Complete Files: $files"
+    echo ">>> Passing Complete Jobs: ${jobs:-"Shuffle-Only"}"
+    echo ">>> Current OHIST_METHOD: $OHIST_METHOD | VALUE_COLUMN_INDEX: $VALUE_COLUMN_INDEX"
+    echo ">>> Workers: $workers | Arms: $arms"
+    echo "===================================================================="
+
+    # Confirm the requested worker count is still available before this group.
+    check_cluster "$workers"
+
+    # Remember the five CSV sizes at the group boundary. Each failed attempt
+    # is rolled back to these sizes before the complete group is retried.
+    snapshot_results
+    attempt=1
+    success=false
+
+    # Retry Guard Loop for a failed multi-arm driver or Spark cluster failure.
+    while (( attempt <= MAX_RETRIES )); do
+        # Free Spark temporary state before sending the full group to Main.
+        clean_spark_local
+        echo "[Group $g] attempt $attempt/$MAX_RETRIES"
+
+        # Pass the complete comma-separated job and arm lists in one SparkSubmit.
+        # Main dispatches the arms in order inside this group's driver JVM.
+        run_4arms "$files" "$keys" "$jobs" "$workers" "$arms" "$g"
+        rc=$?
+        if (( rc == 0 )); then success=true; break; fi
+
+        echo "[Group $g] driver failed (exit $rc); discarding partial rows from this attempt" >&2
+        rollback_results
+        if (( attempt < MAX_RETRIES )); then
+            # Recover worker daemons and leave time for SGX/OS memory release.
+            recover_cluster "$workers"
+            sleep 60
+        fi
+        ((attempt++))
+    done
+    if [[ "$success" != true ]]; then
+        failed_groups+=("$g")
+        echo "[Group $g] failed after $MAX_RETRIES attempts" >&2
+    fi
+
+    # Cool down before starting the next large dataset/group.
+    sleep 10
+done
+
+echo -e "\n===================================================================="
+if (( ${#failed_groups[@]} )); then
+    echo "Failed groups: ${failed_groups[*]}. Completed groups remain in result_plot/*.csv" >&2
+    exit 1
+fi
+echo "All Experiment Groups and Loops execution finished."
+echo "Timing CSVs: $ARMS_DIR/result_plot/{Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark}.csv"
+echo "===================================================================="
