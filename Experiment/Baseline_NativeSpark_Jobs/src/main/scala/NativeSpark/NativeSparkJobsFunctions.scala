@@ -46,10 +46,24 @@ object NativeSparkJobsFunctions {
         // Spark uses RangePartitioner to shuffle in order
         (sorted, decoded(sorted), noRecords)
 
-      case "median" =>
+      // "median" is kept as the legacy spelling of the per-key job, which is what it has always run.
+      case "median" | "perkeymedian" =>
         // This arm does not pad, so the bound only caps the array it allocates.
-        val jobResultRDD = runMedian(finalReducerRDD, metrics, numFields, Int.MaxValue)
+        val jobResultRDD = runPerKeyMedian(finalReducerRDD, metrics, numFields, Int.MaxValue)
         (jobResultRDD, jobResultRDD, noRecords)
+
+      case "globalmedian" =>
+        // Two actions: one to count, one to read the median out of the target reducer. Without a
+        // cached parent the second one re-reads the last shuffle, the same Spark artifact PageRank
+        // guards against above.
+        if (finalReducerRDD.getStorageLevel == StorageLevel.NONE) {
+          finalReducerRDD.persist(StorageLevel.MEMORY_AND_DISK_SER)
+        }
+        // One result for the whole dataset, assembled on the driver, so it is reported the same way
+        // a driver-side job is: no distributed result RDD, only the collected array.
+        val collectedArr = runGlobalMedian(finalReducerRDD, metrics, numReducers, numFields)
+        val empty = sc.emptyRDD[(Int, Array[String])]
+        (empty, empty, collectedArr)
 
       case "invertedindex" =>
         val jobResultRDD = runInvertedIndex(finalReducerRDD, metrics, docIDColumnIndex, numFields)
@@ -58,12 +72,20 @@ object NativeSparkJobsFunctions {
       case "pagerank" =>
         val numIter = sys.props.getOrElse("PR_ITER", "10").toInt
         println(s"[PageRank] Executing $numIter Broadcast-Iterations...")
+        // PageRank runs one action per iteration; without a cached parent each one re-reads the last shuffle.
+        if (finalReducerRDD.getStorageLevel == StorageLevel.NONE) {
+          finalReducerRDD.persist(StorageLevel.MEMORY_AND_DISK_SER)
+        }
         val (jobResultRDD, collectedArr) = runPageRankFull(finalReducerRDD, metrics, numIter, numFields, numReducers)
         (jobResultRDD, jobResultRDD, collectedArr)
 
       case "" | "none" =>
         println(Console.YELLOW + s"Job Type is empty. Skipping Reducer-Side Job!" + Console.RESET)
-        (finalReducerRDD, decoded(finalReducerRDD), noRecords)
+        // The final arrival is real work: drained under the same column a real reducer job uses.
+        val drainedRDD = finalReducerRDD.mapPartitions(
+          it => TimedIO.drain(it, metrics.reducerInAcc, metrics.reducerJobTimeAcc),
+          preservesPartitioning = true)
+        (drainedRDD, decoded(drainedRDD), noRecords)
 
       case _ =>
         println(Console.RED + s"Unknown Job Type: $jobType. Skip Reducer-Side Job!" + Console.RESET)
@@ -98,12 +120,12 @@ object NativeSparkJobsFunctions {
       val countsMap = scala.collection.mutable.HashMap[Int, Int]().withDefaultValue(0)
       
       // No Dummies to hide Network Communication for NativeSpark
-      val tIn = System.nanoTime()
-      while (iter.hasNext) {
-        val record = iter.next()
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null)
+      while (iterTimed.hasNext) {
+        val record = iterTimed.next()
         countsMap(record._1) += 1
       }
-      metrics.reducerInAcc.add(System.nanoTime() - tIn)
       
       // Exact size, no Volume Pattern Protection
       val tOut = System.nanoTime()
@@ -136,13 +158,13 @@ object NativeSparkJobsFunctions {
       var recordsBuilder = scala.collection.mutable.ArrayBuilder.make[Array[Byte]]()
       
       // Stream through the partition.
-      val tIn = System.nanoTime()
-      while (iter.hasNext) {
-        val record = iter.next()
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null)
+      while (iterTimed.hasNext) {
+        val record = iterTimed.next()
         keysBuilder += record._1
         recordsBuilder += record._2
       }
-      metrics.reducerInAcc.add(System.nanoTime() - tIn)
       
       // Materialize the builders into raw, contiguous memory arrays.
       val keys = keysBuilder.result()
@@ -309,11 +331,11 @@ object NativeSparkJobsFunctions {
   }
 
   // ===============================================================================================
-  // Job: Median (per key)
+  // Job: Per-Key Median
   // This arm provides no security guarantee at all, so there is no padding: a reducer emits one
   // record per distinct key it owns. That is the cost floor the oblivious arms are measured against.
   // ===============================================================================================
-  def runMedian(
+  def runPerKeyMedian(
       shuffledRDD: RDD[(Int, Array[Byte])],
       metrics: NativeSparkMetrics,
       numFields: Int,
@@ -327,14 +349,14 @@ object NativeSparkJobsFunctions {
 
       var n = 0
       val groups = scala.collection.mutable.HashMap[Int, scala.collection.mutable.ArrayBuffer[Array[Byte]]]()
-      val tIn = System.nanoTime()
-      while (iter.hasNext) {
-        val record = iter.next()
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null)
+      while (iterTimed.hasNext) {
+        val record = iterTimed.next()
         n += 1
         if (record._1 != Int.MaxValue)
           groups.getOrElseUpdate(record._1, scala.collection.mutable.ArrayBuffer.empty[Array[Byte]]) += record._2
       }
-      metrics.reducerInAcc.add(System.nanoTime() - tIn)
 
       val outLen = groups.size
       val keysOut = new Array[Int](outLen)
@@ -361,6 +383,138 @@ object NativeSparkJobsFunctions {
   }
 
   // ===============================================================================================
+  // Job: Global Median
+  //
+  //   ONE result for the whole dataset: the <key, record> pair at the exact midpoint of the globally
+  //   sorted data. The value column plays no part - the order is the key order - so this job has no
+  //   numeric / text value handling.
+  //
+  // This arm provides no security guarantee, so it does the cheapest correct thing, which is what
+  // the oblivious arms are measured against:
+  //
+  //   1. Count:  every reducer reports how many records it holds. A RangePartitioner placed the
+  //              j-th contiguous key range on reducer j, so the prefix sums ARE global ranks.
+  //   2. Target: the driver locates the target reducer and the local rank of the median.
+  //   3. Sort:   ONLY the target reducer materialises and sorts its partition and reads the median
+  //              out of it. Every other reducer does nothing and sends nothing.
+  //
+  // Steps 1 and 3 are two separate actions over the same RDD, which is why the dispatcher caches it.
+  // ===============================================================================================
+  def runGlobalMedian(
+      shuffledRDD: RDD[(Int, Array[Byte])],
+      metrics: NativeSparkMetrics,
+      numReducers: Int,
+      numFields: Int
+  )(implicit sc: SparkContext): Array[(Int, Array[String])] = {
+    // --- 1. Count ------------------------------------------------------------------------------
+    val localCounts = shuffledRDD.mapPartitions { iter =>
+      val start = System.nanoTime()
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null)
+      var n = 0
+      while (iterTimed.hasNext) { iterTimed.next(); n += 1 }
+      metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
+      Iterator(n)
+    }.collect()
+
+    // --- 2. Target Index, on the driver --------------------------------------------------------
+    val startDriver = System.nanoTime()
+    var totalReals = 0L
+    var j = 0
+    while (j < numReducers) { totalReals += localCounts(j).toLong; j += 1 }
+    if (totalReals == 0L) {
+      metrics.reducerJobTimeAcc.add((System.nanoTime() - startDriver) * numReducers)
+      println(Console.YELLOW + "      [Global Median] no records; nothing to report." + Console.RESET)
+      return Array.empty[(Int, Array[String])]
+    }
+    val midIndex = totalReals / 2L
+    var targetReducer = -1
+    var targetLocalIndex = -1
+    var accumulated = 0L
+    j = 0
+    while (j < numReducers && targetReducer < 0) {
+      if (accumulated + localCounts(j) > midIndex) {
+        targetReducer = j
+        targetLocalIndex = (midIndex - accumulated).toInt
+      } else {
+        accumulated += localCounts(j)
+      }
+      j += 1
+    }
+    val driverTime = System.nanoTime() - startDriver
+    println(s"      [Global Median] N=$totalReals, midIndex=$midIndex -> reducer $targetReducer, local index $targetLocalIndex")
+
+    // --- 3. Only the target reducer sorts ------------------------------------------------------
+    val rTarget = targetReducer
+    val iTarget = targetLocalIndex
+    val medianSlots = shuffledRDD.mapPartitionsWithIndex { (partIdx, iter) =>
+      if (partIdx != rTarget) {
+        // No security requirement here: a non-target reducer neither reads nor sends anything.
+        Iterator.empty
+      } else {
+        val start = System.nanoTime()
+        // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+        val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null)
+        var keysBuilder = scala.collection.mutable.ArrayBuilder.make[Int]()
+        var recordsBuilder = scala.collection.mutable.ArrayBuilder.make[Array[Byte]]()
+        while (iterTimed.hasNext) {
+          val record = iterTimed.next()
+          keysBuilder += record._1
+          recordsBuilder += record._2
+        }
+        val keys = keysBuilder.result()
+        val records = recordsBuilder.result()
+        keysBuilder.clear(); recordsBuilder.clear()
+        keysBuilder = null; recordsBuilder = null
+
+        // The same SoA quicksort runGlobalSort uses, so the two jobs pay the same sort.
+        class ParallelSorter {
+          def sort(left: Int, right: Int): Unit = {
+            if (left < right) {
+              val pivot = keys(left + (right - left) / 2)
+              var i = left
+              var k = right
+              while (i <= k) {
+                while (keys(i) < pivot) i += 1
+                while (keys(k) > pivot) k -= 1
+                if (i <= k) {
+                  val tempK = keys(i); keys(i) = keys(k); keys(k) = tempK
+                  val tempR = records(i); records(i) = records(k); records(k) = tempR
+                  i += 1
+                  k -= 1
+                }
+              }
+              if (left < k) sort(left, k)
+              if (i < right) sort(i, right)
+            }
+          }
+        }
+        if (keys.length > 1) new ParallelSorter().sort(0, keys.length - 1)
+
+        val tOut = System.nanoTime()
+        val out =
+          if (iTarget >= 0 && iTarget < keys.length) Iterator((keys(iTarget), records(iTarget)))
+          else Iterator.empty
+        metrics.reducerOutAcc.add(System.nanoTime() - tOut)
+        metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
+        out
+      }
+    }.collect()
+
+    // --- 4. Collect Result ---------------------------------------------------------------------
+    if (medianSlots.isEmpty) {
+      println(Console.RED + "      [Global Median] the target reducer returned nothing." + Console.RESET)
+      metrics.reducerJobTimeAcc.add(driverTime * numReducers)
+      return Array.empty[(Int, Array[String])]
+    }
+    val medianRecord = (medianSlots(0)._1, FixedLengthText.decode(medianSlots(0)._2))
+    println(Console.GREEN + s"     >>> GLOBAL MEDIAN RECORD: ${medianRecord._2.mkString(",")}" + Console.RESET)
+
+    metrics.reducerJobTimeAcc.add(driverTime * numReducers)
+    Array(medianRecord)
+  }
+
+  // ===============================================================================================
   // Job: Inverted Index (per key)
   // The FLAT stream of <Word, DocID> pairs, grouped by word: a word's postings form one contiguous
   // run and the master cuts the stream where the word changes. No padding in this arm.
@@ -371,16 +525,16 @@ object NativeSparkJobsFunctions {
 
       var n = 0
       val pairs = scala.collection.mutable.ArrayBuffer.empty[(Int, String)]
-      val tIn = System.nanoTime()
-      while (iter.hasNext) {
-        val record = iter.next()
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null)
+      while (iterTimed.hasNext) {
+        val record = iterTimed.next()
         n += 1
         if (record._1 != Int.MaxValue) {
           val docId = FixedLengthText.field(record._2, docIDColumnIndex)
           pairs += ((record._1, docId))
         }
       }
-      metrics.reducerInAcc.add(System.nanoTime() - tIn)
 
       val sorted = pairs.sortBy(_._1)
       pairs.clear()
@@ -409,6 +563,8 @@ object NativeSparkJobsFunctions {
     localGraphRDD.mapPartitions { iter =>
       // Start tracking Reducer Job CPU time
       val start = System.nanoTime()
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null)
       
       // Get broadcasted value from Driver
       val ranksMap = broadcastRanks.value
@@ -419,8 +575,8 @@ object NativeSparkJobsFunctions {
       val cList = scala.collection.mutable.ArrayBuilder.make[Double]()
       val tList = scala.collection.mutable.ArrayBuilder.make[String]()
       
-      while(iter.hasNext) {
-        val record = iter.next()
+      while(iterTimed.hasNext) {
+        val record = iterTimed.next()
         cList += (ranksMap.getOrElse(record._1, 0.0))
         if (isFirstIter) tList += FixedLengthText.field(record._2, 1)
       }
@@ -454,11 +610,14 @@ object NativeSparkJobsFunctions {
     // We use standard Java ArrayBuilder. Because OALLOC ensures EVERY partition has exactly `n_r` records,
     // the ArrayBuilder in every TEE will execute the EXACT same number of insertions and trigger the EXACT same capacity expansions.
     var compactGraph = shuffledRDD.mapPartitions { iter =>
+        // Same shape as every reducer job: TimedIO.pull is REDUCER_IN, the region total is REDUCER_CPU.
+        val start = System.nanoTime()
+        val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null)
         // We use .next() for streaming read to avoid .toArray which will easily cause OOM
         val sList = scala.collection.mutable.ArrayBuilder.make[Int]()
         val tList = scala.collection.mutable.ArrayBuilder.make[String]()
-        while(iter.hasNext) {
-            val tuple = iter.next()
+        while(iterTimed.hasNext) {
+            val tuple = iterTimed.next()
             sList += (tuple._1)
             tList += FixedLengthText.field(tuple._2, 1)
         }
@@ -466,6 +625,7 @@ object NativeSparkJobsFunctions {
         val sources = sList.result()
         val targetStrs = tList.result()
         sList.clear(); tList.clear()
+        metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
         
         Iterator((sources, targetStrs))
     }.collect()

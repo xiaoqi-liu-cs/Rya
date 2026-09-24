@@ -19,7 +19,8 @@ object OpaqueProtocol {
       nGlobalTotal: Int,
       metrics: OpaqueMetrics,
       recordWidth: Int   // PUBLIC wire width of every record column sort ships (FixedLengthText)
-  )(implicit sc: SparkContext): (RDD[(Int, (Int, Array[Byte]))], COLUMNSORT.Layout) = {
+  // Returns (key, record) directly, the shape Rya and Weave return; the caller's .values strip is gone.
+  )(implicit sc: SparkContext): (RDD[(Int, Array[Byte])], COLUMNSORT.Layout) = {
 
     // ===============================================================================================
     // Step 1: Public layout (Opaque Sec. 5.1.2)

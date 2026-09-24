@@ -22,7 +22,7 @@ object RyaProtocol {
       metrics: RyaMetrics,
       nGlobalTotal: Int,
       recordBytes: Int   // PUBLIC wire size of every weaver -> reducer pair (FixedLengthText)
-  )(implicit sc: SparkContext): (RDD[(Int, Array[Byte])], Array[Int]) = {
+  )(implicit sc: SparkContext): (RDD[(Int, Array[Byte])], Array[Int], Array[Int]) = {
 
     // ===============================================================================================
     // Step 1: Random Shuffle (Mapper -> Weavers)
@@ -118,11 +118,11 @@ object RyaProtocol {
 
       // Streaming read ONLY keys to avoid .toArray GC Spiral of massive Record Strings
       val wKeysBuilder = scala.collection.mutable.ArrayBuilder.make[Int]()
-      val tIn = System.nanoTime()
-      while (iter.hasNext) {
-         wKeysBuilder += (iter.next()._1)
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, metrics.ohistInAcc, null)
+      while (iterTimed.hasNext) {
+         wKeysBuilder += (iterTimed.next()._1)
       }
-      metrics.ohistInAcc.add(System.nanoTime() - tIn)
 
       // Extract purely the records for this weaver
       val wKeys = wKeysBuilder.result()
@@ -154,6 +154,15 @@ object RyaProtocol {
 
     // [Spark: Broadcast the global histograms for OALLOC]
     val globalHistogramBroadcast = sc.broadcast(globalHistogram)
+
+    // real_counts(j): how many REAL pairs the balanced allocation below gives reducer j, in total.
+    // Each weaver derives its own share from the same Next-Fit pass; running that pass once on the
+    // trusted driver with the GLOBAL histogram as the local one yields the column sums directly.
+    // It is the array the Global Median job needs to locate the midpoint, and computeNextFit is the
+    // same branchless scan the weavers run, so no new data-dependent control flow is introduced.
+    val nrGlobalDriver = math.ceil(config.alpha * nGlobalTotal / config.numReducers).toInt
+    val (_, realCounts) =
+      OALLOC.computeNextFit(globalHistogram, globalHistogram, config.numReducers, config.numWeavers, nrGlobalDriver)
 
     // The input byte cache was created before RyaProtocol so that the String cache
     // can be released.  OHIST has now materialised recordsRDD_Shuffled; retain that
@@ -248,7 +257,8 @@ object RyaProtocol {
     localHistRDD = null
     oallocResultRDD = null
 
-    // Return final distributed RDD, globalHistogram back to RyaJobs for Reducer-Side computation.
-    (finalReducerRDD, globalHistogram)
+    // Return final distributed RDD, globalHistogram and real_counts back to RyaJobs for
+    // Reducer-Side computation. real_counts is what Global Median turns into (r_target, i_target).
+    (finalReducerRDD, globalHistogram, realCounts)
   }
 }

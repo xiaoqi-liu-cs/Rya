@@ -156,10 +156,17 @@ object WeavePrintResult {
           println(s"Sorted Key: ${record._1} | Data: ${record._2.mkString(",")}")
         }
       
-      case "median" =>
+      case "median" | "perkeymedian" =>
         // One row per DISTINCT KEY: the median of the values that key carries. The dummy slots that
         // keep every reducer's output volume constant have already been filtered out above.
         println(Console.CYAN + "      [Per-Key Median] one row per distinct key:" + Console.RESET)
+        sampleData.foreach { record =>
+          println(Console.GREEN + s"      Key: ${record._1} | median record: ${record._2.mkString(",")}" + Console.RESET)
+        }
+
+      case "globalmedian" =>
+        // ONE row for the whole dataset: the pair at the midpoint of the key-ordered data.
+        println(Console.CYAN + "      [Global Median] the midpoint pair of the whole dataset:" + Console.RESET)
         sampleData.foreach { record =>
           println(Console.GREEN + s"      Key: ${record._1} | median record: ${record._2.mkString(",")}" + Console.RESET)
         }

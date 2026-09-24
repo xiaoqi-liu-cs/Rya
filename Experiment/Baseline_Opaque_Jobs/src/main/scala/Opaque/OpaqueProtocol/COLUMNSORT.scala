@@ -207,7 +207,9 @@ object COLUMNSORT {
       numFields: Int,
       recordWidth: Int,
       outNanos: org.apache.spark.util.LongAccumulator,
-      inNanos: org.apache.spark.util.LongAccumulator
+      inNanos: org.apache.spark.util.LongAccumulator,
+      // COLSORT has no phase total, so the column build is charged to the CPU column explicitly.
+      sortNanos: org.apache.spark.util.LongAccumulator
   ): RDD[(Int, Column)] = {
     val Layout(s, r, _) = layout
 
@@ -218,6 +220,8 @@ object COLUMNSORT {
     }.partitionBy(new ColumnPartitioner(s))
 
     routed.mapPartitionsWithIndex({ (col, iter) =>
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, inNanos, null)
       val t0 = System.nanoTime()
       // Every column materializes exactly r slots, whether or not real records fill them, so the
       // allocation trace is identical across columns and across datasets. The number of arrivals is
@@ -225,8 +229,8 @@ object COLUMNSORT {
       val meta = new Array[Long](r)
       val recs = new Array[Array[Byte]](r)
       var i = 0
-      while (iter.hasNext) {
-        val (key, rec) = iter.next()._2
+      while (iterTimed.hasNext) {
+        val (key, rec) = iterTimed.next()._2
         meta(i) = (key.toLong << 32) | i.toLong
         recs(i) = rec
         i += 1
@@ -236,7 +240,7 @@ object COLUMNSORT {
         recs(i) = FixedLengthText.filler(numFields, recordWidth)
         i += 1
       }
-      inNanos.add(System.nanoTime() - t0)
+      sortNanos.add(System.nanoTime() - t0 - iterTimed.nanos)
       Iterator((col, (meta, recs)))
     }, preservesPartitioning = true)
   }
@@ -276,38 +280,47 @@ object COLUMNSORT {
       numCols: Int,
       dest: Long => Long,
       outNanos: org.apache.spark.util.LongAccumulator,
-      inNanos: org.apache.spark.util.LongAccumulator
+      inNanos: org.apache.spark.util.LongAccumulator,
+      // COLSORT has no phase total, so the column build is charged to the CPU column explicitly.
+      sortNanos: org.apache.spark.util.LongAccumulator
   ): RDD[(Int, Column)] = {
     val r = layout.r
     val routed = rdd.flatMap { case (col, (meta, recs)) =>
-      val t0 = System.nanoTime()
-      val out = new Array[(Int, (Int, Array[Byte]))](meta.length)
-      var i = 0
-      while (i < meta.length) {
-        val q = dest(col.toLong * r.toLong + i.toLong)
+    // Output built in 65536-record chunks, charged to COLSORT_OUT - the same shape RyaProtocol uses.
+      val TIMED_CHUNK = 65536
+      (0 until meta.length by TIMED_CHUNK).iterator.flatMap { off =>
+        val t0 = System.nanoTime()
+        val len = math.min(TIMED_CHUNK, meta.length - off)
+        val buf = new Array[(Int, (Int, Array[Byte]))](len)
+        var i = 0
         // Only the destination COLUMN carries algorithmic meaning: steps 3 and 5 sort the column
         // straight after this shuffle and rewrite every slot field anyway.
-        out(i) = ((q / r).toInt, ((meta(i) >> 32).toInt, recs(i)))
-        i += 1
+        while (i < len) {
+          val q = dest(col.toLong * r.toLong + (off + i).toLong)
+          buf(i) = ((q / r).toInt, ((meta(off + i) >> 32).toInt, recs(off + i)))
+          i += 1
+        }
+        outNanos.add(System.nanoTime() - t0)
+        buf.iterator
       }
-      outNanos.add(System.nanoTime() - t0)
-      out.iterator
     }.partitionBy(new ColumnPartitioner(numCols))
 
     routed.mapPartitionsWithIndex({ (col, iter) =>
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, inNanos, null)
       val t0 = System.nanoTime()
       val meta = new Array[Long](r)
       val recs = new Array[Array[Byte]](r)
       var i = 0
       // The index map is a bijection over the s*r slots that delivers exactly r records to every
       // column, so the arrival count is fixed by the layout and never by the data.
-      while (iter.hasNext) {
-        val (key, rec) = iter.next()._2
+      while (iterTimed.hasNext) {
+        val (key, rec) = iterTimed.next()._2
         meta(i) = (key.toLong << 32) | i.toLong
         recs(i) = rec
         i += 1
       }
-      inNanos.add(System.nanoTime() - t0)
+      sortNanos.add(System.nanoTime() - t0 - iterTimed.nanos)
       Iterator((col, (meta, recs)))
     }, preservesPartitioning = true)
   }
@@ -323,12 +336,13 @@ object COLUMNSORT {
       sortNanos: org.apache.spark.util.LongAccumulator,
       shuffleOutNanos: org.apache.spark.util.LongAccumulator,
       shuffleInNanos: org.apache.spark.util.LongAccumulator
-  )(implicit sc: SparkContext): RDD[(Int, (Int, Array[Byte]))] = {
+  // Returns (key, record) directly, the shape Rya and Weave return; the caller's .values strip is gone.
+  )(implicit sc: SparkContext): RDD[(Int, Array[Byte])] = {
 
     val Layout(s, r, _) = layout
 
     // ---- Step 0: pad the input to s columns of exactly r slots -----------------------------------
-    var cols = pad(recordsRDD, layout, numFields, recordWidth, shuffleOutNanos, shuffleInNanos)
+    var cols = pad(recordsRDD, layout, numFields, recordWidth, shuffleOutNanos, shuffleInNanos, sortNanos)
 
     // ---- Step 1 [sort]: sort each column ---------------------------------------------------------
     cols = sortColumns(cols, sortNanos)
@@ -336,7 +350,7 @@ object COLUMNSORT {
     // ---- Step 2 [shuffle]: transpose --------------------------------------------------------------
     // Read the r x s matrix column by column and write it back row by row: the item at column-major
     // position p lands at (row p/s, col p%s), i.e. column-major position (p%s)*r + p/s.
-    cols = permute(cols, layout, s, p => (p % s) * r.toLong + (p / s), shuffleOutNanos, shuffleInNanos)
+    cols = permute(cols, layout, s, p => (p % s) * r.toLong + (p / s), shuffleOutNanos, shuffleInNanos, sortNanos)
 
     // ---- Step 3 [sort] ---------------------------------------------------------------------------
     cols = sortColumns(cols, sortNanos)
@@ -344,7 +358,7 @@ object COLUMNSORT {
     // ---- Step 4 [shuffle]: untranspose (inverse of step 2) ---------------------------------------
     // The item at (row i, col j) is the q-th in row-major order, q = i*s + j, and returns to
     // column-major position q, i.e. (row q%r, col q/r).
-    cols = permute(cols, layout, s, p => ((p % r) * s.toLong + (p / r)), shuffleOutNanos, shuffleInNanos)
+    cols = permute(cols, layout, s, p => ((p % r) * s.toLong + (p / r)), shuffleOutNanos, shuffleInNanos, sortNanos)
 
     // ---- Step 5 [sort] ---------------------------------------------------------------------------
     cols = sortColumns(cols, sortNanos)
@@ -353,7 +367,7 @@ object COLUMNSORT {
     // Leighton's shift introduces one extra column s. Every item moves down by h = r/2 slots, the
     // h vacated slots at the top of column 0 are filled with -inf and the h trailing slots of the
     // new column s are filled with +inf. All s+1 columns hold exactly r items.
-    cols = shiftDown(cols, layout, numFields, recordWidth, shuffleOutNanos, shuffleInNanos)
+    cols = shiftDown(cols, layout, numFields, recordWidth, shuffleOutNanos, shuffleInNanos, sortNanos)
 
     // ---- Step 7 [sort]: sort each of the s+1 columns ---------------------------------------------
     cols = sortColumns(cols, sortNanos)
@@ -363,7 +377,7 @@ object COLUMNSORT {
     // the h items that would move past slot n-1 are exactly the +inf fillers, so both filler blocks
     // are dropped by position and the result is s columns of exactly r items, globally sorted in
     // column-major order.
-    shiftUpDirect(cols, layout, shuffleOutNanos, shuffleInNanos)
+    shiftUpDirect(cols, layout, shuffleOutNanos, shuffleInNanos, sortNanos)
   }
 
   // ===============================================================================================
@@ -375,25 +389,34 @@ object COLUMNSORT {
       numFields: Int,
       recordWidth: Int,
       outNanos: org.apache.spark.util.LongAccumulator,
-      inNanos: org.apache.spark.util.LongAccumulator
+      inNanos: org.apache.spark.util.LongAccumulator,
+      // COLSORT has no phase total, so the column build is charged to the CPU column explicitly.
+      sortNanos: org.apache.spark.util.LongAccumulator
   ): RDD[(Int, Column)] = {
     val Layout(s, r, _) = layout
     val h = layout.half
 
     val routed = rdd.flatMap { case (col, (meta, recs)) =>
-      val t0 = System.nanoTime()
-      val out = new Array[(Int, (Int, Array[Byte]))](meta.length)
-      var i = 0
-      while (i < meta.length) {
-        val q = col.toLong * r.toLong + i.toLong + h.toLong
-        out(i) = ((q / r).toInt, ((meta(i) >> 32).toInt, recs(i)))
-        i += 1
+    // Output built in 65536-record chunks, charged to COLSORT_OUT - the same shape RyaProtocol uses.
+      val TIMED_CHUNK = 65536
+      (0 until meta.length by TIMED_CHUNK).iterator.flatMap { off =>
+        val t0 = System.nanoTime()
+        val len = math.min(TIMED_CHUNK, meta.length - off)
+        val buf = new Array[(Int, (Int, Array[Byte]))](len)
+        var i = 0
+        while (i < len) {
+          val q = col.toLong * r.toLong + (off + i).toLong + h.toLong
+          buf(i) = ((q / r).toInt, ((meta(off + i) >> 32).toInt, recs(off + i)))
+          i += 1
+        }
+        outNanos.add(System.nanoTime() - t0)
+        buf.iterator
       }
-      outNanos.add(System.nanoTime() - t0)
-      out.iterator
     }.partitionBy(new ColumnPartitioner(s + 1))
 
     routed.mapPartitionsWithIndex({ (col, iter) =>
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, inNanos, null)
       val t0 = System.nanoTime()
       val meta = new Array[Long](r)
       val recs = new Array[Array[Byte]](r)
@@ -411,13 +434,13 @@ object COLUMNSORT {
       // column s, [0, r) for every middle column, holding r-h, h and r records respectively.
       // Step 7 sorts the column straight after, so the order inside that region is irrelevant.
       var w = if (col == 0) h else 0
-      while (iter.hasNext) {
-        val (key, rec) = iter.next()._2
+      while (iterTimed.hasNext) {
+        val (key, rec) = iterTimed.next()._2
         meta(w) = (key.toLong << 32) | w.toLong
         recs(w) = rec
         w += 1
       }
-      inNanos.add(System.nanoTime() - t0)
+      sortNanos.add(System.nanoTime() - t0 - iterTimed.nanos)
       Iterator((col, (meta, recs)))
     }, preservesPartitioning = true)
   }
@@ -429,8 +452,10 @@ object COLUMNSORT {
       rdd: RDD[(Int, Column)],
       layout: Layout,
       outNanos: org.apache.spark.util.LongAccumulator,
-      inNanos: org.apache.spark.util.LongAccumulator
-  ): RDD[(Int, (Int, Array[Byte]))] = {
+      inNanos: org.apache.spark.util.LongAccumulator,
+      // COLSORT has no phase total, so the column build is charged to the CPU column explicitly.
+      sortNanos: org.apache.spark.util.LongAccumulator
+  ): RDD[(Int, Array[Byte])] = {
     val Layout(s, r, _) = layout
     val h = layout.half
     val n = layout.totalSlots
@@ -441,34 +466,41 @@ object COLUMNSORT {
     // q as the routing key lets the reducer write each arrival into that exact
     // slot, so Figure 4 needs no fifth, non-paper sort after Step 8.
     val routed = rdd.flatMap { case (col, (meta, recs)) =>
+    // Output built in 65536-record chunks, charged to COLSORT_OUT - the same shape RyaProtocol uses.
+      val TIMED_CHUNK = 65536
+      (0 until meta.length by TIMED_CHUNK).iterator.flatMap { off =>
       val t0 = System.nanoTime()
-      val out = new Array[(Int, (Int, Array[Byte]))](meta.length)
+      val len = math.min(TIMED_CHUNK, meta.length - off)
+      val out = new Array[(Int, (Int, Array[Byte]))](len)
       var outSize = 0
       var i = 0
-      while (i < meta.length) {
-        val q = col.toLong * r.toLong + i.toLong - h.toLong
+      while (i < len) {
+        val q = col.toLong * r.toLong + (off + i).toLong - h.toLong
         // q < 0 drops the -inf block, q >= n drops the +inf block. Both are filler-only by
         // construction and both have exactly h members, so (s+1)*r - 2h = s*r items survive.
         // The two dropped blocks sit at fixed public positions, so this is not a data-dependent
         // filter: every column emits either r, r-h or r items by a rule that only reads `col`.
         if (q >= 0L && q < n) {
-          out(outSize) = (q.toInt, ((meta(i) >> 32).toInt, recs(i)))
+          out(outSize) = (q.toInt, ((meta(off + i) >> 32).toInt, recs(off + i)))
           outSize += 1
         }
         i += 1
       }
       outNanos.add(System.nanoTime() - t0)
       out.iterator.take(outSize)
+      }
     }.partitionBy(new PositionPartitioner(s, r))
 
     routed.mapPartitionsWithIndex({ (reducerId, iter) =>
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, inNanos, null)
       val t0 = System.nanoTime()
       val meta = new Array[Long](r)
       val recs = new Array[Array[Byte]](r)
       val base = reducerId.toLong * r.toLong
       var arrivals = 0
-      while (iter.hasNext) {
-        val (q, (key, rec)) = iter.next()
+      while (iterTimed.hasNext) {
+        val (q, (key, rec)) = iterTimed.next()
         val slot = (q.toLong - base).toInt
         require(slot >= 0 && slot < r, s"Step 8 routed position $q outside reducer $reducerId")
         meta(slot) = (key.toLong << 32) | slot.toLong
@@ -476,8 +508,20 @@ object COLUMNSORT {
         arrivals += 1
       }
       require(arrivals == r, s"Step 8 delivered $arrivals records to reducer $reducerId, expected $r")
-      inNanos.add(System.nanoTime() - t0)
-      Iterator.range(0, r).map(j => (reducerId, ((meta(j) >> 32).toInt, recs(j))))
+      sortNanos.add(System.nanoTime() - t0 - iterTimed.nanos)
+      // Returns (key, record) directly, the shape Rya and Weave return; the caller's .values strip is gone.
+      // Output built in 65536-record chunks, charged to COLSORT_OUT - the same shape RyaProtocol uses.
+      val OUT_CHUNK = 65536
+      (0 until r by OUT_CHUNK).iterator.flatMap { off =>
+        val tOut = System.nanoTime()
+        val len = math.min(OUT_CHUNK, r - off)
+        val buf = new Array[(Int, Array[Byte])](len)
+        var i = 0
+        // Every slot is a fixed-length byte array, real and filler alike: one reference copy each.
+        while (i < len) { buf(i) = ((meta(off + i) >> 32).toInt, recs(off + i)); i += 1 }
+        outNanos.add(System.nanoTime() - tOut)
+        buf.iterator
+      }
     }, preservesPartitioning = true)
   }
 

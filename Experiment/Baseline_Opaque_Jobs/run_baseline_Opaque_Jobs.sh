@@ -65,11 +65,12 @@ export BITONIC_BLOCK_KB="256"
 
 # ------------ [Configure Reducer-side Job] --------------
 # The specific Reducer-side Job to run.
-# Options: "histogram", "globalsort", "pagerank".  
+# Options: "histogram", "globalsort", "globalmedian", "pagerank".
+#          Opaque runs "globalmedian" (a PUBLIC rank of its already globally sorted output) but
+#          not "perkeymedian" / "invertedindex", which are per-key non-associative reduces.  
 # Set REDUCER_JOB="" to skip the Reducer-Side Job, only do Opaque Shuffle
 # Opaque does not support Non-Associative jobs (like Median & InvertedIndex) since the same keys will be split to different workers.
-#export REDUCER_JOBS=",histogram,globalsort,pagerank" # Can choose multiple REDUCER_JOB to run step by step.
-export REDUCER_JOBS=",globalsort"
+export REDUCER_JOBS=",histogram,globalsort,globalmedian,pagerank" # Can choose multiple REDUCER_JOB to run step by step.
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------

@@ -183,12 +183,8 @@ object WeaveJobs {
       // repeated measurements stop being comparable. A site-wide spark-defaults.conf on a real cluster often overrides them.
       .set("spark.speculation", "false")
       .set("spark.dynamicAllocation.enabled", "false")
-      // ============== 👇👇👇 Modify START 👇👇👇 ==============
-      // Reason: SparkConf.registerKryoClasses() also sets spark.serializer to
-      //         KryoSerializer, so this call would silently undo the JavaSerializer
-      //         selected above. Disabled, not deleted.  |  Approved: 2026-09-19
+      // registerKryoClasses() also sets spark.serializer to Kryo, which would undo the JavaSerializer above.
       // .registerKryoClasses(Array(classOf[Array[Int]], classOf[Array[Array[String]]], classOf[Array[(Int, Int)]]))
-      // ============== 👆👆👆  Modify END  👆👆👆 ==============
       
 
     // Apply strict Direct RPC parameters ONLY for ITERATIVE algorithms (PAGERANK) to 
@@ -459,13 +455,10 @@ object WeaveJobs {
             // Load base Weave Config (will be dynamically reloaded for each InputFile, numWorkers and ReducerJob)
 			val config = WeaveConfig.load(isPrint = true)
             // PUBLIC wire size of every weaver -> reducer pair: the largest encoded record, or ALLOC's dummy.
-            // ============== 👇👇👇 Modify START 👇👇👇 ==============
-            // Reason: same record format and same shuffle wire shape as Opaque and as the official Weave
-//         prototype: FixedLengthText records and (dest, (key, rec)) pairs.  |  Approved: 2026-09-19
+            // Same record format and wire shape as Opaque and the official Weave prototype.
             val recordBytes = math.max(recordsRDD.map(r => FixedLengthText.width(r._2)).max(),
                                        FixedLengthText.width(Array.fill(numFields)("DUMMY")))
             println(s"[Config] RECORD_BYTES         : $recordBytes   (FixedLengthText; every weaver -> reducer pair is padded to this width)\n")
-            // ============== 👆👆👆  Modify END  👆👆👆 ==============
 
             // Weave's per-key median emits min(k, n) slots per reducer, the same public length as Rya
             // k = number of distinct keys, computed exactly as RyaJobs computes numUniqueKeys
@@ -477,8 +470,10 @@ object WeaveJobs {
             var inRecords: Array[Array[String]] = null
             if (config.checkCorrectness) {
                 inKeys = recordsRDD.map(_._1).collect()
-                // Only the per-key median needs the input VALUES.
-                if (config.jobType.toLowerCase == "median") inRecords = recordsRDD.map(_._2).collect()
+                // Only the per-key median needs the input VALUES; Global Median is verified on the
+                // KEY order alone.
+                val jt = config.jobType.toLowerCase
+                if (jt == "median" || jt == "perkeymedian") inRecords = recordsRDD.map(_._2).collect()
             }
             
             // Spark Accumulators to avoid attaching execution times to records.
@@ -509,11 +504,8 @@ object WeaveJobs {
                   val started = System.nanoTime()
                   while (iter.hasNext && bufferSize < chunkSize) {
                     val (key, record) = iter.next()
-                    // ============== 👇👇👇 Modify START 👇👇👇 ==============
-                    // Reason: same record format and same shuffle wire shape as Opaque and as the official Weave
-//         prototype: FixedLengthText records and (dest, (key, rec)) pairs.  |  Approved: 2026-09-19
+                    // Same record format and wire shape as Opaque and the official Weave prototype.
                     buffer(bufferSize) = (key, FixedLengthText.encode(record, recordBytes))
-                    // ============== 👆👆👆  Modify END  👆👆👆 ==============
                     bufferSize += 1
                   }
                   val elapsed = System.nanoTime() - started
@@ -586,7 +578,7 @@ object WeaveJobs {
             val resTuple = NonObliviousJobsFunctions.runReducerJob(
               config.jobType, finalReducerRDD, metrics, config.numReducers, config.docIDColumnIndex, numFields, nGlobalTotal,
               globalHistogram, config.alpha, config.delta,
-              numUniqueKeys, config.beta
+              numUniqueKeys, config.beta, recordBytes
             )
             jobRunRDD = resTuple._1
             jobResultRDD = resTuple._2

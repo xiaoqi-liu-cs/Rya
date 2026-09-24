@@ -94,9 +94,10 @@ object OAGG {
       var lastCount = 0
       var seenReal = false
 
-      val tIn = System.nanoTime()
-      while (iter.hasNext) {
-        val key = iter.next()._1
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null)
+      while (iterTimed.hasNext) {
+        val key = iterTimed.next()._1
         if (key != DUMMY_KEY) {
           if (!seenReal) {
             // "the partition's first row"
@@ -114,7 +115,6 @@ object OAGG {
         }
       }
 
-      metrics.reducerInAcc.add(System.nanoTime() - tIn)
       metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
       Iterator(Boundary(partIdx, firstKey, lastKey, lastCount, !seenReal))
     }.collect().sortBy(_.partIdx)
@@ -198,9 +198,10 @@ object OAGG {
       var pending: (Int, Int) = null // (key, total) waiting to be emitted at the group's last row
 
       // Stage 4's scan is the read loop, so it is charged to shuffle-in (see stage2).
-      val tIn = System.nanoTime()
-      while (iter.hasNext) {
-        val key = iter.next()._1
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null)
+      while (iterTimed.hasNext) {
+        val key = iterTimed.next()._1
         val isReal = key != DUMMY_KEY
 
         if (isReal && !started) {
@@ -226,7 +227,6 @@ object OAGG {
           out += ((DUMMY_KEY, Array("DUMMY", "-1")))
         }
       }
-      metrics.reducerInAcc.add(System.nanoTime() - tIn)
 
       var result = out.result()
 

@@ -543,12 +543,9 @@ object OpaqueJobs {
             // ===============================================================================================
             println(s"\n[Step 1] Executing OPAQUE Protocol ...")
             
-            // Note: finalReducerRDD_Raw contains Tuple: (ReducerID, (Key, RecordArray))
+            // Returns (key, record) directly, the shape Rya and Weave return; the caller's .values strip is gone.
             // `layout` is the public column sort geometry (s, r, N).
-            var (finalReducerRDD_Raw, layout) = OpaqueProtocol.runOpaque(recordsBytesRDD, config, numFields, nGlobalTotal, metrics, recordWidth)
-            // By extracting only the .values, we transform the structure to RDD[(Int, Array[Byte])]:
-            // (Key, fixed-width record bytes).
-            var finalReducerRDD = finalReducerRDD_Raw.values
+            var (finalReducerRDD, layout) = OpaqueProtocol.runOpaque(recordsBytesRDD, config, numFields, nGlobalTotal, metrics, recordWidth)
             
             // In industry, DO NOT persist an RDD unless it is strictly consumed by MULTIPLE downstream actions.
             // finalReducerRDD will be used in checkCorrectness, thus we persist it to prevent recomputations of Opaque Protocol.
@@ -568,7 +565,7 @@ object OpaqueJobs {
             
             val resTuple = OpaqueJobsFunctions.runReducerJob(
               config.jobType, finalReducerRDD, metrics, config.numReducers,
-              nGlobalTotal, layout, numFields
+              nGlobalTotal, layout, numFields, recordWidth
             )
             jobRunRDD = resTuple._1
             jobResultRDD = resTuple._2
@@ -696,7 +693,7 @@ object OpaqueJobs {
             if(jobRunRDD != null) { jobRunRDD = null }
             if(jobResultRDD != null) { jobResultRDD = null }
             if(finalReducerRDD != null) { finalReducerRDD = null }
-            if(finalReducerRDD_Raw != null) { finalReducerRDD_Raw = null }
+            // No intermediate RDD left to release: the protocol returns (key, record) directly.
             if(recordsBytesRDD != null) { recordsBytesRDD = null }
             if(recordsRDD != null) { recordsRDD = null }
             // Destroys the entire SparkContext & BlockManager.

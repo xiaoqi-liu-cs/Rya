@@ -19,6 +19,7 @@ object OpaqueJobsCheckCorrectness {
       case "histogram" =>
         checkHistogramRDD(jobResultRDD, inKeys)
       case "globalsort" => checkGlobalSort(jobResultRDD, inKeys)
+      case "globalmedian" => checkGlobalMedian(finalCollectedData, inKeys)
       case "pagerank" => 
         // inKeys.distinct.length ONLY counts Source Nodes!
         // In real-world graphs (like Pokec), there are hundreds of thousands of Sink Nodes (Targets only).
@@ -149,6 +150,41 @@ object OpaqueJobsCheckCorrectness {
       println(Console.GREEN + s"      [✓] Histogram Check 3 Passed: every key's count equals its input frequency." + Console.RESET)
     else
       println(Console.RED + s"      [X] Histogram Check 3 FAILED: $wrong key(s) carry a wrong count." + Console.RESET)
+  }
+
+  // ===============================================================================================
+  // Check Correctness for Global Median
+  // The job returns ONE pair: the element at rank floor(N/2) of the key-ordered dataset. The check
+  // recomputes that rank in the clear from the input keys.
+  //
+  // Only the KEY is verified. When several records share the median key, which of them sits at
+  // rank floor(N/2) depends on how the sort broke the tie, so the record is not unique while the
+  // key is. The check therefore also reports the record that came back.
+  // ===============================================================================================
+  def checkGlobalMedian(finalCollectedData: Array[(Int, Array[String])], inKeys: Array[Int]): Unit = {
+    println("\n      [Check Correctness] Validating Global Median...")
+    if (inKeys == null || inKeys.isEmpty) {
+      println(Console.RED + "      [X] Failed: no input keys!" + Console.RESET); return
+    }
+    if (finalCollectedData == null || finalCollectedData.length != 1) {
+      println(Console.RED + s"      [X] Failed: expected exactly 1 result pair, got " +
+              s"${if (finalCollectedData == null) 0 else finalCollectedData.length}." + Console.RESET)
+      return
+    }
+    val n = inKeys.length
+    val expectedKey = inKeys.sorted.apply(n / 2)
+    val gotKey = finalCollectedData(0)._1
+    val gotRec = finalCollectedData(0)._2
+
+    println(f"      N=$n, median rank=${n / 2}, expected key=$expectedKey, got key=$gotKey")
+    if (gotKey == Int.MaxValue) {
+      println(Console.RED + "      [X] Global Median Check FAILED: the returned pair is a DUMMY." + Console.RESET)
+    } else if (gotKey != expectedKey) {
+      println(Console.RED + s"      [X] Global Median Check FAILED: expected key $expectedKey, got $gotKey." + Console.RESET)
+    } else {
+      println(Console.GREEN + s"      [OK] Global Median Check Passed: rank ${n / 2} of $n carries key " +
+              s"$expectedKey; record = ${gotRec.mkString(",")}" + Console.RESET)
+    }
   }
 
   // ===============================================================================================

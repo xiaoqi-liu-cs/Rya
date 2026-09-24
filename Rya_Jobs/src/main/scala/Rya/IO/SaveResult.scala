@@ -63,7 +63,8 @@ object SaveResult {
     config.jobType.toLowerCase match {
       case "histogram" => saveHistogram(finalCollectedData)
       case "globalsort" | "" | "none" => saveRecords(jobResultRDD, originalHeader, numFields)
-      case "median" => saveMedian(jobResultRDD, originalHeader)
+      case "median" | "perkeymedian" => savePerKeyMedian(jobResultRDD, originalHeader)
+      case "globalmedian" => saveGlobalMedian(finalCollectedData, originalHeader)
       case "invertedindex" => saveInvertedIndex(jobResultRDD, numFields)
       case "pagerank" => savePageRank(jobResultRDD, numFields)
       case _ => println(Console.YELLOW + s"      [!] No save method implemented for ${config.jobType}." + Console.RESET)
@@ -114,18 +115,30 @@ object SaveResult {
     }
   }
   // ===============================================================================================
-  // Median (per key)
+  // Per-Key Median: one row per distinct key
   // ===============================================================================================
-  private def saveMedian(rdd: RDD[(Int, Array[String])], header: Array[String]): Unit = {
+  private def savePerKeyMedian(rdd: RDD[(Int, Array[String])], header: Array[String]): Unit = {
     if (rdd == null) return
     val medians = rdd.filter(_._1 != Int.MaxValue).collect().sortBy(_._1)
     if (medians.isEmpty) return
-    val outputFile = new File("./Reducer_Results/median.csv")
+    val outputFile = new File("./Reducer_Results/median_perkey.csv")
     val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
     bw.write(DataLoader.formatCsvRow(header) + "\n")
     medians.foreach { case (_, rec) => bw.write(DataLoader.formatCsvRow(rec) + "\n") }
     bw.close()
     println(Console.GREEN + s"      [OK] Saved ${medians.length} per-key medians to ${outputFile.getPath}" + Console.RESET)
+  }
+  // ===============================================================================================
+  // Global Median: the single midpoint pair, assembled on the driver
+  // ===============================================================================================
+  private def saveGlobalMedian(finalCollectedData: Array[(Int, Array[String])], header: Array[String]): Unit = {
+    if (finalCollectedData == null || finalCollectedData.isEmpty) return
+    val outputFile = new File("./Reducer_Results/median_global.csv")
+    val bw = new java.io.BufferedWriter(new java.io.FileWriter(outputFile))
+    bw.write(DataLoader.formatCsvRow(header) + "\n")
+    finalCollectedData.foreach { case (_, rec) => bw.write(DataLoader.formatCsvRow(rec) + "\n") }
+    bw.close()
+    println(Console.GREEN + s"      [OK] Saved the global median to ${outputFile.getPath}" + Console.RESET)
   }
   // ===============================================================================================
   // Inverted Index (per key)

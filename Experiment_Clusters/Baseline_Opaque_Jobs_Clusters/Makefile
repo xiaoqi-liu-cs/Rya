@@ -40,24 +40,24 @@ endif
 # Without this prerequisite make sees only the template and this Makefile, finds both
 # unchanged, and happily reuses the stale signature.
 opaque-driver.manifest: $(TEMPLATE) Makefile $(JAVA_HOME)/bin/java
-        gramine-manifest \
-                -Dlog_level=error \
-                -Djava_home=$(JAVA_HOME) \
-                -Dspark_home=$(SPARK_HOME) \
-                -Drya_root=$(RYA_ROOT) \
-                -Dworker_dir=$(SPARK_HOME)/work \
-                -Dscript_dir=$(CURDIR) \
-                -Dstart_dir=$(CURDIR) \
-                -Dspark_local_ip=$(LOCAL_IP) \
-                -Darch_libdir=/lib/x86_64-linux-gnu \
-                -Denclave_size=$(ENCLAVE_SIZE) \
-                -Dmax_threads=$(MAX_THREADS) \
-                $< $@
+	gramine-manifest \
+		-Dlog_level=error \
+		-Djava_home=$(JAVA_HOME) \
+		-Dspark_home=$(SPARK_HOME) \
+		-Drya_root=$(RYA_ROOT) \
+		-Dworker_dir=$(SPARK_HOME)/work \
+		-Dscript_dir=$(CURDIR) \
+		-Dstart_dir=$(CURDIR) \
+		-Dspark_local_ip=$(LOCAL_IP) \
+		-Darch_libdir=/lib/x86_64-linux-gnu \
+		-Denclave_size=$(ENCLAVE_SIZE) \
+		-Dmax_threads=$(MAX_THREADS) \
+		$< $@
 
 opaque-driver.manifest.sgx: opaque-driver.manifest
-        gramine-sgx-sign --manifest $< --output $@
+	gramine-sgx-sign --manifest $< --output $@
 
 clean:
-        rm -f opaque-driver.manifest opaque-driver.manifest.sgx opaque-driver.sig
+	rm -f opaque-driver.manifest opaque-driver.manifest.sgx opaque-driver.sig
 
 .PHONY: all clean

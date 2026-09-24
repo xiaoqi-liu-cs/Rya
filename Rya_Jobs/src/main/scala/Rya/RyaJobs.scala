@@ -505,7 +505,9 @@ object RyaJobs {
             var inRecords: Array[Array[String]] = null
             if (config.checkCorrectness) {
                 inKeys = recordsRDD.map(_._1).collect()
-                if (config.jobType.toLowerCase == "median") inRecords = recordsRDD.map(_._2).collect()
+                // Global Median is verified on the KEY order alone, so it needs no input values.
+                val jt = config.jobType.toLowerCase
+                if (jt == "median" || jt == "perkeymedian") inRecords = recordsRDD.map(_._2).collect()
                 // Only used for checkCorrectness, thus not violate obliviousness
                 globalKeys = inKeys.distinct.sorted
             }
@@ -587,7 +589,7 @@ object RyaJobs {
             println(s"\n[Step 1] Executing RYA Protocol ...")
 
             // finalReducerRDD: (Key, FixedLengthText bytes), already partitioned by reducer
-            var (finalReducerRDD, globalHistogram) = RyaProtocol.runRya(recordsBytesRDD, config, numFields, numUniqueKeys, metrics, nGlobalTotal, recordBytes)
+            var (finalReducerRDD, globalHistogram, realCounts) = RyaProtocol.runRya(recordsBytesRDD, config, numFields, numUniqueKeys, metrics, nGlobalTotal, recordBytes)
 
             // In industry, DO NOT persist an RDD unless it is strictly consumed by MULTIPLE downstream actions.
             // finalReducerRDD will be used in checkCorrectness, thus we persist it to prevent recomputations of Weave Protocol.
@@ -607,7 +609,8 @@ object RyaJobs {
 
             val resTuple = JobsFunctions.runReducerJob(
               config.jobType, finalReducerRDD, metrics, config.numReducers,
-              nGlobalTotal, globalHistogram, config.alpha, config.docIDColumnIndex, numFields
+              nGlobalTotal, globalHistogram, realCounts, config.alpha, config.docIDColumnIndex,
+              numFields, recordBytes
             )
             jobRunRDD = resTuple._1
             jobResultRDD = resTuple._2
