@@ -276,8 +276,8 @@ prepare_mode
 echo "===================================================================="
 
 # Initialize a clean set of named timing result files for this loops run.
-# Main temporarily links result_plot/result.csv to the active arm's CSV when
-# the original arm SaveResult code writes timings. It removes that link later.
+# Main sets RESULT_CSV_PATH for each arm, so its SaveResult writes timings
+# directly to its own named CSV without a filesystem link.
 # Preserve files from a prior run in one timestamped archive directory.
 mkdir -p result_plot logs Reducer_Results
 archive="result_plot/archive/$(date +%Y%m%d-%H%M%S)-$$"
@@ -312,7 +312,6 @@ rollback_results() {
             die "Cannot restore missing result_plot/$arm.csv after a failed attempt"
         fi
     done
-    if [[ -L result_plot/result.csv ]]; then rm -f result_plot/result.csv; fi
 }
 
 # [Outer Loop: Iterate over multiple Groups]

@@ -14,12 +14,10 @@
 // Everything else (INPUT_FILES, KEY_COLUMN_NAMES, REDUCER_JOBS, NUM_WORKERS, REPETITIONS, ...) is
 // read by the arms themselves, unchanged, so one group's configuration applies to every arm in it.
 //
-// Each arm still writes result_plot/result.csv. Before calling it, this driver points that name
-// at result_plot/<arm>.csv. It also changes OPAQUE_LOCAL_SORT on the driver and in the executor
-// JVM options before creating each Opaque SparkContext.
+// Before calling each arm, this driver sets RESULT_CSV_PATH to result_plot/<arm>.csv. Each arm's
+// SaveResult class reads that property when writing timing metrics. It also changes
+// OPAQUE_LOCAL_SORT on the driver and in the executor JVM options before each Opaque SparkContext.
 // =================================================================================================
-import java.nio.file.{Files, LinkOption, Path, Paths}
-
 object Main {
 
   // The experiment names EXPERIMENTS accepts, in canonical spelling. Matching ignores case, spaces,
@@ -62,37 +60,19 @@ object Main {
   private val KnownJobs = Set("", "none", "histogram", "globalsort", "globalmedian", "median",
                               "perkeymedian", "invertedindex", "pagerank")
 
-  private val resultDir = Paths.get("result_plot")
-  private val resultLink = resultDir.resolve("result.csv")
-
   private def restoreProperty(key: String, value: Option[String]): Unit = value match {
     case Some(v) => sys.props.put(key, v)
     case None => sys.props.remove(key)
   }
 
-  // The four unchanged SaveResult classes all write ./result_plot/result.csv. A relative symlink
-  // switches the destination without changing their code. Keep an older regular result.csv if one
-  // exists (for example from a single-arm run in this directory).
-  private def routeResultCsv(name: String): Unit = {
-    Files.createDirectories(resultDir)
-    if (Files.exists(resultLink, LinkOption.NOFOLLOW_LINKS)) {
-      if (Files.isSymbolicLink(resultLink)) Files.delete(resultLink)
-      else {
-        var backup: Path = null
-        do {
-          backup = resultDir.resolve(s"result_before_4arms_${System.currentTimeMillis()}_${java.util.UUID.randomUUID()}.csv")
-        } while (Files.exists(backup, LinkOption.NOFOLLOW_LINKS))
-        Files.move(resultLink, backup)
-        println(s"[Main] Preserved existing result.csv as $backup")
-      }
-    }
-    Files.createSymbolicLink(resultLink, Paths.get(s"$name.csv"))
-  }
-
   private def runArm(name: String, jobs: String, executorOptions: Option[String]): Unit = {
     // The arms read REDUCER_JOBS themselves; give each one only the jobs it can run.
     sys.props.put("REDUCER_JOBS", jobs)
-    routeResultCsv(name)
+    // SaveResult writes on the driver. Select a real CSV file for each run, including
+    // Opaque's two sort modes, without requiring filesystem links inside Gramine.
+    val resultDir = new java.io.File("./result_plot")
+    require(resultDir.isDirectory || resultDir.mkdirs(), s"Cannot create ${resultDir.getPath}")
+    sys.props.put("RESULT_CSV_PATH", s"./result_plot/$name.csv")
 
     // SparkConf(loadDefaults=true) reads spark.* system properties for every new SparkContext.
     // The shell supplies the shared executor options as a driver property so we can append the
@@ -150,6 +130,7 @@ object Main {
 
     val originalSort = sys.props.get("OPAQUE_LOCAL_SORT")
     val originalExecutorOptions = sys.props.get("spark.executor.extraJavaOptions")
+    val originalResultCsvPath = sys.props.get("RESULT_CSV_PATH")
     val executorOptions = sys.props.get("ALL_ARMS_EXECUTOR_JAVA_OPTIONS").orElse(originalExecutorOptions)
 
     println("=========================================================================")
@@ -198,7 +179,7 @@ object Main {
       sys.props.put("REDUCER_JOBS", allJobs)
       restoreProperty("OPAQUE_LOCAL_SORT", originalSort)
       restoreProperty("spark.executor.extraJavaOptions", originalExecutorOptions)
-      if (Files.isSymbolicLink(resultLink)) Files.delete(resultLink)
+      restoreProperty("RESULT_CSV_PATH", originalResultCsvPath)
     }
 
     println("=========================================================================")

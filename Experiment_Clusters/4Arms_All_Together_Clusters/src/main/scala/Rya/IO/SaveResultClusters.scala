@@ -11,15 +11,15 @@ object SaveResultClusters {
   // ===============================================================================================
   // Columns: every phase contributes IN / CPU / OUT / TOTAL, in that order, so that a spreadsheet
   // can compare the CPU columns of the four baselines directly. NOTE: the header changed when the
-  // breakdown was introduced - delete an old ./result_plot/result.csv before the first new run,
-  // otherwise the rows will not line up with the header already in the file.
+  // breakdown was introduced - archive older CSVs with a different header before a new run.
+  // Main sets RESULT_CSV_PATH for the combined experiment; standalone runs keep result.csv.
   def saveMetricsCsv(config: RyaConfig, currentFileName: String, repStr: String,
                      phases: Seq[PhaseTime], reducer: PhaseTime, totalWallClock: Double,
                      jvmGCTime: Double, shuffleReadMB: Double, shuffleWriteMB: Double,
                      fetchWaitTime: Double, writeTime: Double,
                      memSpillMB: Double, diskSpillMB: Double, serTimeSec: Double): Unit = {
 
-    val csvFile = new File("./result_plot/result.csv")
+    val csvFile = new File(sys.props.getOrElse("RESULT_CSV_PATH", "./result_plot/result.csv"))
     val needsHeader = !csvFile.exists()
     val fwCsv = new java.io.FileWriter(csvFile, true)
 
