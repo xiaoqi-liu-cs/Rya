@@ -1,25 +1,51 @@
 #!/bin/bash
+set -e
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # ==============================================================================
 # RYA Protocol Config & Run
 # ==============================================================================
+# Stage 1 is the default; the small stage 2/3 wrappers pass their number here.
+if [ "$#" -gt 1 ]; then
+    echo "Usage: $0 [1|2|3]" >&2
+    exit 2
+fi
+stage="${1:-1}"
 
 # =============== [CONFIGURATION SECTION] ================
 # -------------- [Configure Execution Mode] --------------
 # Execution Mode Selection: "native" (no gramine), "direct" (gramine-direct), or "sgx" (gramine-sgx)
-EXEC_MODE="sgx"
+EXEC_MODE="${EXEC_MODE:-sgx}"
 
 # --------------------- [re-build?] ----------------------
-# Only rebuild java .jar, we will always refresh SGX manifest/signature
-export RE_BUILD="true"
+# Rebuild the Rya jar once on stage 1; stage 2/3 and retries reuse it.
+RE_BUILD="false"
+if [ "$stage" = "1" ]; then RE_BUILD="true"; fi
 # --------------------------------------------------------
 
 # ------------------ [Configure Input] -------------------
 # Gramine SGX only supports exact address, no "../../"
 export INPUT_DIRECTORY="/home/cc/Rya/Python_Generate_Data/data_benchmark/"
 # Can contain one file or multiple comma-separated files
-export INPUT_FILES="random_2^26Rows_2^20Keys_2Cols.csv,identical5%_2^26Rows_2^20Keys_2Cols.csv,identical10%_2^26Rows_2^20Keys_2Cols.csv,identical15%_2^26Rows_2^20Keys_2Cols.csv,identical20%_2^26Rows_2^20Keys_2Cols.csv,identical25%_2^26Rows_2^20Keys_2Cols.csv,identical30%_2^26Rows_2^20Keys_2Cols.csv,identical35%_2^26Rows_2^20Keys_2Cols.csv,identical40%_2^26Rows_2^20Keys_2Cols.csv,identical45%_2^26Rows_2^20Keys_2Cols.csv,identical50%_2^26Rows_2^20Keys_2Cols.csv"
-export KEY_COLUMN_NAMES="column0,column0,column0,column0,column0,column0,column0,column0,column0,column0,column0"
+TIMING_ROWS_POWER="27"
+TIMING_KEYS_POWER="20"
+# Only the current group's files are checked; later groups may still be generating.
+case "$stage" in
+    1) timing_distributions=(random 'identical30%' 'identical49%'); next_script="run_baseline_Weave_Jobs_Timing2.sh" ;;
+    2) timing_distributions=('identical10%' 'identical20%' 'identical40%'); next_script="run_baseline_Weave_Jobs_Timing3.sh" ;;
+    3) timing_distributions=('identical5%' 'identical15%' 'identical25%' 'identical35%' 'identical45%'); next_script="" ;;
+    *) echo "[Error] Unknown Rya stage: $stage" >&2; exit 2 ;;
+esac
+timing_files=()
+timing_keys=()
+for distribution in "${timing_distributions[@]}"; do
+    timing_files+=("${distribution}_2^${TIMING_ROWS_POWER}Rows_2^${TIMING_KEYS_POWER}Keys_2Cols.csv")
+    timing_keys+=("column0")
+done
+export INPUT_FILES="$(IFS=,; echo "${timing_files[*]}")"
+export KEY_COLUMN_NAMES="$(IFS=,; echo "${timing_keys[*]}")"
+export NUM_UNIQUE_KEYS="$((2 ** TIMING_KEYS_POWER))"
 # --------------------------------------------------------
 
 # ------------- [Configure Spark MapReduce] --------------
@@ -58,7 +84,7 @@ export BITONIC_BLOCK_KB="256"
 
 # ------------------- [Configure Rya] --------------------
 export BATCH_SIZE="numUniqueKeys" # Batch Size for OHIST
-export ALPHA="2"                   # Dummy factor for OALLOC
+export ALPHA="2.0"                 # 49% hot key fits after OALLOC's fixed per-pair reserve.
 # --------------------------------------------------------
 
 # ------------ [Configure Reducer-side Job] --------------
@@ -109,7 +135,7 @@ export SAVE_RESULT="false"         # Set to "true" to save the result to Reducer
 export REPETITIONS="4"
 # Allow system to sleep while release memory between every repetition,
 # otherwise, it's easy to get OOM and killed by system when memory is not enough.
-export SLEEPING_TIME="20000"       # Milliseconds, here "3000" -> 3s
+export SLEEPING_TIME="10000"       # Milliseconds between runs.
 # --------------------------------------------------------
 
 # ------------------ [Configure Memory] ------------------
@@ -137,6 +163,10 @@ export MEMORY_MONITOR="false"
 # ===================================================================
 # Pre-check all Input Files and Key Column Names before Experiment
 # ===================================================================
+if [ ! -f ./Makefile ]; then
+    echo "[Error] Run this script from Rya_Jobs_Timing/." >&2
+    exit 2
+fi
 echo -e "\n===================================================================="
 echo "0. Validating Input Files and Key Columns..."
 IFS=',' read -r -a files_array <<< "$INPUT_FILES"
@@ -156,6 +186,13 @@ for i in "${!files_array[@]}"; do
         echo "[Error] File does not exist: $full_path"
         exit 1
     fi
+    expected_bytes=$(( 16 * ((2 ** TIMING_ROWS_POWER) + 1) ))
+    actual_bytes=$(stat -Lc %s "$full_path")
+    if [ "$actual_bytes" -ne "$expected_bytes" ]; then
+        echo "[Error] Wrong size for $full_path: $actual_bytes bytes, expected $expected_bytes." >&2
+        echo "        Regenerate it with Python_Generate_Data/generate_selected_timing_inputs.sh." >&2
+        exit 1
+    fi
 
     # Read the first line (header) and strip carriage returns (\r)
     header=$(head -n 1 "$full_path" | tr -d '\r')
@@ -170,6 +207,9 @@ for i in "${!files_array[@]}"; do
 done
 echo "All Input Files validated successfully."
 echo "===================================================================="
+
+# A crashed group is retried until it has run MAX_RETRIES times in total.
+MAX_RETRIES=3
 
 # Make sure these working directory exist for SGX mount.
 mkdir -p "$PWD/Reducer_Results"
@@ -219,12 +259,11 @@ echo -e "\n===================================================================="
 echo "2. Preparing Environment: Mode = ${EXEC_MODE^^} (via Makefile)..."
 if [ "$EXEC_MODE" == "sgx" ]; then
     echo "Building Gramine SGX Signature..."
-    make clean
+    # make refreshes a stale signature; unchanged JARs reuse the existing one across stages.
     make SGX=1
     RUN_CMD="gramine-sgx"
 elif [ "$EXEC_MODE" == "direct" ]; then
     echo "Building Gramine Direct Manifest..."
-    make clean
     make SGX=0
     RUN_CMD="gramine-direct"
 else
@@ -249,12 +288,41 @@ echo "Reducer Jobs: ${REDUCER_JOBS:-"Skip Reducer Jobs (Only Rya MapReduce Shuff
 echo "alpha: $ALPHA"
 echo -e "====================================================================\n"
 
+# Keep each group's CSV output atomic across attempts: a failed JVM may have
+# appended some inputs before it crashed, so remove only that attempt's rows.
+result_files=("$PWD/result_plot/result.csv" "$PWD/result_plot/result_per_worker.csv")
+result_sizes=()
+for result_file in "${result_files[@]}"; do
+    if [ -f "$result_file" ]; then
+        result_sizes+=("$(stat -c %s "$result_file")")
+    else
+        result_sizes+=(-1)
+    fi
+done
+rollback_partial_results() {
+    for i in "${!result_files[@]}"; do
+        if [ "${result_sizes[$i]}" -eq -1 ]; then
+            rm -f -- "${result_files[$i]}"
+        else
+            truncate -s "${result_sizes[$i]}" -- "${result_files[$i]}"
+        fi
+    done
+}
+
+CURRENT_RETRY=0
+JOB_SUCCESS=false
+# Retry Guard Loop: retry the complete group, as in Weave_Jobs_Clusters_Loops.
+while [ "$CURRENT_RETRY" -lt "$MAX_RETRIES" ]; do
+    if [ "$CURRENT_RETRY" -gt 0 ]; then
+        echo "     [Retry] Attempt $((CURRENT_RETRY + 1)) of $MAX_RETRIES for Rya Group $stage..."
+    fi
+
 # Run the RyaJobs.jar by "-jar $JAR_PATH".
 # --XX for JVM Native Memory and GC constraints to prevent SGX EPC malloc failures.
 # --add-opens to mute Kryo/Spark reflective access warnings.
 # -Dlog4j to mute Spark "rm -f" warnings.
 # spark.local.dir indicates the working dir of spark in TEE.
-$RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
+if $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -XX:+UseG1GC \
     -XX:MaxMetaspaceSize=512m \
     -XX:ReservedCodeCacheSize=256m \
@@ -275,6 +343,7 @@ $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -DOHIST_METHOD="$OHIST_METHOD" \
     -DOSHUFFLE_ALGO="$OSHUFFLE_ALGO" \
     -DNUM_WORKERS="$NUM_WORKERS" \
+    -DNUM_UNIQUE_KEYS="$NUM_UNIQUE_KEYS" \
     -DBATCH_SIZE="$BATCH_SIZE" \
     -DALPHA="$ALPHA" \
     -DSPARK_COMPRESSION="$SPARK_COMPRESSION" \
@@ -292,5 +361,41 @@ $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -DSPARK_MEMORY_FRACTION="$SPARK_MEMORY_FRACTION" \
     -DSPARK_MEMORY_STORAGE_FRACTION="$SPARK_MEMORY_STORAGE_FRACTION" \
     -DMEMORY_MONITOR="$MEMORY_MONITOR" \
-    -jar "$JAR_PATH"
+    -jar "$JAR_PATH"; then
+        echo "     [✓] Rya Group $stage completed successfully!"
+        JOB_SUCCESS=true
+        break
+    else
+        EXIT_CODE=$?
+        CURRENT_RETRY=$((CURRENT_RETRY + 1))
+        echo "     [Warning] Rya Group $stage crashed with exit code $EXIT_CODE."
+        rollback_partial_results
+        printf '%s CRASHED Rya Group_%s Attempt:%s/%s ExitCode:%s\n' \
+            "$(date '+%Y-%m-%d %H:%M:%S')" "$stage" "$CURRENT_RETRY" "$MAX_RETRIES" "$EXIT_CODE" \
+            >> "$PWD/result_plot/timing_retry.log"
+        if [ "$CURRENT_RETRY" -lt "$MAX_RETRIES" ]; then
+            # Clean this project's Spark shuffle files, then release OS cache pressure.
+            if [ "$SPARK_TMP_DIR" = "$PWD/spark_tmp" ]; then
+                find "$SPARK_TMP_DIR" -mindepth 1 -maxdepth 1 \( -name 'spark-*' -o -name 'blockmgr-*' \) -exec rm -rf -- {} +
+            fi
+            echo "     Sleeping for 60s before retry..."
+            sleep 60
+        fi
+    fi
+done
 
+if [ "$JOB_SUCCESS" = false ]; then
+    echo "[Error] Rya Group $stage failed after $MAX_RETRIES attempts; stopping the chain." >&2
+    printf '%s FATAL Rya Group_%s failed after %s attempts\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$stage" "$MAX_RETRIES" \
+        >> "$PWD/result_plot/timing_retry.log"
+    exit 1
+fi
+
+if [ -n "$next_script" ]; then
+    # Graceful cooldown between large groups to avoid OOM or GC stall overlap.
+    sleep 10
+    cd ../Baseline_Weave_Jobs_Timing
+    exec bash "./$next_script"
+fi
+echo "All six Timing groups completed successfully."

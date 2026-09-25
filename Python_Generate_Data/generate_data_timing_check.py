@@ -3,6 +3,8 @@ import time
 import argparse
 import os
 import re
+import tempfile
+from contextlib import contextmanager
 
 # ================= Argument Parsing =================
 parser = argparse.ArgumentParser(description="Generate fixed-row CSV data for Benchmarking.")
@@ -11,8 +13,17 @@ parser.add_argument('--num_unique_keys', type=int, default=100000, help='Number 
 parser.add_argument('--num_columns', type=int, default=2, help='Number of columns in the CSV')
 parser.add_argument('--distribution', type=str, default='random', help='Data distribution type (e.g., random, identical, identical20%%)')
 parser.add_argument('--fixed_int', type=str, default="default", help='Fixed integer to repeat, or "default" to calculate automatically')
+parser.add_argument('--value_width', type=int, default=0, help='Zero-pad every CSV integer to this width; 0 keeps the original variable-width output')
+parser.add_argument('--seed', type=int, default=None, help='Optional random seed for reproducible benchmark files')
 parser.add_argument('--filename', type=str, default="benchmark_data.csv", help='Output filename')
 args = parser.parse_args()
+
+if args.num_rows < 0 or args.num_unique_keys < 1 or args.num_columns < 1:
+    parser.error('num_rows must be non-negative; num_unique_keys and num_columns must be positive')
+if args.value_width < 0:
+    parser.error('--value_width must be non-negative')
+if args.seed is not None:
+    random.seed(args.seed)
 
 FILENAME = args.filename
 NUM_ROWS = args.num_rows
@@ -26,17 +37,39 @@ else:
     FIXED_INT = args.fixed_int
 
 # Parse new identicalX% distribution logic
-match = re.match(r'identical(\d+)%?', DISTRIBUTION)
+match = re.fullmatch(r'identical(\d+)%?', DISTRIBUTION)
 if match:
-    IDENTICAL_RATIO = int(match.group(1)) / 100.0
+    IDENTICAL_PERCENT = int(match.group(1))
+    if IDENTICAL_PERCENT > 100:
+        parser.error('identical percentage must be at most 100')
 elif DISTRIBUTION == 'identical':
-    IDENTICAL_RATIO = 1.0
+    IDENTICAL_PERCENT = 100
 elif DISTRIBUTION == 'random':
-    IDENTICAL_RATIO = 0.0
+    IDENTICAL_PERCENT = 0
 elif DISTRIBUTION == 'identical+random':
-    IDENTICAL_RATIO = 0.5
+    IDENTICAL_PERCENT = 50
 else:
     raise ValueError(f"Unknown distribution type: {DISTRIBUTION}")
+
+if not 0 <= int(FIXED_INT) < NUM_UNIQUE_KEYS:
+    parser.error('--fixed_int must be in [0, num_unique_keys)')
+if args.value_width and args.value_width < len(str(NUM_UNIQUE_KEYS - 1)):
+    parser.error('--value_width is too small for the key universe')
+
+
+@contextmanager
+def atomic_writer(path):
+    """Keep an existing benchmark file intact if generation is interrupted."""
+    directory = os.path.dirname(os.path.abspath(path))
+    fd, temporary = tempfile.mkstemp(prefix=f'.{os.path.basename(path)}.',
+                                      suffix='.tmp', dir=directory)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as output:
+            yield output
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 # ================= Generate Data =================
 def generate_data():
@@ -48,27 +81,39 @@ def generate_data():
         os.makedirs(output_dir, exist_ok=True)
     
     fixed_int_val = int(FIXED_INT)
+    def format_key(key):
+        return str(key).zfill(args.value_width)
+
     
     #  Allocate a global string for identical rows instead of generating list in the loop
-    identical_row_str = ",".join([FIXED_INT] * NUM_COLUMNS) + "\n"
+    identical_row_str = ",".join([format_key(fixed_int_val)] * NUM_COLUMNS) + "\n"
     
-    target_identical_rows = int(NUM_ROWS * IDENTICAL_RATIO)
+    target_identical_rows = NUM_ROWS * IDENTICAL_PERCENT // 100
     target_random_rows = NUM_ROWS - target_identical_rows
+    exclude_fixed = target_identical_rows > 0
+    if exclude_fixed and target_random_rows > 0 and NUM_UNIQUE_KEYS < 2:
+        raise ValueError('Mixed distributions need at least two keys')
     
-    # Calculate random domain exactly once, strictly EXCLUDING fixed_int
+    # Random-only input uses the full key universe. Mixed input excludes the fixed key
+    # from random rows so its requested percentage remains exact.
     if target_random_rows > 0:
-        print(f"--> Pre-shuffling keys (excluding {fixed_int_val}) to guarantee exact unique count...")
-        guaranteed_random_keys = [str(k) for k in range(NUM_UNIQUE_KEYS) if k != fixed_int_val]
+        print("--> Pre-shuffling first-column keys to guarantee the declared key universe...")
+        guaranteed_random_keys = [format_key(k) for k in range(NUM_UNIQUE_KEYS)
+                                  if not exclude_fixed or k != fixed_int_val]
+        if target_random_rows < len(guaranteed_random_keys):
+            raise ValueError("Not enough random rows to place every non-fixed key in column0")
         random.shuffle(guaranteed_random_keys)
     else:
         guaranteed_random_keys = []
         
     def get_random_key():
-        # Fast generation of a random number strictly excluding the fixed_int
+        if not exclude_fixed:
+            return format_key(random.randrange(NUM_UNIQUE_KEYS))
+        # Mixed input: exclude the fixed key to keep the identical count exact.
         r = random.randint(0, NUM_UNIQUE_KEYS - 2)
         if r >= fixed_int_val:
             r += 1
-        return str(r)
+        return format_key(r)
         
     current_rows = 0
     batch_size = 10000 
@@ -76,7 +121,7 @@ def generate_data():
     rand_written = 0
     guaranteed_len = len(guaranteed_random_keys)
     
-    with open(FILENAME, "w", encoding="utf-8") as f:
+    with atomic_writer(FILENAME) as f:
         header = ",".join([f"column{i}" for i in range(NUM_COLUMNS)]) + "\n"
         f.write(header)
 
@@ -98,10 +143,9 @@ def generate_data():
             
             for _ in range(chunk_size):
                 if rand_written < guaranteed_len:
-                    # Mix the guaranteed key randomly across columns
-                    row_vals = [get_random_key() for _ in range(NUM_COLUMNS - 1)]
-                    row_vals.append(guaranteed_random_keys[rand_written])
-                    random.shuffle(row_vals)
+                    # Rya counts distinct keys in column0; keep the guarantee in that column.
+                    row_vals = [guaranteed_random_keys[rand_written]]
+                    row_vals.extend(get_random_key() for _ in range(NUM_COLUMNS - 1))
                     chunk_list.append(",".join(row_vals))
                     rand_written += 1
                 else:

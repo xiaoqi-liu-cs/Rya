@@ -1,4 +1,5 @@
 #!/bin/bash
+set -euo pipefail
 
 # Define output directory and ensure it exists
 OUTPUT_DIR="data_benchmark"
@@ -14,13 +15,18 @@ NUM_UNIQUE_KEYS_INPUT="2^14" # 2^16=65,536, 2^18=262,144, 2^20=1,048,576
 
 # Set the number of CSV columns
 NUM_COLUMNS=2
+# Set the identical key you want to repeat
+FIXED_INT=0
+# Set the width of every element
+VALUE_WIDTH=7
+# Random seed
+SEED=42
 
 # You can change the distribution to 'identicalX%' (e.g. identical20%), 'random', or 'identical'
 DISTRIBUTION="identical20%"
 
 # Boolean toggle to verify if the generated keys match the exact percentage
 CHECK_CORRECTNESS=true
-# --- MODIFIED END ---
 
 # --- Format NUM_ROWS_INPUT ---
 if [[ "$NUM_ROWS_INPUT" == 2^* ]]; then
@@ -72,7 +78,7 @@ echo "Columns: ${NUM_COLUMNS}"
 echo "Distribution: ${DISTRIBUTION}"
 echo "Output Directory: ${OUTPUT_DIR}/"
 
-python3 generate_data_timing_check.py --num_rows $ACTUAL_NUM_ROWS --num_unique_keys $ACTUAL_NUM_UNIQUE_KEYS --num_columns $NUM_COLUMNS --distribution $DISTRIBUTION --filename $FILENAME
+python3 generate_data_timing_check.py --num_rows "$ACTUAL_NUM_ROWS" --num_unique_keys "$ACTUAL_NUM_UNIQUE_KEYS" --num_columns "$NUM_COLUMNS" --distribution "$DISTRIBUTION" --fixed_int "$FIXED_INT" --value_width "$VALUE_WIDTH" --seed "$SEED" --filename "$FILENAME"
 
 echo -e "\n===================== Show the number of items in the file =====================\n"
 LOG_FILE="countItems_log.txt"
@@ -93,12 +99,10 @@ if [ "$CHECK_CORRECTNESS" = true ]; then
         
         if [[ "$PERCENT" =~ ^[0-9]+$ ]]; then
             EXPECTED_ROWS=$(( ACTUAL_NUM_ROWS * PERCENT / 100 ))
-            FIXED_INT=$(( ACTUAL_NUM_UNIQUE_KEYS / 10 ))
-            
             echo "Checking if EXACTLY ${PERCENT}% of rows contain the identical key ($FIXED_INT)..."
             
             # Count exactly how many rows in the first column match the FIXED_INT (skipping header)
-            ACTUAL_COUNT=$(awk -F, -v target="$FIXED_INT" 'NR>1 {if($1==target) c++} END{print c+0}' "$FILENAME")
+            ACTUAL_COUNT=$(awk -F, -v target="$FIXED_INT" 'NR>1 {if(($1+0)==target) c++} END{print c+0}' "$FILENAME")
             
             echo "Expected identical rows: $EXPECTED_ROWS"
             echo "Actual identical rows:   $ACTUAL_COUNT"
