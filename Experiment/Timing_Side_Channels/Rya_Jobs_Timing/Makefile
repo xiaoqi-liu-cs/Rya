@@ -13,7 +13,7 @@ all: java.manifest.sgx java.sig
 endif
 
 # Convert template to manifest
-java.manifest: java.manifest.template
+java.manifest: java.manifest.template target/scala-2.12/RyaJobs.jar
 	gramine-manifest \
 		-Dlog_level=error \
 		-Darch_libdir=/lib/x86_64-linux-gnu \
