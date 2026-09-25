@@ -84,7 +84,7 @@ export BITONIC_BLOCK_KB="256"
 
 # ------------------- [Configure Rya] --------------------
 export BATCH_SIZE="numUniqueKeys" # Batch Size for OHIST
-export ALPHA="2.0"                 # 49% hot key fits after OALLOC's fixed per-pair reserve.
+export ALPHA="2"                  # 49% hot key fits after OALLOC's fixed per-pair reserve.
 # --------------------------------------------------------
 
 # ------------ [Configure Reducer-side Job] --------------
@@ -217,9 +217,11 @@ mkdir -p "$PWD/result_plot"
 # spark.local.dir is where Spark writes every shuffle block. It has to live on a LOCAL Linux
 # filesystem. Under WSL2 a $PWD beneath /mnt/ is a 9p passthrough to the Windows filesystem, and
 # Spark's shuffle is a many-small-writes workload, which is the worst case for 9p.
-# The default stays $PWD/spark_tmp because the Gramine manifest mounts that directory into the
-# enclave for the SGX run. Only a $PWD under /mnt/ is redirected, and SPARK_TMP_DIR overrides both.
-if [ -z "${SPARK_TMP_DIR:-}" ]; then
+# Gramine mounts only this project's spark_tmp, so sgx/direct must use that path.
+# Native runs may override SPARK_TMP_DIR; a native $PWD under /mnt/ is redirected.
+if [ "$EXEC_MODE" = "sgx" ] || [ "$EXEC_MODE" = "direct" ]; then
+  SPARK_TMP_DIR="$PWD/spark_tmp"
+elif [ -z "${SPARK_TMP_DIR:-}" ]; then
   case "$PWD" in
     /mnt/*) SPARK_TMP_DIR="/tmp/spark_tmp_$(id -u)"
             echo "[!] \$PWD is on a /mnt passthrough (9p). Using $SPARK_TMP_DIR for spark.local.dir;"
@@ -281,6 +283,7 @@ echo "Key Column Names: $KEY_COLUMN_NAMES"
 echo ""
 echo "JVM Memory: Xmx (Max): $XMX_MEM, Xms (Initial): $XMS_MEM"
 echo "Command Runner: ${RUN_CMD:-"Native Java (no gramine)"}"
+echo "Spark Local Directory: $SPARK_TMP_DIR"
 echo ""
 echo "# ------------------- [Rya Configure] ---------------------"
 echo "Number of Workers (Weavers, Reducers, Spark Cores): $NUM_WORKERS"
@@ -395,6 +398,9 @@ fi
 if [ -n "$next_script" ]; then
     # Graceful cooldown between large groups to avoid OOM or GC stall overlap.
     sleep 10
+    # Each project's SGX manifest mounts its own spark_tmp directory. Do not
+    # carry this project's path into the next arm through the environment.
+    unset SPARK_TMP_DIR
     cd ../Baseline_Weave_Jobs_Timing
     exec bash "./$next_script"
 fi
