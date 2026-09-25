@@ -136,6 +136,11 @@ class RyaMetrics(val numWorkers: Int)(implicit sc: SparkContext) extends Seriali
   val reducerInPw = PerWorkerAcc.register(sc, "Rya_ReducerJob_In_PerWorker", numWorkers)
   val reducerOutPw = PerWorkerAcc.register(sc, "Rya_ReducerJob_Out_PerWorker", numWorkers)
 
+  // Separate diagnostics; the historical elapsed-time columns above keep their meaning.
+  val ohistRuntime = new PhaseRuntimeTiming("Rya_OHIST", numWorkers)
+  val oallocRuntime = new PhaseRuntimeTiming("Rya_OALLOC", numWorkers)
+  val reducerRuntime = new PhaseRuntimeTiming("Rya_ReducerJob", numWorkers)
+
   // Charge one duration to the global column AND to the worker that spent it. The call sites keep
   // passing a single expression, so the clock is still read exactly once per region, as before.
   def addOhistTotal(d: Long): Unit = { ohistTimeAcc.add(d); ohistTimePw.addHere(d) }
@@ -784,8 +789,10 @@ object RyaJobs {
             // The per-worker breakdown this Timing build exists for.
             PrintResult.printPerWorkerMetrics(repStr, phasesPerWorker, reducerPhasePerWorker,
                                               numWorkers, realCounts)
-            SaveResult.savePerWorkerCsv(config, currentFileName, repStr,
-                                        phasesPerWorker, reducerPhasePerWorker, numWorkers, realCounts)
+            SaveResult.saveWorkerRuntimeCsv(config, currentFileName, repStr,
+                                           phasesPerWorker :+ reducerPhasePerWorker,
+                                           Seq(metrics.ohistRuntime, metrics.oallocRuntime, metrics.reducerRuntime),
+                                           numWorkers)
             printMemoryBreakdown(hwListener, numWorkers)
             SaveResult.saveMetricsCsv(config, currentFileName, repStr, phases, reducerPhase, totalSec,
                                       hwGCSec, hwReadMB, hwWriteMB, hwFetchSec, hwWriteTimeSec,

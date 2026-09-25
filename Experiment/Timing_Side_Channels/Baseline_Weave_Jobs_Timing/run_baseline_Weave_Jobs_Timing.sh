@@ -103,7 +103,7 @@ export SAVE_RESULT="false"         # Set to "true" to save the result to Reducer
 export REPETITIONS="4"
 # Allow system to sleep while release memory between every repetition,
 # otherwise, it's easy to get OOM and killed by system when memory is not enough.
-export SLEEPING_TIME="10000"       # Milliseconds between runs.
+export SLEEPING_TIME="20000"       # Milliseconds between runs.
 # --------------------------------------------------------
 
 # ------------------ [Configure Memory] ------------------
@@ -187,9 +187,11 @@ mkdir -p "$PWD/result_plot"
 # spark.local.dir is where Spark writes every shuffle block. It has to live on a LOCAL Linux
 # filesystem. Under WSL2 a $PWD beneath /mnt/ is a 9p passthrough to the Windows filesystem, and
 # Spark's shuffle is a many-small-writes workload, which is the worst case for 9p.
-# The default stays $PWD/spark_tmp because the Gramine manifest mounts that directory into the
-# enclave for the SGX run. Only a $PWD under /mnt/ is redirected, and SPARK_TMP_DIR overrides both.
-if [ -z "${SPARK_TMP_DIR:-}" ]; then
+# Gramine mounts only this project's spark_tmp, so sgx/direct must use that path.
+# Native runs may override SPARK_TMP_DIR; a native $PWD under /mnt/ is redirected.
+if [ "$EXEC_MODE" = "sgx" ] || [ "$EXEC_MODE" = "direct" ]; then
+  SPARK_TMP_DIR="$PWD/spark_tmp"
+elif [ -z "${SPARK_TMP_DIR:-}" ]; then
   case "$PWD" in
     # NOT /tmp: under WSL /tmp is a tmpfs, i.e. RAM, so shuffle blocks written there are
     # taken out of the same memory the JVM heap needs. $HOME is on the real disk.
@@ -259,6 +261,7 @@ echo "Key Column Names: $KEY_COLUMN_NAMES"
 echo ""
 echo "JVM Memory: Xmx (Max): $XMX_MEM, Xms (Initial): $XMS_MEM"
 echo "Command Runner: ${RUN_CMD:-"Native Java (no gramine)"}"
+echo "Spark Local Directory: $SPARK_TMP_DIR"
 echo ""
 echo "# ------------------- [Weave Configure] -------------------"
 echo "Number of Workers (Weavers, Reducers, Spark Cores): $NUM_WORKERS"
@@ -268,7 +271,7 @@ echo -e "====================================================================\n"
 
 # Keep each group's CSV output atomic across attempts: a failed JVM may have
 # appended some inputs before it crashed, so remove only that attempt's rows.
-result_files=("$PWD/result_plot/result.csv" "$PWD/result_plot/result_per_worker.csv")
+result_files=("$PWD/result_plot/result.csv" "$PWD/result_plot/result_per_worker_runtime.csv")
 result_sizes=()
 for result_file in "${result_files[@]}"; do
     if [ -f "$result_file" ]; then
@@ -368,5 +371,8 @@ fi
 
 # Graceful cooldown between large groups to avoid OOM or GC stall overlap.
 sleep 10
+# Each project's SGX manifest mounts its own spark_tmp directory. Do not carry
+# this project's path into the next arm through the exported environment.
+unset SPARK_TMP_DIR
 cd ../Rya_Jobs_Timing
 exec bash "./$next_script"

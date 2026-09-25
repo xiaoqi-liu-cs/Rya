@@ -59,7 +59,8 @@ object TimedIO {
   // same nanoseconds, charged to the partition that spent them instead of to one global total. Both
   // default to null, so every call site that does not care is unchanged.
   final class Pulled[T](iter: Iterator[T], inAcc: LongAccumulator, totalAcc: LongAccumulator,
-                        inPw: PerWorkerAcc = null, totalPw: PerWorkerAcc = null)
+                        inPw: PerWorkerAcc = null, totalPw: PerWorkerAcc = null,
+                        inThreadCpuPw: PerWorkerAcc = null)
       extends Iterator[T] {
 
     /** Nanoseconds this wrapper has spent pulling from the wrapped iterator. */
@@ -72,6 +73,7 @@ object TimedIO {
     private var ptr = 0
 
     private def fill(): Unit = {
+      val cpuStart = if (inThreadCpuPw == null) -1L else WorkerRuntimeTiming.threadCpuNs()
       val t0 = System.nanoTime()
       filled = 0
       ptr = 0
@@ -80,6 +82,10 @@ object TimedIO {
         filled += 1
       }
       val d = System.nanoTime() - t0
+      if (cpuStart >= 0L) {
+        val cpuEnd = WorkerRuntimeTiming.threadCpuNs()
+        if (cpuEnd >= cpuStart) inThreadCpuPw.addHere(cpuEnd - cpuStart)
+      }
       nanos += d
       if (inAcc != null) inAcc.add(d)
       if (totalAcc != null) totalAcc.add(d)
@@ -111,8 +117,9 @@ object TimedIO {
    *                 would be counted twice). Pass the total when there is no such enclosing region.
    */
   def pull[T](iter: Iterator[T], inAcc: LongAccumulator, totalAcc: LongAccumulator,
-              inPw: PerWorkerAcc = null, totalPw: PerWorkerAcc = null): Pulled[T] =
-    new Pulled[T](iter, inAcc, totalAcc, inPw, totalPw)
+              inPw: PerWorkerAcc = null, totalPw: PerWorkerAcc = null,
+              inThreadCpuPw: PerWorkerAcc = null): Pulled[T] =
+    new Pulled[T](iter, inAcc, totalAcc, inPw, totalPw, inThreadCpuPw)
 
   /**
    * Drain an iterator that no job consumes, charging it exactly like any other phase input. Used by

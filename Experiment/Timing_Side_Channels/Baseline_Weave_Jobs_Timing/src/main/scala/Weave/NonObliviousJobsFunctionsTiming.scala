@@ -419,11 +419,13 @@ object NonObliviousJobsFunctions {
 
     shuffledRDD.mapPartitions { iter =>
       val start = System.nanoTime()
+      val runtimeStart = WorkerRuntimeTiming.snapshot()
 
       var n = 0
       val groups = scala.collection.mutable.HashMap[Int, scala.collection.mutable.ArrayBuffer[Array[Byte]]]()
       // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
-      val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null, metrics.reducerInPw, null)
+      val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null, metrics.reducerInPw, null,
+                                   metrics.reducerRuntime.inputThreadCpuPw)
       while (iterTimed.hasNext) {
         val record = iterTimed.next()
         n += 1
@@ -444,6 +446,7 @@ object NonObliviousJobsFunctions {
       groups.clear()
 
       val tOut = System.nanoTime()
+      val runtimeOut = WorkerRuntimeTiming.snapshot()
       val result = new Array[(Int, Array[String])](outLen)
       var z = 0
       while (z < w) { result(z) = (keysOut(z), FixedLengthText.decode(medianOut(z))); z += 1 }
@@ -453,7 +456,9 @@ object NonObliviousJobsFunctions {
       while (w < outLen) { result(w) = (Int.MaxValue, dummyTemplate); w += 1 }
 
       metrics.addReducerOut(System.nanoTime() - tOut)
+      metrics.reducerRuntime.recordNestedOutput(runtimeOut)
       metrics.addReducerTotal(System.nanoTime() - start)
+      metrics.reducerRuntime.recordTotal(runtimeStart)
       result.iterator
     }
   }
@@ -873,4 +878,3 @@ object NonObliviousJobsFunctions {
     (finalResultRDD, collectedArr)
   }
 }
-

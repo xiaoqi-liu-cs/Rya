@@ -11,16 +11,18 @@ EXEC_MODE="native"
 
 # --------------------- [re-build?] ----------------------
 # Only rebuild java .jar, we will always refresh SGX manifest/signature
-export RE_BUILD="false"
+export RE_BUILD="true"
 # --------------------------------------------------------
 
 # ------------------ [Configure Input] -------------------
 # Gramine SGX only supports exact address, no "../../"
-#export INPUT_DIRECTORY="/mnt/hgfs/VM_Shared_Data/New-Rya/Python_Generate_Data/data_benchmark/"
+#export INPUT_DIRECTORY="/home/cc/Rya/Python_Generate_Data/data_benchmark/"
 export INPUT_DIRECTORY="/mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Python_Generate_Data/data_benchmark/"
 # Can contain one file or multiple comma-separated files
 export INPUT_FILES="random_2^26Rows_2^20Keys_2Cols.csv,identical5%_2^26Rows_2^20Keys_2Cols.csv,identical10%_2^26Rows_2^20Keys_2Cols.csv,identical15%_2^26Rows_2^20Keys_2Cols.csv,identical20%_2^26Rows_2^20Keys_2Cols.csv,identical25%_2^26Rows_2^20Keys_2Cols.csv,identical30%_2^26Rows_2^20Keys_2Cols.csv,identical35%_2^26Rows_2^20Keys_2Cols.csv,identical40%_2^26Rows_2^20Keys_2Cols.csv,identical45%_2^26Rows_2^20Keys_2Cols.csv,identical50%_2^26Rows_2^20Keys_2Cols.csv"
 export KEY_COLUMN_NAMES="column0,column0,column0,column0,column0,column0,column0,column0,column0,column0,column0"
+#export INPUT_FILES="random_2^26Rows_2^20Keys_2Cols.csv"
+#export KEY_COLUMN_NAMES="column0"
 # --------------------------------------------------------
 
 # ------------- [Configure Spark MapReduce] --------------
@@ -59,7 +61,7 @@ export BITONIC_BLOCK_KB="256"
 
 # ------------------- [Configure Rya] --------------------
 export BATCH_SIZE="numUniqueKeys" # Batch Size for OHIST
-export ALPHA="2.1"                  # Dummy factor for OALLOC
+export ALPHA="2"                  # Dummy factor for OALLOC
 # --------------------------------------------------------
 
 # ------------ [Configure Reducer-side Job] --------------

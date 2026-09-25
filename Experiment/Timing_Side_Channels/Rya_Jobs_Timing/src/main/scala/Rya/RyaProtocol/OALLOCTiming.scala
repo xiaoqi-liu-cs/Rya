@@ -26,7 +26,8 @@ object OALLOC {
       // from the algorithm's own CPU. null disables the measurement.
       dbgIn: org.apache.spark.util.LongAccumulator = null,
       // The same nanoseconds as dbgIn, charged to the worker that spent them.
-      dbgInPw: PerWorkerAcc = null
+      dbgInPw: PerWorkerAcc = null,
+      dbgInThreadCpuPw: PerWorkerAcc = null
   ): Array[(Array[Int], Array[Array[Byte]])] = {
 
     val nr_global = math.ceil(alpha * nGlobalTotal / numReducers).toInt
@@ -54,7 +55,7 @@ object OALLOC {
     // Populate real items directly from Spark Iterator into OSORT Arrays
     var i = 0
     // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
-    val iterTimed = TimedIO.pull(iter, dbgIn, null, dbgInPw, null)
+    val iterTimed = TimedIO.pull(iter, dbgIn, null, dbgInPw, null, dbgInThreadCpuPw)
     while (iterTimed.hasNext) {
         val tuple = iterTimed.next()
         val key = tuple._1

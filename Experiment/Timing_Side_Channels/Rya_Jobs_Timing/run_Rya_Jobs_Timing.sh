@@ -135,7 +135,7 @@ export SAVE_RESULT="false"         # Set to "true" to save the result to Reducer
 export REPETITIONS="4"
 # Allow system to sleep while release memory between every repetition,
 # otherwise, it's easy to get OOM and killed by system when memory is not enough.
-export SLEEPING_TIME="10000"       # Milliseconds between runs.
+export SLEEPING_TIME="20000"       # Milliseconds between runs.
 # --------------------------------------------------------
 
 # ------------------ [Configure Memory] ------------------
@@ -293,7 +293,7 @@ echo -e "====================================================================\n"
 
 # Keep each group's CSV output atomic across attempts: a failed JVM may have
 # appended some inputs before it crashed, so remove only that attempt's rows.
-result_files=("$PWD/result_plot/result.csv" "$PWD/result_plot/result_per_worker.csv")
+result_files=("$PWD/result_plot/result.csv" "$PWD/result_plot/result_per_worker_runtime.csv")
 result_sizes=()
 for result_file in "${result_files[@]}"; do
     if [ -f "$result_file" ]; then

@@ -115,11 +115,13 @@ object RyaProtocol {
       // ========================================
       // Record CPU +I/O time for OHIST of local Weaver
       val startOHIST = System.nanoTime()
+      val runtimeOHIST = WorkerRuntimeTiming.snapshot()
 
       // Streaming read ONLY keys to avoid .toArray GC Spiral of massive Record Strings
       val wKeysBuilder = scala.collection.mutable.ArrayBuilder.make[Int]()
       // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
-      val iterTimed = TimedIO.pull(iter, metrics.ohistInAcc, null, metrics.ohistInPw, null)
+      val iterTimed = TimedIO.pull(iter, metrics.ohistInAcc, null, metrics.ohistInPw, null,
+                                   metrics.ohistRuntime.inputThreadCpuPw)
       while (iterTimed.hasNext) {
          wKeysBuilder += (iterTimed.next()._1)
       }
@@ -134,6 +136,7 @@ object RyaProtocol {
 
       // End Record time for the current Weaver's OHIST (CPU + I/O)
       metrics.addOhistTotal(System.nanoTime() - startOHIST)
+      metrics.ohistRuntime.recordTotal(runtimeOHIST)
       // ========================================
 
       // Yield the localHist along with its partition index so it can be zipped later
@@ -183,6 +186,7 @@ object RyaProtocol {
         // ========================================
         // Record CPU +I/O time for OALLOC of local Weaver
         val startOALLOC = System.nanoTime()
+        val runtimeOALLOC = WorkerRuntimeTiming.snapshot()
 
         // Pass the Iterator directly to OALLOC instead of massive memory Arrays!
         val partitions = OALLOC.runOALLOC(
@@ -197,11 +201,13 @@ object RyaProtocol {
           nGlobalTotal,
           wIdx,  // Current Weaver ID
           metrics.oallocInAcc,
-          metrics.oallocInPw
+          metrics.oallocInPw,
+          metrics.oallocRuntime.inputThreadCpuPw
         )
 
         // End Record time for the current Weaver's OALLOC (CPU + I/O)
         metrics.addOallocTotal(System.nanoTime() - startOALLOC)
+        metrics.oallocRuntime.recordTotal(runtimeOALLOC)
         // ========================================
 
         // Flatten the SoA partitions back to Tuples for Spark
@@ -215,6 +221,7 @@ object RyaProtocol {
           val size = pKeys.length
           (0 until size by TIMED_CHUNK).iterator.flatMap { off =>
             val tOut = System.nanoTime()
+            val runtimeOut = WorkerRuntimeTiming.snapshot()
             val len = math.min(TIMED_CHUNK, size - off)
             val buf = new Array[(Int, (Int, Array[Byte]))](len)
             var i = 0
@@ -224,6 +231,7 @@ object RyaProtocol {
             val dOut = System.nanoTime() - tOut
             metrics.addOallocTotal(dOut)   // part of the phase total
             metrics.addOallocOut(dOut)    // and separately attributed to output build
+            metrics.oallocRuntime.recordSeparateOutput(runtimeOut)
             buf.iterator
           }
         }

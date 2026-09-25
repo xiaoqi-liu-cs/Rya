@@ -356,6 +356,7 @@ object JobsFunctions {
 
     shuffledRDD.mapPartitionsWithIndex { (_, iter) =>
       val start = System.nanoTime()
+      val runtimeStart = WorkerRuntimeTiming.snapshot()
 
       // --- pack: reals and dummies alike, no branch on isReal -------------------------------------
       val metaList = scala.collection.mutable.ArrayBuilder.make[Long]()
@@ -366,7 +367,8 @@ object JobsFunctions {
       var valueWords = 0                   // words per value; a public function of strWidth
       val packBuf = new Array[Long](16)    // one value's words, appended in one go
       // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
-      val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null, metrics.reducerInPw, null)
+      val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null, metrics.reducerInPw, null,
+                                   metrics.reducerRuntime.inputThreadCpuPw)
       if (useString) {
         while (iterTimed.hasNext) {
           val tuple = iterTimed.next()
@@ -418,6 +420,7 @@ object JobsFunctions {
 
       if (n == 0) {
         metrics.addReducerTotal(System.nanoTime() - start)
+        metrics.reducerRuntime.recordTotal(runtimeStart)
         Iterator.empty
       } else {
         // --- 1. group by key, order by value inside each group ------------------------------------
@@ -460,6 +463,7 @@ object JobsFunctions {
         val outLen = math.min(numUniqueKeys, n)
         val dummyTemplate = Array.fill(numFields)("DUMMY")
       val tOut = System.nanoTime()
+      val runtimeOut = WorkerRuntimeTiming.snapshot()
         val out = new Array[(Int, Array[String])](outLen)
         i = 0
         while (i < outLen) {
@@ -474,9 +478,11 @@ object JobsFunctions {
         }
 
       metrics.addReducerOut(System.nanoTime() - tOut)
+      metrics.reducerRuntime.recordNestedOutput(runtimeOut)
         meta = null
         records = null
         metrics.addReducerTotal(System.nanoTime() - start)
+        metrics.reducerRuntime.recordTotal(runtimeStart)
         out.iterator
       }
     }
@@ -1024,4 +1030,3 @@ object JobsFunctions {
     (finalResultRDD, collectedArr)
   }
 }
-

@@ -114,6 +114,7 @@ object WeaveProtocol {
       // ========================================
       // Record time for HIST of local Weaver
       val startHIST = System.nanoTime()
+      val runtimeHIST = WorkerRuntimeTiming.snapshot()
       
       // Weave Non-Oblivious Local Histogram with Beta Sampling
       val localHist = scala.collection.mutable.HashMap[Int, Int]()
@@ -128,7 +129,8 @@ object WeaveProtocol {
       // materialise the key array first and then run the oblivious bin-and-sum over it, so its
       // two costs are separable and both appear.
       // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
-      val iterTimed = TimedIO.pull(iter, metrics.histInAcc, null, metrics.histInPw, null)
+      val iterTimed = TimedIO.pull(iter, metrics.histInAcc, null, metrics.histInPw, null,
+                                   metrics.histRuntime.inputThreadCpuPw)
       while (iterTimed.hasNext) {
          val tuple = iterTimed.next()
          val k = tuple._1
@@ -140,6 +142,7 @@ object WeaveProtocol {
       
       // End Record time for the current Weaver's Hist (CPU + I/O)
       metrics.addHistTotal(System.nanoTime() - startHIST)
+      metrics.histRuntime.recordTotal(runtimeHIST)
       // ========================================
       
       // Yield the localHist along with its partition index so it can be zipped later
@@ -184,6 +187,7 @@ object WeaveProtocol {
         // ========================================
         // Record time for Alloc of local Weaver
         val startALLOC = System.nanoTime()
+        val runtimeALLOC = WorkerRuntimeTiming.snapshot()
         
         // 1. Compute Next-Fit
         // Target Quota with Delta Padding, Target Quota = Ceil[ (1 + Delta) * Alpha * N / R ]
@@ -199,7 +203,8 @@ object WeaveProtocol {
         // 2. Populate real items
         // Process records directly from the iterator.
         // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
-        val recordsIterTimed = TimedIO.pull(recordsIter, metrics.allocInAcc, null, metrics.allocInPw, null)
+        val recordsIterTimed = TimedIO.pull(recordsIter, metrics.allocInAcc, null, metrics.allocInPw, null,
+                                             metrics.allocRuntime.inputThreadCpuPw)
         while (recordsIterTimed.hasNext) {
           val tuple = recordsIterTimed.next()
           val key = tuple._1
@@ -229,6 +234,7 @@ object WeaveProtocol {
         
         // End Record time for the current Weaver's Alloc (CPU + I/O)
         metrics.addAllocTotal(System.nanoTime() - startALLOC)
+        metrics.allocRuntime.recordTotal(runtimeALLOC)
         // ========================================
       
         // Flatten the SoA partitions back to Tuples for Spark
@@ -255,6 +261,7 @@ object WeaveProtocol {
           // remains inside the allocator.
           (0 until size by TIMED_CHUNK).iterator.flatMap { off =>
             val tOut = System.nanoTime()
+            val runtimeOut = WorkerRuntimeTiming.snapshot()
             val len = math.min(TIMED_CHUNK, size - off)
             val buf = new Array[(Int, (Int, Array[Byte]))](len)
             var i = 0
@@ -262,6 +269,7 @@ object WeaveProtocol {
             val dOut = System.nanoTime() - tOut
             metrics.addAllocTotal(dOut)   // part of the phase total
             metrics.addAllocOut(dOut)    // and separately attributed to output build
+            metrics.allocRuntime.recordSeparateOutput(runtimeOut)
             buf.iterator
           }
         }

@@ -130,6 +130,11 @@ class WeaveMetrics(val numWorkers: Int)(implicit sc: SparkContext) extends Seria
   val reducerInPw = PerWorkerAcc.register(sc, "Weave_ReducerJob_In_PerWorker", numWorkers)
   val reducerOutPw = PerWorkerAcc.register(sc, "Weave_ReducerJob_Out_PerWorker", numWorkers)
 
+  // Separate diagnostics; the historical elapsed-time columns above keep their meaning.
+  val histRuntime = new PhaseRuntimeTiming("Weave_HIST", numWorkers)
+  val allocRuntime = new PhaseRuntimeTiming("Weave_ALLOC", numWorkers)
+  val reducerRuntime = new PhaseRuntimeTiming("Weave_ReducerJob", numWorkers)
+
   // Charge one duration to the global column AND to the worker that spent it. The call sites keep
   // passing a single expression, so the clock is still read exactly once per region, as before.
   def addHistTotal(d: Long): Unit = { histTimeAcc.add(d); histTimePw.addHere(d) }
@@ -751,9 +756,10 @@ object WeaveJobs {
 
             WeavePrintResult.printPerWorkerMetrics(repStr, phasesPerWorker, reducerPhasePerWorker,
                                                    numWorkers, realCountsForReport)
-            WeaveSaveResult.savePerWorkerCsv(config, currentFileName, repStr,
-                                             phasesPerWorker, reducerPhasePerWorker, numWorkers,
-                                             realCountsForReport)
+            WeaveSaveResult.saveWorkerRuntimeCsv(config, currentFileName, repStr,
+                                                 phasesPerWorker :+ reducerPhasePerWorker,
+                                                 Seq(metrics.histRuntime, metrics.allocRuntime, metrics.reducerRuntime),
+                                                 numWorkers)
             printMemoryBreakdown(hwListener, numWorkers)
             WeaveSaveResult.saveMetricsCsv(config, currentFileName, repStr, 
                                            phases, reducerPhase, totalSec, 
