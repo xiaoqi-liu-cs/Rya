@@ -167,6 +167,16 @@ if [ ! -f ./Makefile ]; then
     echo "[Error] Run this script from Rya_Jobs_Timing/." >&2
     exit 2
 fi
+# Save this stage's terminal output, including validation, build, retries, and
+# JVM metrics. Keep the basename short even when INPUT_FILES contains many files.
+# Preserve the caller's stdout/stderr so the next stage gets an independent log.
+mkdir -p logs
+timing_log=$(mktemp "logs/Rya_g${stage}_$(date +%Y%m%d-%H%M%S)_XXXXXX.log.txt")
+exec 3>&1 4>&2
+exec > >(tee "$timing_log" >&3) 2>&1
+timing_tee_pid=$!
+echo "[Log] Saving Rya Group $stage output to $PWD/$timing_log"
+
 echo -e "\n===================================================================="
 echo "0. Validating Input Files and Key Columns..."
 IFS=',' read -r -a files_array <<< "$INPUT_FILES"
@@ -402,6 +412,13 @@ if [ -n "$next_script" ]; then
     # carry this project's path into the next arm through the environment.
     unset SPARK_TMP_DIR
     cd ../Baseline_Weave_Jobs_Timing
+else
+    echo "All six Timing groups completed successfully."
+fi
+# Close and flush this stage's tee before the next script redirects output.
+exec 1>&3 2>&4
+wait "$timing_tee_pid"
+exec 3>&- 4>&-
+if [ -n "$next_script" ]; then
     exec bash "./$next_script"
 fi
-echo "All six Timing groups completed successfully."
