@@ -160,7 +160,7 @@ object PrintResult {
     println(f"    -  Shuffle Disk Write Time : $writeTime%.4f s")
     println(RULE_DASH)
     println(Console.MAGENTA + "[4] JVM PRESSURE & SERIALIZATION (Sum across all Workers)" + Console.RESET)
-    println(f"    -  Total JVM GC Time       : $totalGCTime%.4f s")
+    println(f"    -  Summed Spark Task GC    : $totalGCTime%.4f s")
     println(f"    -  RPC Serialization Time  : $serTimeSec%.4f s")
     if (memSpillMB > 0 || diskSpillMB > 0) {
       println(Console.RED + f"    -  [!] Memory Spilled      : $memSpillMB%.2f MB")
@@ -194,7 +194,7 @@ object PrintResult {
     println(f"    -  Shuffle Disk Write Time : $medianWriteTime%.4f s")
     println(RULE_DASH)
     println(Console.MAGENTA + "[4] JVM PRESSURE & SERIALIZATION (Sum across all Workers)" + Console.RESET)
-    println(f"    -  Total JVM GC Time       : $medianGCTime%.4f s")
+    println(f"    -  Summed Spark Task GC    : $medianGCTime%.4f s")
     println(f"    -  RPC Serialization Time  : $medianSerTime%.4f s")
     if (medianMemSpill > 0 || medianDiskSpill > 0) {
       println(Console.RED + f"    -  [!] Memory Spilled      : $medianMemSpill%.2f MB")

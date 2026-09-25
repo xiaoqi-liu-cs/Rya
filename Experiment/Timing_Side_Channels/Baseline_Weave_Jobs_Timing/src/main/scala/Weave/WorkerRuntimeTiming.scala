@@ -9,15 +9,19 @@ object WorkerRuntimeTiming {
 
   private lazy val threadBean = ManagementFactory.getThreadMXBean
   private lazy val gcBeans = ManagementFactory.getGarbageCollectorMXBeans
+  private lazy val threadCpuClockEnabled =
+    sys.props.getOrElse("TIMING_EXEC_MODE", "native").equalsIgnoreCase("native")
 
-  /** CPU consumed by the current Spark task thread, excluding time descheduled or paused by GC. */
-  def threadCpuNs(): Long = try {
-    if (!threadBean.isCurrentThreadCpuTimeSupported) -1L
-    else {
-      if (!threadBean.isThreadCpuTimeEnabled) threadBean.setThreadCpuTimeEnabled(true)
-      threadBean.getCurrentThreadCpuTime
-    }
-  } catch { case _: UnsupportedOperationException => -1L; case _: SecurityException => -1L }
+  /** Gramine 1.9 does not provide a distinct thread CPU clock, even when the JVM reports support. */
+  def threadCpuNs(): Long =
+    if (!threadCpuClockEnabled) -1L
+    else try {
+      if (!threadBean.isCurrentThreadCpuTimeSupported) -1L
+      else {
+        if (!threadBean.isThreadCpuTimeEnabled) threadBean.setThreadCpuTimeEnabled(true)
+        threadBean.getCurrentThreadCpuTime
+      }
+    } catch { case _: UnsupportedOperationException => -1L; case _: SecurityException => -1L }
 
   /** JVM-wide GC collection-time counter. Overlapping tasks can observe the same collection. */
   def jvmGcMs(): Long = try {
@@ -74,11 +78,16 @@ final class PhaseRuntimeTiming(name: String, numWorkers: Int)(implicit sc: Spark
       jvmGcWindowPw.addHere((end.jvmGcMs - start.jvmGcMs) * 1000000L)
   }
 
-  /** Algorithm-thread CPU only: TOTAL thread CPU minus the measured input and output thread CPU. */
+  /** NaN means this worker's thread CPU clock did not produce a usable phase measurement. */
   def computeThreadCpuSeconds: Array[Double] = {
     val t = totalThreadCpuPw.value
     val i = inputThreadCpuPw.value
     val o = outputThreadCpuPw.value
-    Array.tabulate(t.length)(w => math.max(0L, t(w) - i(w) - o(w)) / 1e9)
+    val observed = observedPw.value
+    Array.tabulate(t.length) { w =>
+      val compute = t(w) - i(w) - o(w)
+      if (observed(w) == 0L || t(w) <= 0L || compute < 0L) Double.NaN
+      else compute / 1e9
+    }
   }
 }

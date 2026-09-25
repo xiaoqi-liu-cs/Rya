@@ -28,7 +28,7 @@ if [ "$stage" = "1" ]; then RE_BUILD="true"; fi
 # Gramine SGX only supports exact address, no "../../"
 export INPUT_DIRECTORY="/home/cc/Rya/Python_Generate_Data/data_benchmark/"
 # Can contain one file or multiple comma-separated files
-TIMING_ROWS_POWER="27"
+TIMING_ROWS_POWER="26"
 TIMING_KEYS_POWER="20"
 # Only the current group's files are checked; later groups may still be generating.
 case "$stage" in
@@ -303,7 +303,22 @@ echo -e "====================================================================\n"
 
 # Keep each group's CSV output atomic across attempts: a failed JVM may have
 # appended some inputs before it crashed, so remove only that attempt's rows.
-result_files=("$PWD/result_plot/result.csv" "$PWD/result_plot/result_per_worker_runtime.csv")
+result_files=("$PWD/result_plot/result.csv" "$PWD/result_plot/result_per_worker.csv" "$PWD/result_plot/result_per_worker_runtime.csv")
+if [ "$stage" = "1" ]; then
+    # Keep a new six-stage campaign separate from earlier partial runs.
+    archive_dir=""
+    for result_file in "${result_files[@]}"; do
+        if [ -f "$result_file" ]; then
+            if [ -z "$archive_dir" ]; then
+                archive_dir=$(mktemp -d "$PWD/result_plot/archive_$(date +%Y%m%d-%H%M%S)_XXXXXX")
+            fi
+            mv -- "$result_file" "$archive_dir/"
+        fi
+    done
+    if [ -n "$archive_dir" ]; then
+        echo "[Results] Previous Rya CSVs archived in $archive_dir"
+    fi
+fi
 result_sizes=()
 for result_file in "${result_files[@]}"; do
     if [ -f "$result_file" ]; then
@@ -347,6 +362,7 @@ if $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     --add-opens=java.base/java.lang=ALL-UNNAMED \
     -Dlog4j.configuration="file:$PWD/spark-log4j.properties" \
     -Dspark.local.dir="$SPARK_TMP_DIR" \
+    -DTIMING_EXEC_MODE="$EXEC_MODE" \
     -DINPUT_DIRECTORY="$INPUT_DIRECTORY" \
     -DINPUT_FILES="$INPUT_FILES" \
     -DKEY_COLUMN_NAMES="$KEY_COLUMN_NAMES" \

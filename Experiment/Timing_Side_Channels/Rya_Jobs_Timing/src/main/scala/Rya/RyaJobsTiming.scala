@@ -789,6 +789,9 @@ object RyaJobs {
             // The per-worker breakdown this Timing build exists for.
             PrintResult.printPerWorkerMetrics(repStr, phasesPerWorker, reducerPhasePerWorker,
                                               numWorkers, realCounts)
+            SaveResult.savePerWorkerCsv(config, currentFileName, repStr,
+                                        phasesPerWorker, reducerPhasePerWorker,
+                                        numWorkers, realCounts)
             SaveResult.saveWorkerRuntimeCsv(config, currentFileName, repStr,
                                            phasesPerWorker :+ reducerPhasePerWorker,
                                            Seq(metrics.ohistRuntime, metrics.oallocRuntime, metrics.reducerRuntime),

@@ -12,6 +12,7 @@ Use four Spark `local[4]` logical workers and `perkeymedian` to measure:
 | Workers / reducers | 4 |
 | Reducer job | `perkeymedian` |
 | Alpha | 2.0 for both arms |
+| Weave sampling / slack | `BETA=1`, `DELTA=0` (exact histogram for this run) |
 | CSV data format | two seven-digit integers, fixed row width 16 bytes |
 | Hot key | key 0; exact percentage of data rows |
 
@@ -29,6 +30,8 @@ bash generate_data_timing_check_all.sh
 ```
 
 The script writes eleven files named `{distribution}_2^27Rows_2^20Keys_2Cols.csv`: `random`, then `identical5%`, `10%`, `15%`, `20%`, `25%`, `30%`, `35%`, `40%`, `45%`, and `49%`.
+
+The mapper routes row `i` to weaver `i mod 4`, then shuffles the order within each mapper chunk. It does not randomly choose a destination. In these generated inputs, the contiguous hot-key block is split across the four weavers within one row, and the other keys are generated randomly. Arbitrary input ordering need not have the same balance.
 
 ## Six-stage execution order
 
@@ -52,9 +55,15 @@ The scripts continue through these six stages:
 
 ## Per-worker runtime diagnostics
 
-Each arm writes its overall metrics to `result_plot/result.csv` and its worker breakdown to `result_plot/result_per_worker_runtime.csv`, with one row per phase and Spark partition. New runs no longer write `result_per_worker.csv`; existing copies of that historical file are left untouched. The full log still prints each reducer's real-record count in `[1b]` and the new runtime breakdown in `[1c]`.
+Each arm appends three files after every repetition (including warm-up): `result_plot/result.csv` for overall metrics, `result_plot/result_per_worker.csv` for the original worker breakdown, and `result_plot/result_per_worker_runtime.csv` for extra runtime diagnostics. The two worker files have one row per phase and Spark partition. The original worker CSV retains its old header so new runs can append to existing results. Failed group retries roll back rows appended to all three files before restarting.
 
-The runtime CSV covers `HIST`/`OHIST`, `ALLOC`/`OALLOC`, and `REDUCER` for `perkeymedian`. Blank runtime cells mean the JVM does not support that counter or that reducer job has not been instrumented.
+At the start of stage 1 for each arm, existing copies of these three CSVs are moved into a timestamped `result_plot/archive_*` directory so an earlier partial run cannot mix with the new six-stage campaign. Stages 2 and 3 append to the new CSVs.
+
+The original `result_per_worker.csv` includes `REALS_OWNED` and `CPU_SPREAD_MAXOVERMIN`. Its `CPU(s)` is the elapsed compute interval shown in `[1b]`, not OS thread CPU time. Use this column to compare worker timing in SGX. The runtime CSV adds GC and thread-CPU diagnostics; the log prints them in `[1c]`.
+
+Fixed-length encoding runs before the four-weaver shuffle. Both implementations charge that encoding to the overall ALLOC/OALLOC `OUT` and `TOTAL`, but it has no individual weaver slot. The overall `OUT`/`TOTAL` values therefore need not equal the average of the worker rows. The extra encoding time cancels in `CPU = TOTAL - IN - OUT`, which is the metric used in this experiment.
+
+The runtime CSV covers `HIST`/`OHIST`, `ALLOC`/`OALLOC`, and `REDUCER` for `perkeymedian`. Blank thread-CPU and non-CPU cells mean a trustworthy per-thread CPU clock was unavailable; blank cells can also occur for a reducer job that has not been instrumented.
 
 | Column | Meaning |
 |---|---|
@@ -63,13 +72,19 @@ The runtime CSV covers `HIST`/`OHIST`, `ALLOC`/`OALLOC`, and `REDUCER` for `perk
 | `NONCPU_COMPUTE(s)` | `max(0, COMPUTE_WALL - THREAD_CPU_COMPUTE)`. This includes GC pauses, scheduling delays, and other waits. |
 | `JVM_GC_WINDOW(s)` | Change in the JVM-wide GC collection-time counter during this partition's timed phase intervals. It includes input/output intervals. |
 
-The four `local[4]` tasks share one JVM. A GC collection can appear in several workers' `JVM_GC_WINDOW(s)` values, so those values must not be summed across workers or subtracted from `NONCPU_COMPUTE(s)`. To compare key distributions, use `COMPUTE_WALL(s)` for the original timing question and inspect `THREAD_CPU_COMPUTE(s)`, `NONCPU_COMPUTE(s)`, and `JVM_GC_WINDOW(s)` to interpret outliers.
+In `sgx` and `direct` mode, the scripts pass their execution mode to the JVM and report `THREAD_CPU_COMPUTE(s)` and `NONCPU_COMPUTE(s)` as blank (`NA` in the console). Gramine 1.9 does not provide a distinct thread CPU clock: its [documented clock implementation](https://gramine.readthedocs.io/en/v1.9/devel/features.html#date-and-time) emulates all clocks using realtime. Native runs retain thread CPU diagnostics when the clock advances. Earlier SGX runs that printed `THREAD_CPU = 0` and `NONCPU = COMPUTE_WALL` used an invalid clock reading; treat those two fields as unavailable. Their `COMPUTE_WALL(s)` and `JVM_GC_WINDOW(s)` remain usable.
 
-To summarize the per-worker protocol and reducer times after a run:
+The four `local[4]` tasks share one JVM. A GC collection can appear in several workers' `JVM_GC_WINDOW(s)` values. GC pauses during compute may lengthen `COMPUTE_WALL(s)`, but the GC window is measured over the full phase and can also include input/output time. Do not sum GC windows across workers or subtract a GC window from `COMPUTE_WALL(s)` or `NONCPU_COMPUTE(s)` to infer per-worker CPU time. Compare key distributions using `COMPUTE_WALL(s)`. In SGX/direct runs, inspect `JVM_GC_WINDOW(s)` for GC-related outliers; native runs can also use `THREAD_CPU_COMPUTE(s)` and `NONCPU_COMPUTE(s)`.
+
+The `JVM_GC_TIME(s)` value in `result.csv` and the `[4] Summed Spark Task GC` log line sum Spark task GC measurements. Shared JVM collections can contribute to multiple tasks, so this sum is not the elapsed time spent in GC by the process.
+
+These measurements test observed timing. They do not establish constant-time execution of the Scala/JVM implementation: the current oblivious sort, compaction, and median-output code still contain data-dependent branches. Weave's dummy padding also uses random draws, so per-link output counts are not exactly fixed on every run.
+
+To summarize the per-worker protocol and reducer times, including actual real-record counts, after a run:
 
 ```bash
 python3 summarize_timing.py \
-  Baseline_Weave_Jobs_Timing/result_plot/result_per_worker_runtime.csv \
-  Rya_Jobs_Timing/result_plot/result_per_worker_runtime.csv \
+  Baseline_Weave_Jobs_Timing/result_plot/result_per_worker.csv \
+  Rya_Jobs_Timing/result_plot/result_per_worker.csv \
   --output timing_summary.csv
 ```

@@ -756,6 +756,9 @@ object WeaveJobs {
 
             WeavePrintResult.printPerWorkerMetrics(repStr, phasesPerWorker, reducerPhasePerWorker,
                                                    numWorkers, realCountsForReport)
+            WeaveSaveResult.savePerWorkerCsv(config, currentFileName, repStr,
+                                             phasesPerWorker, reducerPhasePerWorker,
+                                             numWorkers, realCountsForReport)
             WeaveSaveResult.saveWorkerRuntimeCsv(config, currentFileName, repStr,
                                                  phasesPerWorker :+ reducerPhasePerWorker,
                                                  Seq(metrics.histRuntime, metrics.allocRuntime, metrics.reducerRuntime),

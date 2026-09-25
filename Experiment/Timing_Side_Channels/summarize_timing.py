@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Summarize new runtime CSVs or historical per-worker CSVs from the Timing JARs."""
+"""Summarize either per-worker Timing CSV; the original file also gives real counts."""
 
 import argparse
 import csv
@@ -11,7 +11,7 @@ from pathlib import Path
 
 parser = argparse.ArgumentParser()
 parser.add_argument("inputs", nargs="+", type=Path,
-                    help="result_per_worker_runtime.csv files (historical result_per_worker.csv also works)")
+                    help="result_per_worker.csv or result_per_worker_runtime.csv files")
 parser.add_argument("--pattern", default="", help="Regex applied to InputFile")
 parser.add_argument("--output", type=Path, help="Write a summary CSV here instead of stdout")
 args = parser.parse_args()
@@ -50,7 +50,7 @@ for (arm, name, job, workers, alpha, repetition), by_worker in groups.items():
     alloc = cpus(alloc_phase)
     reducer = cpus("REDUCER")
     protocol = [h + a for h, a in zip(hist, alloc)]
-    # The new runtime CSV keeps the timing breakdown; only historical CSVs carry REALS_OWNED.
+    # Only the original per-worker CSV carries REALS_OWNED.
     reals = [by_worker[w]["REDUCER"].get("REALS_OWNED", "") for w in range(count)]
     rows.append(dict(zip(fields, (arm, name, job, workers, alpha, repetition,
                                   max(protocol), statistics.median(protocol), min(protocol),

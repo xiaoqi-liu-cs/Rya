@@ -20,7 +20,7 @@ object SaveResult {
                      memSpillMB: Double, diskSpillMB: Double, serTimeSec: Double): Unit = {
 
     val csvFile = new File("./result_plot/result.csv")
-    val needsHeader = !csvFile.exists()
+    val needsHeader = !csvFile.exists() || csvFile.length() == 0L
     val fwCsv = new java.io.FileWriter(csvFile, true)
 
     val all = phases :+ reducer
@@ -38,18 +38,53 @@ object SaveResult {
     fwCsv.close()
   }
 
-  /** The runtime CSV is the only per-worker CSV written by new Timing runs. */
+  // Keep the original per-worker CSV format for existing plots and real-record counts.
+  // CPU(s) is compute elapsed time, not an OS thread-CPU clock.
+  def savePerWorkerCsv(config: RyaConfig, currentFileName: String, repStr: String,
+                       phases: Seq[PhaseTimePerWorker], reducer: PhaseTimePerWorker,
+                       numWorkers: Int, realsPerWorker: Array[Int] = null): Unit = {
+    val csvFile = new File("./result_plot/result_per_worker.csv")
+    val needsHeader = !csvFile.exists() || csvFile.length() == 0L
+    val fwCsv = new java.io.FileWriter(csvFile, true)
+
+    try {
+      if (needsHeader) {
+        fwCsv.write("Baseline,OSORT_ALGO,InputFile,ReducerJob,NumWorkers,Alpha,Repetition," +
+                    "Phase,Worker,IN(s),CPU(s),OUT(s),TOTAL(s),CPU_SPREAD_MAXOVERMIN,REALS_OWNED\n")
+      }
+      def reals(w: Int): Int =
+        if (realsPerWorker != null && w >= 0 && w < realsPerWorker.length) realsPerWorker(w) else -1
+
+      val prefix = s"Rya,${config.osortAlgo},$currentFileName,${config.jobType}," +
+                   s"${config.numWeavers},${config.alpha},$repStr"
+      for (p <- phases :+ reducer) {
+        val spread = p.cpuSpread
+        var w = 0
+        while (w < numWorkers) {
+          fwCsv.write(s"$prefix,${p.name},$w,${p.in(w)},${p.cpu(w)},${p.out(w)},${p.total(w)},$spread,${reals(w)}\n")
+          w += 1
+        }
+        val d = p.numSlots - 1
+        if (p.total(d) != 0.0) {
+          fwCsv.write(s"$prefix,${p.name},driver,${p.in(d)},${p.cpu(d)},${p.out(d)},${p.total(d)},$spread,-1\n")
+        }
+      }
+    } finally fwCsv.close()
+    println(Console.GREEN + s"      [OK] Per-worker timing appended to ${csvFile.getPath}" + Console.RESET)
+  }
+
+  /** Runtime diagnostics stay in a separate CSV so the original header remains valid. */
   def saveWorkerRuntimeCsv(config: RyaConfig, currentFileName: String, repStr: String,
                            phases: Seq[PhaseTimePerWorker], runtimes: Seq[PhaseRuntimeTiming],
                            numWorkers: Int): Unit = {
     require(phases.length == runtimes.length)
     val csvFile = new File("./result_plot/result_per_worker_runtime.csv")
     val needsHeader = !csvFile.exists() || csvFile.length() == 0L
-    val cpuAvailable = WorkerRuntimeTiming.threadCpuNs() >= 0L
     val gcAvailable = WorkerRuntimeTiming.jvmGcMs() >= 0L
     val fwCsv = new java.io.FileWriter(csvFile, true)
     println("\n[1c] PER-WORKER RUNTIME DIAGNOSTICS (GC window is shared JVM time)")
     println("    PHASE/WORKER       COMPUTE_WALL    THREAD_CPU    NONCPU    GC_WINDOW")
+    var missingThreadCpu = false
     try {
       if (needsHeader) fwCsv.write(
         "Baseline,InputFile,ReducerJob,NumWorkers,Alpha,Repetition,Phase,Worker," +
@@ -58,22 +93,26 @@ object SaveResult {
       for ((phase, runtime) <- phases.zip(runtimes)) {
         val threadCpu = runtime.computeThreadCpuSeconds
         val gc = runtime.jvmGcWindowPw.seconds
+        val observed = runtime.observedPw.value
         for (w <- 0 until numWorkers) {
-          val observed = runtime.observedPw.value(w) > 0L
-          val cpuText = if (cpuAvailable && observed) threadCpu(w).toString else ""
-          val nonCpuText = if (cpuAvailable && observed) math.max(0.0, phase.cpu(w) - threadCpu(w)).toString else ""
-          val gcText = if (gcAvailable && observed) gc(w).toString else ""
+          val cpuValid = observed(w) > 0L && !threadCpu(w).isNaN
+          if (!cpuValid && phase.cpu(w) > 0.0) missingThreadCpu = true
+          val cpuText = if (cpuValid) threadCpu(w).toString else ""
+          val nonCpuText = if (cpuValid) math.max(0.0, phase.cpu(w) - threadCpu(w)).toString else ""
+          val gcText = if (gcAvailable && observed(w) > 0L) gc(w).toString else ""
           fwCsv.write(s"Rya,$currentFileName,${config.jobType},${config.numWeavers},${config.alpha}," +
                       s"$repStr,${phase.name},$w,${phase.in(w)},${phase.cpu(w)},${phase.out(w)}," +
                       s"${phase.total(w)},$cpuText,$nonCpuText,$gcText\n")
           val label = s"${phase.name}/w$w"
-          val threadShown = if (cpuText.nonEmpty) f"${threadCpu(w)}%.4f" else "NA"
-          val nonCpuShown = if (nonCpuText.nonEmpty) f"${math.max(0.0, phase.cpu(w) - threadCpu(w))}%.4f" else "NA"
+          val threadShown = if (cpuValid) f"${threadCpu(w)}%.4f" else "NA"
+          val nonCpuShown = if (cpuValid) f"${math.max(0.0, phase.cpu(w) - threadCpu(w))}%.4f" else "NA"
           val gcShown = if (gcText.nonEmpty) f"${gc(w)}%.4f" else "NA"
           println(f"    $label%-17s ${phase.cpu(w)}%10.4f s  $threadShown%10s s  $nonCpuShown%8s s  $gcShown%9s s")
         }
       }
     } finally fwCsv.close()
+    if (missingThreadCpu)
+      println(Console.YELLOW + "    [Timing] Task thread CPU clock unavailable or stalled; THREAD_CPU and NONCPU are NA for affected workers." + Console.RESET)
     println(Console.GREEN + s"      [OK] Worker runtime diagnostics appended to ${csvFile.getPath}" + Console.RESET)
   }
 
