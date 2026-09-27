@@ -23,7 +23,7 @@ VALUE_WIDTH=7
 SEED=42
 
 # You can change the distribution to 'identicalX%' (e.g. identical20%), 'random', or 'identical'
-DISTRIBUTION="identical20%"
+DISTRIBUTION="random"
 
 # Boolean toggle to verify if the generated keys match the exact percentage
 CHECK_CORRECTNESS=true

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Spark's standalone Worker is native; only its executor child enters Gramine.
+set -euo pipefail
+real_java="${RYA_REAL_JAVA:-/usr/lib/jvm/java-17-openjdk-amd64/bin/java}"
+for arg in "$@"; do
+    if [[ "$arg" == *CoarseGrainedExecutorBackend* ]]; then
+        mode="${RYA_ENCLAVE_MODE:-native}"
+        case "$mode" in
+            native) exec "$real_java" "$@" ;;
+            sgx|direct)
+                worker_index="${RYA_WORKER_INDEX:-}"
+                if [[ ! "$worker_index" =~ ^[1-4]$ ]]; then
+                    echo "Cannot identify the one-core Worker for executor cwd=$PWD" >&2
+                    exit 2
+                fi
+                base="${RYA_MANIFEST_BASE:?executor manifest not selected}_worker$worker_index"
+                mkdir -p "${RYA_ENCLAVE_LOGDIR:?}"
+                printf '%s mode=%s worker=%s cwd=%s manifest=%s\n' "$(date -Is)" "$mode" "$worker_index" "$PWD" "$base" >> "$RYA_ENCLAVE_LOGDIR/executor-launch.log"
+                exec "gramine-$mode" "$base" "$@"
+                ;;
+            *) echo "Unknown RYA_ENCLAVE_MODE=$mode" >&2; exit 2 ;;
+        esac
+    fi
+done
+exec "$real_java" "$@"

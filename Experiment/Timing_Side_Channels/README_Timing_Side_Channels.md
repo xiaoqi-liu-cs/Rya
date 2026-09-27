@@ -1,90 +1,75 @@
-# Timing Side Channels: Weave and Rya
+# Single-Node Clusters Timing
 
-## Goal and measurement
-Use four Spark `local[4]` logical workers and `perkeymedian` to measure:
-1. For a **fixed key universe** of 2^20, whether one chosen Weave worker statistic (max or median) for `HIST_CPU + ALLOC_CPU` changes as the key distribution changes, while the same Rya statistic stays stable.
-2. Within one input, whether Weave's four `REDUCER_CPU` values differ as real records and dummies land on different workers, while Rya's remain similar.
+This directory contains the Rya and Weave single-node Spark Standalone timing experiments. The Spark Master and driver run natively on one machine. Four one-core Spark Workers each launch a separate executor JVM. In `sgx` mode, the four executors enter four separate SGX enclaves. The desktop `TEST.sh` scripts run one CSV in `native` mode. This is a timing study, not an end-to-end SGX deployment: the driver handles protocol metadata outside an enclave.
 
-| Setting | Current value |
-|---|---|
-| Data rows (header excluded) | 2^27 = 134,217,728 |
-| Public key universe | 2^20 = 1,048,576 |
-| Workers / reducers | 4 |
-| Reducer job | `perkeymedian` |
-| Alpha | 2.0 for both arms |
-| Weave sampling / slack | `BETA=1`, `DELTA=0` (exact histogram for this run) |
-| CSV data format | two seven-digit integers, fixed row width 16 bytes |
-| Hot key | key 0; exact percentage of data rows |
+## Layout
 
-The default execution mode is `sgx`. Use `EXEC_MODE=native` on the initial command to run in native mode.
+- `Rya_Jobs_Single_Node_Clusters_Timing/`: Rya Scala source, build files, arm launcher, and editable `TEST.sh`.
+- `Baseline_Weave_Jobs_Single_Node_Clusters_Timing/`: Weave Scala source, build files, arm launcher, and editable `TEST.sh`.
+- `Clusters_Setup/`: local Master/Worker lifecycle, common arm runner, executor wrapper, and SGX manifest.
+- `run_Clusters_Timing.sh`: the six-group chain.
 
-## Why the last distribution is 49%
-At alpha 2.0, each reducer's nominal envelope is `2N/4 = 67,108,864` rows. Rya's OALLOC reserves `4 * ceil(6 * sqrt((n_r/4) * (3/4))) = 85,136` rows to keep each weaver-to-reducer pair inside its public quota. Its Next-Fit capacity is therefore **67,023,728**. A 50% hot key has exactly 67,108,864 rows, exceeding that capacity.
+## Experiment design
 
-## Input generation
-Run this from the data-generation directory:
+Hold the row count, key universe, and four-worker layout fixed while changing the key distribution.
 
-```bash
-cd ~/Rya/Python_Generate_Data
-bash generate_data_timing_check_all.sh
-```
+1. **Across distributions:** choose one worker statistic consistently, such as the maximum or median Protocol compute-wall time among the four workers. Compare Weave HIST+ALLOC against Rya OHIST+OALLOC. The hypothesis is that Rya remains approximately stable while Weave can vary with key population and its hashmap work.
+2. **Within one distribution:** compare the four workers' `perkeymedian` Reducer compute-wall times. Balanced allocation sends each key to one reducer. In Weave, workers handling uniform data, a popular key, or dummy data may take different amounts of time; Rya's oblivious reducer is expected to be more even.
 
-The script writes eleven files named `{distribution}_2^27Rows_2^20Keys_2Cols.csv`: `random`, then `identical5%`, `10%`, `15%`, `20%`, `25%`, `30%`, `35%`, `40%`, `45%`, and `49%`.
+The server campaign uses `2^27` rows, `2^20` keys, `alpha=2.0`, four one-core workers, and `perkeymedian`. Weave uses `beta=1` and `delta=0`. The most skewed file is `identical49%`, leaving room below the `N/2` capacity for extra occurrences of the popular key in the remaining random rows.
 
-The mapper routes row `i` to weaver `i mod 4`, then shuffles the order within each mapper chunk. It does not randomly choose a destination. In these generated inputs, the contiguous hot-key block is split across the four weavers within one row, and the other keys are generated randomly. Arbitrary input ordering need not have the same balance.
+| Group | Distributions |
+| --- | --- |
+| 1 | random, identical30%, identical49% |
+| 2 | identical10%, identical20%, identical40% |
+| 3 | identical5%, identical15%, identical25%, identical35%, identical45% |
 
-## Six-stage execution order
+The chain order is Weave G1 → Rya G1 → Weave G2 → Rya G2 → Weave G3 → Rya G3.
 
-Start from the Weave project directory:
+## Input data and dependencies
 
-```bash
-cd ~/Rya/Experiment/Timing_Side_Channels/Baseline_Weave_Jobs_Timing
-./run_baseline_Weave_Jobs_Timing.sh
-```
+Input files must use the fixed-width Timing CSV format: header `column0,column1`, total size `16 × (row count + 1)` bytes, and names such as `identical30%_2^27Rows_2^20Keys_2Cols.csv`.
 
-The scripts continue through these six stages:
+Use `Python_Generate_Data/generate_data_timing_check.sh` to generate simulated data for the test, the data will be stored at `Python_Generate_Data/data_benchmark/`.
 
-| Stage | Arm and script | Inputs |
-|---:|---|---|
-| 1 | Weave `run_baseline_Weave_Jobs_Timing.sh` | random, 30%, 49% |
-| 2 | Rya `run_Rya_Jobs_Timing.sh` | random, 30%, 49% |
-| 3 | Weave `run_baseline_Weave_Jobs_Timing2.sh` | 10%, 20%, 40% |
-| 4 | Rya `run_Rya_Jobs_Timing2.sh` | 10%, 20%, 40% |
-| 5 | Weave `run_baseline_Weave_Jobs_Timing3.sh` | 5%, 15%, 25%, 35%, 45% |
-| 6 | Rya `run_Rya_Jobs_Timing3.sh` | 5%, 15%, 25%, 35%, 45% |
+The SGX manifest mounts this directory into each executor enclave. The manifest's allowed-file policy is intended only for this timing diagnostic.
 
-## Per-worker runtime diagnostics
+Java 17, Spark 3.2.2, Scala/sbt are required. SGX runs also need Gramine and access to `/dev/sgx_enclave`. `SPARK_HOME` defaults to `/opt/spark`. The arm runner uses `SBT_BIN` if set, otherwise `/opt/sbt/bin/sbt` or an `sbt` executable on `PATH`. It builds an assembly JAR on demand when the JAR is missing or older than its Scala sources.
 
-Each arm appends three files after every repetition (including warm-up): `result_plot/result.csv` for overall metrics, `result_plot/result_per_worker.csv` for the original worker breakdown, and `result_plot/result_per_worker_runtime.csv` for extra runtime diagnostics. The two worker files have one row per phase and Spark partition. The original worker CSV retains its old header so new runs can append to existing results. Failed group retries roll back rows appended to all three files before restarting.
+## Run the six-group chain
 
-At the start of stage 1 for each arm, existing copies of these three CSVs are moved into a timestamped `result_plot/archive_*` directory so an earlier partial run cannot mix with the new six-stage campaign. Stages 2 and 3 append to the new CSVs.
-
-The original `result_per_worker.csv` includes `REALS_OWNED` and `CPU_SPREAD_MAXOVERMIN`. Its `CPU(s)` is the elapsed compute interval shown in `[1b]`, not OS thread CPU time. Use this column to compare worker timing in SGX. The runtime CSV adds GC and thread-CPU diagnostics; the log prints them in `[1c]`.
-
-Fixed-length encoding runs before the four-weaver shuffle. Both implementations charge that encoding to the overall ALLOC/OALLOC `OUT` and `TOTAL`, but it has no individual weaver slot. The overall `OUT`/`TOTAL` values therefore need not equal the average of the worker rows. The extra encoding time cancels in `CPU = TOTAL - IN - OUT`, which is the metric used in this experiment.
-
-The runtime CSV covers `HIST`/`OHIST`, `ALLOC`/`OALLOC`, and `REDUCER` for `perkeymedian`. Blank thread-CPU and non-CPU cells mean a trustworthy per-thread CPU clock was unavailable; blank cells can also occur for a reducer job that has not been instrumented.
-
-| Column | Meaning |
-|---|---|
-| `COMPUTE_WALL(s)` | The existing `CPU(s)`: elapsed phase time minus input pull and output build. It includes pauses and scheduling delays. |
-| `THREAD_CPU_COMPUTE(s)` | Current task thread CPU time over the same phase, minus thread CPU used for input pull and output build. It excludes CPU used by GC threads. |
-| `NONCPU_COMPUTE(s)` | `max(0, COMPUTE_WALL - THREAD_CPU_COMPUTE)`. This includes GC pauses, scheduling delays, and other waits. |
-| `JVM_GC_WINDOW(s)` | Change in the JVM-wide GC collection-time counter during this partition's timed phase intervals. It includes input/output intervals. |
-
-In `sgx` and `direct` mode, the scripts pass their execution mode to the JVM and report `THREAD_CPU_COMPUTE(s)` and `NONCPU_COMPUTE(s)` as blank (`NA` in the console). Gramine 1.9 does not provide a distinct thread CPU clock: its [documented clock implementation](https://gramine.readthedocs.io/en/v1.9/devel/features.html#date-and-time) emulates all clocks using realtime. Native runs retain thread CPU diagnostics when the clock advances. Earlier SGX runs that printed `THREAD_CPU = 0` and `NONCPU = COMPUTE_WALL` used an invalid clock reading; treat those two fields as unavailable. Their `COMPUTE_WALL(s)` and `JVM_GC_WINDOW(s)` remain usable.
-
-The four `local[4]` tasks share one JVM. A GC collection can appear in several workers' `JVM_GC_WINDOW(s)` values. GC pauses during compute may lengthen `COMPUTE_WALL(s)`, but the GC window is measured over the full phase and can also include input/output time. Do not sum GC windows across workers or subtract a GC window from `COMPUTE_WALL(s)` or `NONCPU_COMPUTE(s)` to infer per-worker CPU time. Compare key distributions using `COMPUTE_WALL(s)`. In SGX/direct runs, inspect `JVM_GC_WINDOW(s)` for GC-related outliers; native runs can also use `THREAD_CPU_COMPUTE(s)` and `NONCPU_COMPUTE(s)`.
-
-The `JVM_GC_TIME(s)` value in `result.csv` and the `[4] Summed Spark Task GC` log line sum Spark task GC measurements. Shared JVM collections can contribute to multiple tasks, so this sum is not the elapsed time spent in GC by the process.
-
-These measurements test observed timing. They do not establish constant-time execution of the Scala/JVM implementation: the current oblivious sort, compaction, and median-output code still contain data-dependent branches. Weave's dummy padding also uses random draws, so per-link output counts are not exactly fixed on every run.
-
-To summarize the per-worker protocol and reducer times, including actual real-record counts, after a run:
+From this `Timing_Side_Channels` directory:
 
 ```bash
-python3 summarize_timing.py \
-  Baseline_Weave_Jobs_Timing/result_plot/result_per_worker.csv \
-  Rya_Jobs_Timing/result_plot/result_per_worker.csv \
-  --output timing_summary.csv
+./run_Clusters_Timing.sh sgx 27 20 6
 ```
+
+The defaults are a 25 GiB executor heap and a 32 GiB enclave per executor; override them with `TIMING_EXECUTOR_HEAP` and `TIMING_ENCLAVE_SIZE`. The Master and driver remain native.
+
+To resume from a group, pass its name as the fifth argument:
+
+```bash
+./run_Clusters_Timing.sh sgx 27 20 6 rya1
+```
+
+Valid starting points are `weave1`, `rya1`, `weave2`, `rya2`, `weave3`, and `rya3`. Use `Ctrl+C` to end a chain; `Ctrl+Z` merely suspends the shell, Master, Workers, and executors while leaving resources occupied.
+
+## One-file native tests
+
+Each project has a `TEST.sh` with the same **configuration section → numbered execution steps** layout. These tests start one local Master and four separate one-core Workers, run exactly one CSV, and stop the cluster on exit.
+
+Edit `INPUT_DIRECTORY`, `INPUT_FILES`, and `REPETITIONS` at the top of either TEST, or pass a file path and repetitions on the command line:
+
+```bash
+./Rya_Jobs_Single_Node_Clusters_Timing/TEST.sh /mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Python_Generate_Data/data_benchmark/random_2^20Rows_2^14Keys_2Cols.csv 1
+./Baseline_Weave_Jobs_Single_Node_Clusters_Timing/TEST.sh /mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Python_Generate_Data/data_benchmark/random_2^20Rows_2^14Keys_2Cols.csv 1
+```
+
+Both TEST scripts default to a 2 GiB heap per executor and a 2 GiB driver heap; adjust `TIMING_EXECUTOR_HEAP` and `TIMING_DRIVER_HEAP` if needed. Recommend to use larger simulated dataset as input to avoid the noise.
+
+
+## Results and timing interpretation
+
+Each arm invocation creates a unique `runs/<arm>_<group-or-distribution>_<mode>_XXXXXXXX/` directory within its project. It contains `run.log.txt` and `result_plot/result.csv`, `result_per_worker.csv`, and `result_per_worker_runtime.csv`. Chain logs are saved under `Clusters_Setup/runtime/logs/chain_*.log.txt`.
+
+The reported `CPU` column is **compute wall time** after the recorded shuffle-in and build-out windows are removed. It is not hardware thread CPU time. In SGX, `THREAD_CPU` may be `NA`. `GC_WINDOW` is the executor JVM's collection time observed during the phase; it is already included in compute wall time and must not simply be subtracted to claim a true CPU measurement.

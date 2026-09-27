@@ -4,7 +4,7 @@
 This directory contains a suite of Python scripts designed to generate structured `.csv` input files with configurable column sizes and drastically different data distributions. 
 
 **Data Benchmark**: Generates files based on a strict **number of rows**, useful for standardized performance benchmarking (/experiments/benchmark). Refer to the Experiment-Benchmark section in our paper. 
-**Timing Check**: Generates benchmark files with precise percentage-based identical distributions. The current 2^27-row timing campaign uses 5% through 45%, plus 49%, so both Rya and Weave can use alpha 2.0. See [the timing experiment README](../Experiment/Timing_Side_Channels/README_Timing_Side_Channels.md).
+**Timing Check**: Generates benchmark files with precise percentage-based identical distributions. The current 2^26-row timing campaign uses 5% through 45%, plus 49%, so both Rya and Weave can use alpha 2.0. See [the timing experiment README](../Experiment/Timing_Side_Channels/README_Timing_Side_Channels.md).
 
 ## Data Format
 All data is now strictly generated in CSV format. You can control the number of columns via `NUM_COLUMNS`.
@@ -32,7 +32,7 @@ Run the specific Bash wrapper depending on your testing goals:
  - (⚠️ EXTREME WARNING: This batch script loops through massive configurations up to 500 million rows. It will generate dozens of files and consume MASSIVE storage space. Ensure your environment has sufficient disk space before executing.)
 * To generate exactly matched files for Obliviousness tests: `./generate_data_obliviousness_check.sh`
 * To generate a SINGLE timing check file with precise percentages and correctness validation: `./generate_data_timing_check.sh`
-* To generate the selected 2^27-row, 2^20-key timing suite (`random`, 5%-45% in steps of 5%, and 49%): for a fixed Row/Key pair: `./generate_data_timing_check_all.sh`
+* To generate the selected 2^26-row, 2^20-key timing suite (`random`, 5%-45% in steps of 5%, and 49%): for a fixed Row/Key pair: `./generate_data_timing_check_all.sh`
 
 ## Configuration
 You can easily adjust the parameters inside the Bash scripts:

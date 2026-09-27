@@ -12,7 +12,7 @@ DISTRIBUTIONS=("random" "identical30%" "identical49%" "identical10%" "identical2
 
 # Set your fixed Rows and Keys here (Supports standard numbers or powers of 2)
 # 2^16=65,536, 2^18=262,144, 2^20=1,048,576
-ROW_INPUT="2^27"
+ROW_INPUT="2^26"
 KEY_INPUT="2^20"
 
 # Set the number of CSV columns
