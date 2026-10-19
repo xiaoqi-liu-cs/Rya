@@ -72,7 +72,7 @@ Attribution: a stage's shuffle-in and glue go to its first row, its build-out to
   * Sort+Align: `SortAlign.runSortAlign`.
   * SODA: `SODAStage1` / `SODAStage2` with **N = 1**. The node's single bucket is its received input, so there is no exchange. `SODAGlobalHistogram.assemble` then reads the dense H (row `DENSE-H`).
 * Every method ends with the dense histogram H[0..k).
-* `OSORT_IMPLS` lists the OSort settings to run (`padded`, `recursive`); each applies to every method of the JVM. The scripts start one JVM per method and pass each method its own (`OSORT_IMPLS_SORTALIGN`, `OSORT_IMPLS_SODA`; both `recursive`).
+* `OSORT_IMPLS` lists the OSort settings to run (`padded`, `recursive`); each applies to every method of the JVM. The scripts put the methods with the same OSort into one JVM (`OSORT_IMPLS_SORTALIGN`, `OSORT_IMPLS_SODA`; both `recursive`, so one JVM runs all three).
 * Repetitions: with `REPETITIONS` ≥ 2, the first repetition is a warm-up and the median run by TOTAL is taken over the rest. Within a repetition, the methods run one after the other, so drift of the machine does not favour the one that runs first.
 * Output: `result_plot/result_compute_only.csv`, one row per run plus a `Median` row. Columns: `TOTAL(s)`, then one column per row of the [1] table (Sort+Align: `OSORT-KEY`, `COUNT-SCAN`, `OCOMPACT`, `OALIGN`; SODA: `OSORT-KEY` … `OLOCALFILTER`, `DENSE-H`).
 
@@ -167,7 +167,7 @@ The paper and the authors' released code (flare, branch `oblivious_soda`) differ
 1. **Execution mode (`EXEC_MODE`)**: `"native"`, `"direct"` or `"sgx"` in each `run_*` script. Both batch scripts below are set to `"sgx"`.
 2. **Memory**: `sgx.enclave_size` in `java.manifest.template` MUST be larger than `XMX_MEM` (by at least 2GB-4GB).
 3. **Data**: generate the inputs with `Python_Generate_Data/generate_data_benchmark_all.sh` (`DISTRIBUTION="random"`) into `/home/cc/Rya/Python_Generate_Data/data_benchmark/`, named `random_2^<log n>Rows_2^<log k>Keys.csv`. Keys must be the integers [0, k), k = the number of distinct keys (checked before the timer).
-4. **The planned batch** runs every input file of three series, in this order: k = n, then k = 2^20, then k = n/4. A file that is in two series runs once. Each method of each file runs in its own JVM, in the order Sort+Align, SODA-Paper, SODA-Code.
+4. **The planned batch** runs every input file of three series, in this order: k = n, then k = 2^20, then k = n/4. A file that is in two series runs once. **One JVM per series** (per HIST_END and series for Spark), so Gramine / SGX starts once per series. The JVM runs the series' files in order and, for every file, Sort+Align, SODA-Paper, SODA-Code (ComputeOnly: one after the other within every repetition; Spark: every W of a method, then the next method). Methods with different OSorts would get a JVM each.
 
    | | `run_SortAlign_vs_SODA_ComputeOnly.sh` | `run_SortAlign_vs_SODA_Spark.sh` |
    |---|---|---|
@@ -179,11 +179,11 @@ The paper and the authors' released code (flare, branch `oblivious_soda`) differ
 
    * `REPETITIONS="4"`: 1 warm-up and 3 measured runs; the median of the 3 measured runs is saved.
    * **OSort.** Each method's JVM gets the OSort of its variable; both are `recursive`, so the two methods differ only in the algorithm. `recursive` is SODA's own arbitrary-size sort (SODA's sizes l·N and cnt are not powers of two). For Sort+Align, whose input (n or n/W keys) is a power of two, it is the same bitonic network as Rya's `padded` sort and was faster in every run (6-8% at n = 2^24 and 2^26, see "Sort+Align here vs Rya_Jobs"). The `OSORT_IMPL` column of every CSV row says which OSort was used.
-   * A JVM that crashes is retried up to `MAX_RETRIES` times; then the batch moves on.
-   * With `SKIP_DONE="true"`, a run whose Median row is already in the CSV is skipped, so an interrupted batch continues where it stopped. The run is (file, method, OSORT_IMPL) for ComputeOnly and (method, OSORT_IMPL, HIST_END, file, W) for Spark.
+   * After a crash, the series is started again from the file it crashed on (the JVM saves a file's Median rows when the file is done). A file that crashes `MAX_RETRIES` times is given up, and the series goes on without it.
+   * With `SKIP_DONE="true"`, a run whose Median row is already in the CSV is skipped, so an interrupted batch continues where it stopped. The run is (file, method, OSORT_IMPL) for ComputeOnly and (method, OSORT_IMPL, HIST_END, file, W) for Spark. The files with no Median row run together in the series' JVM; a partly done file (from an interrupted run) runs its missing methods (W) in their own JVMs, so no Median row is written twice.
    * `RUN_SPARK_AFTER="true"` in the ComputeOnly script starts `run_SortAlign_vs_SODA_Spark.sh` when it is done.
    * Each script `cd`s to its own directory, rebuilds its own jar and signs the enclave for that jar.
-5. **Local runs**: the `TEST_*` scripts are the local (WSL, native) versions, at n = 2^20 … 2^24, with the same method settings (`HIST_ENDS` for Spark, the OSort of each method, one JVM per (HIST_END,) file and method). They have no retry and no `SKIP_DONE`, and stop at the first crash.
+5. **Local runs**: the `TEST_*` scripts are the local (WSL, native) versions, at n = 2^20 … 2^24, with the same method settings (`HIST_ENDS` for Spark, the OSort of each method). One JVM (per HIST_END for Spark) runs every file of `INPUT_FILES` and every method. They have no retry and no `SKIP_DONE`, and stop at the first crash.
 
 ```bash
 sudo chmod 666 /dev/sgx_enclave

@@ -12,11 +12,14 @@
 #   series 1: k = n,    n = 2^20 .. 2^28
 #   series 2: k = 2^20, n = 2^20 .. 2^28
 #   series 3: k = n/4,  n = 2^20 .. 2^28
-#   For every input file: Sort+Align, then SODA-Paper, then SODA-Code, each with its own OSort
-#   (OSORT_IMPLS_SORTALIGN, OSORT_IMPLS_SODA). Every (file, method) runs in its own JVM (REPETITIONS
-#   runs, median of the measured ones) and is retried up to MAX_RETRIES times.
+#   ONE JVM PER SERIES, so Gramine / SGX starts once per series. The JVM runs the series' files in order
+#   and, for every file, Sort+Align, SODA-Paper and SODA-Code (one after the other within every repetition;
+#   REPETITIONS runs, median of the measured ones). Methods with different OSorts (OSORT_IMPLS_SORTALIGN,
+#   OSORT_IMPLS_SODA) get a JVM each per series.
 #   A (file, method, OSORT_IMPL) that already has its Median row in result_plot/result_compute_only.csv
-#   is skipped (SKIP_DONE), so the script can be started again after an interruption.
+#   is skipped (SKIP_DONE), so the script can be started again after an interruption; a partly done file
+#   runs its missing methods in their own JVMs. After a crash, the series goes on from the file it crashed
+#   on; a file that crashes MAX_RETRIES times is given up and the series goes on without it.
 # RUN_SPARK_AFTER="true": run_SortAlign_vs_SODA_Spark.sh (the Spark version) starts when this batch is done.
 # ==============================================================================
 
@@ -64,7 +67,7 @@ export SERIES3_FILES="
 # --------------------------------------------------------
 
 # ------------------ [Configure Methods] -----------------
-# METHODS - run one after the other for every input file, each in its own JVM:
+# METHODS - run one after the other for every input file (in the series' JVM):
 #   "Sort+Align"  Rya's single-sort histogram (OSORT, count scan, OCOMPACT, ReverseOCompact)
 #   "SODA-Paper"  SODA's oblivious aggregate as in the paper (Alg. 3 + Alg. 1, stage 2 + Alg. 2), N = 1
 #   "SODA-Code"   SODA's oblivious aggregate as in the released code (flare, oblivious_soda branch), N = 1
@@ -94,7 +97,8 @@ export CHECK_CORRECTNESS="false"   # Set to "true" to verify every histogram aga
 export REPETITIONS="4"
 # Allow system to sleep while release memory between every run.
 export SLEEPING_TIME="5000"        # Milliseconds, here "3000" -> 3s
-# A crashed (file, method) JVM is retried up to MAX_RETRIES times in total, then the batch moves on.
+# A crashed JVM is started again from the file it crashed on; a file that crashes MAX_RETRIES times in
+# total is given up, and the series goes on with its other files.
 export MAX_RETRIES="3"
 # "true": skip a (file, method, OSORT_IMPL) whose Median row is already in result_plot/result_compute_only.csv.
 export SKIP_DONE="true"
@@ -120,12 +124,19 @@ mkdir -p "$PWD/result_plot"
 # ===================================================================
 echo -e "\n===================================================================="
 echo "0. The input files (series 1: k = n, series 2: k = 2^20, series 3: k = n/4) ..."
-RUN_FILES=()
-for f in $SERIES1_FILES $SERIES2_FILES $SERIES3_FILES; do
-    case " ${RUN_FILES[*]} " in
-        *" $f "*) echo "  [=] $f is already in an earlier series: it runs once"; continue ;;
-    esac
-    RUN_FILES+=("$f")
+SERIES_NAMES=("k = n" "k = 2^20" "k = n/4")
+SERIES_RUN=()   # the files of each series, in order, without the files of an earlier series
+RUN_FILES=()    # every file once
+for list in "$SERIES1_FILES" "$SERIES2_FILES" "$SERIES3_FILES"; do
+    run=""
+    for f in $list; do
+        case " ${RUN_FILES[*]} " in
+            *" $f "*) echo "  [=] $f is already in an earlier series: it runs once"; continue ;;
+        esac
+        RUN_FILES+=("$f")
+        run+="$f "
+    done
+    SERIES_RUN+=("$run")
 done
 for f in "${RUN_FILES[@]}"; do
     full_path="${INPUT_DIRECTORY}${f}"
@@ -246,92 +257,186 @@ fi
 echo "===================================================================="
 
 IFS=',' read -r -a methods_array <<< "$METHODS"
+
+# The OSort(s) of a method.
+impls_of() {
+    if [ "$1" == "Sort+Align" ]; then echo "$OSORT_IMPLS_SORTALIGN"; else echo "$OSORT_IMPLS_SODA"; fi
+}
+# Methods with the same OSort(s) share a JVM: with one OSort for every method, one JVM per series.
+GROUP_IMPLS=()
+GROUP_METHODS=()
+for m in "${methods_array[@]}"; do
+    impls=$(impls_of "$m")
+    g_found=""
+    for g in "${!GROUP_IMPLS[@]}"; do
+        if [ "${GROUP_IMPLS[$g]}" == "$impls" ]; then GROUP_METHODS[$g]+=",$m"; g_found="yes"; fi
+    done
+    if [ -z "$g_found" ]; then GROUP_IMPLS+=("$impls"); GROUP_METHODS+=("$m"); fi
+done
+NUM_SERIES=0
+for s in "${!SERIES_RUN[@]}"; do
+    if [ -n "${SERIES_RUN[$s]// /}" ]; then NUM_SERIES=$((NUM_SERIES + 1)); fi
+done
+
 echo -e "\n===================================================================="
 echo "3. Starting Sort+Align vs SODA (COMPUTATION ONLY, one node, no Spark)"
 echo "# ------------------ [System Configure] -------------------"
 echo "Input Directory: $INPUT_DIRECTORY"
-echo "Input Files (${#RUN_FILES[@]}, in this order): ${RUN_FILES[*]}"
+for s in "${!SERIES_RUN[@]}"; do
+    echo "Series $((s + 1)) (${SERIES_NAMES[$s]}): ${SERIES_RUN[$s]}"
+done
 echo ""
 echo "JVM Memory: Xmx (Max): $XMX_MEM, Xms (Initial): $XMS_MEM"
 echo "Command Runner: ${RUN_CMD:-"Native Java (no gramine)"}"
 echo ""
 echo "# ------------------ [Methods Configure] ------------------"
 echo "Methods: $METHODS   (OSort: Sort+Align $OSORT_IMPLS_SORTALIGN, SODA $OSORT_IMPLS_SODA; BITONIC_BLOCK_KB=$BITONIC_BLOCK_KB, OCOMPACT_ALGO=$OCOMPACT_ALGO)"
-echo "Planned: ${#RUN_FILES[@]} files x ${#methods_array[@]} methods = $(( ${#RUN_FILES[@]} * ${#methods_array[@]} )) JVMs," \
-     "each with its method's OSort(s) x $REPETITIONS repetitions"
+for g in "${!GROUP_IMPLS[@]}"; do
+    echo "  JVM group $((g + 1)): METHODS=${GROUP_METHODS[$g]}, OSORT_IMPLS=${GROUP_IMPLS[$g]}"
+done
+echo "Planned: $NUM_SERIES series x ${#GROUP_IMPLS[@]} JVM group(s) = $(( NUM_SERIES * ${#GROUP_IMPLS[@]} )) JVMs" \
+     "(one per series), each with its files x methods x $REPETITIONS repetitions"
+echo "         (plus one JVM per method of a partly done file, and the restarts after a crash)"
 echo "Results: $RESULT_CSV (appended)   Log: $LOG_FILE   Crashes: $CRASH_LOG"
 echo -e "====================================================================\n"
 
-# The OSORT_IMPLs of (file, method) that still lack their Median row (all of them unless SKIP_DONE).
-todo_impls() {
-    local file="$1" method="$2" todo=() impl impls_array
-    if [ "$method" == "Sort+Align" ]; then IFS=',' read -r -a impls_array <<< "$OSORT_IMPLS_SORTALIGN"
-    else IFS=',' read -r -a impls_array <<< "$OSORT_IMPLS_SODA"; fi
+# The Median rows that count as done: the whole CSV with SKIP_DONE="true", else only the rows that this
+# batch wrote (so that a restart after a crash does not run again what already finished).
+CSV_START_LINES=0
+if [ -f "$RESULT_CSV" ]; then CSV_START_LINES=$(wc -l < "$RESULT_CSV"); fi
+done_rows() {
+    [ -f "$RESULT_CSV" ] || return 0
+    if [ "$SKIP_DONE" == "true" ]; then grep -F ",Median," "$RESULT_CSV"
+    else tail -n +"$((CSV_START_LINES + 1))" "$RESULT_CSV" | grep -F ",Median,"; fi
+}
+
+# The OSORT_IMPLs of the list $3 for which (file $1, method $2) has no Median row in $DONE.
+missing_impls() {
+    local todo=() impl impls_array
+    IFS=',' read -r -a impls_array <<< "$3"
     for impl in "${impls_array[@]}"; do
-        if [ "$SKIP_DONE" == "true" ] && [ -f "$RESULT_CSV" ] &&
-           grep -F "$method,$impl,$file," "$RESULT_CSV" | grep -qF ",Median,"; then
-            continue
-        fi
-        todo+=("$impl")
+        grep -qF "$2,$impl,$1," <<< "$DONE" || todo+=("$impl")
     done
     local IFS=','; echo "${todo[*]}"
 }
 
-for fi_idx in "${!RUN_FILES[@]}"; do
-    f="${RUN_FILES[$fi_idx]}"
-    for method in "${methods_array[@]}"; do
-        TODO=$(todo_impls "$f" "$method")
-        if [ -z "$TODO" ]; then
-            echo ">>> [$((fi_idx + 1))/${#RUN_FILES[@]}] $f, $method: already done (Median row in $RESULT_CSV), skipped."
+# One JVM: the files $1 (comma-separated, run in this order), the methods $2, the OSORT_IMPLS $3.
+# Returns the JVM's exit code (also in LAST_EXIT).
+run_jvm() {
+    local files="$1" methods="$2" impls="$3" kc=() fa f keycols
+    IFS=',' read -r -a fa <<< "$files"
+    for f in "${fa[@]}"; do kc+=("$KEY_COLUMN_NAME"); done
+    keycols=$(IFS=','; echo "${kc[*]}")
+    echo "===================================================================="
+    echo ">>> JVM: ${#fa[@]} file(s): ${fa[*]}"
+    echo ">>>      METHODS=$methods, OSORT_IMPLS=$impls   ($(date '+%Y-%m-%d %H:%M:%S'))"
+    echo "===================================================================="
+    # Run SortAlignVsSODAComputeOnly.jar (main class SortAlignVsSODAComputeOnly.ComputeOnlyBenchmark).
+    # The same JVM flags as run_SortAlign_vs_SODA_Spark.sh.
+    $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
+        -XX:+UseG1GC \
+        -XX:MaxMetaspaceSize=512m \
+        -XX:ReservedCodeCacheSize=256m \
+        -XX:MaxDirectMemorySize=8G \
+        -DINPUT_DIRECTORY="$INPUT_DIRECTORY" \
+        -DINPUT_FILES="$files" \
+        -DKEY_COLUMN_NAMES="$keycols" \
+        -DMETHODS="$methods" \
+        -DOSORT_IMPLS="$impls" \
+        -DOCOMPACT_ALGO="$OCOMPACT_ALGO" \
+        -DBITONIC_BLOCK_KB="$BITONIC_BLOCK_KB" \
+        -DCHECK_CORRECTNESS="$CHECK_CORRECTNESS" \
+        -DREPETITIONS="$REPETITIONS" \
+        -DSLEEPING_TIME="$SLEEPING_TIME" \
+        -jar "$JAR_PATH" 2>&1 | tee -a "$LOG_FILE"
+    LAST_EXIT=${PIPESTATUS[0]}
+    if [ "$LAST_EXIT" -eq 0 ]; then echo "     [✓] JVM completed successfully: $files"; fi
+    sleep 5
+    return "$LAST_EXIT"
+}
+
+# Runs the files collected in `batch` (by series_pass) in one JVM and empties the list.
+# The JVM runs the files in order and saves a file's Median rows when the file is done, so after a
+# crash the first file that is not done is the one it crashed on (CRASHED_FILE).
+run_batch() {
+    [ ${#batch[@]} -eq 0 ] && return 0
+    local files f m
+    files=$(IFS=','; echo "${batch[*]}")
+    batch=()
+    run_jvm "$files" "$methods" "$impls" && return 0
+    DONE=$(done_rows)
+    for f in ${files//,/ }; do
+        for m in ${methods//,/ }; do
+            if [ -n "$(missing_impls "$f" "$m" "$impls")" ]; then CRASHED_FILE="$f"; return 1; fi
+        done
+    done
+    echo "     [!] The JVM exited with code $LAST_EXIT, but every file of it has its Median rows."
+    return 0
+}
+
+# One pass over the files of series $1 for the methods $2 with the OSORT_IMPLS $3, in the series' order:
+#   every Median row there:     skipped;
+#   no Median row:              collected; the collected files run in ONE JVM;
+#   partly done (an interrupted earlier run): its missing (method, OSORT_IMPLs), one JVM per method.
+# Returns 0 when the series is done, 1 at the first crash (CRASHED_FILE).
+series_pass() {
+    local s="$1" methods="$2" impls="$3" batch=() f m miss full none marr
+    IFS=',' read -r -a marr <<< "$methods"
+    DONE=$(done_rows)
+    for f in ${SERIES_RUN[$s]}; do
+        if [ -n "${GAVE_UP["$f|$impls"]:-}" ]; then
+            echo ">>> [series $((s + 1))] $f: given up after $MAX_RETRIES crashes (see $CRASH_LOG), skipped."
             continue
         fi
-        echo "===================================================================="
-        echo ">>> [$((fi_idx + 1))/${#RUN_FILES[@]}] $f, $method, OSORT_IMPLS=$TODO   ($(date '+%Y-%m-%d %H:%M:%S'))"
-        echo "===================================================================="
-
-        CURRENT_RETRY=0
-        JOB_SUCCESS=false
-        while [ $CURRENT_RETRY -lt $MAX_RETRIES ]; do
-            if [ $CURRENT_RETRY -gt 0 ]; then
-                echo "     [Retry] Attempt $((CURRENT_RETRY + 1)) of $MAX_RETRIES for $f, $method ..."
-            fi
-            # Run SortAlignVsSODAComputeOnly.jar (main class SortAlignVsSODAComputeOnly.ComputeOnlyBenchmark).
-            # The same JVM flags as run_SortAlign_vs_SODA_Spark.sh.
-            $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
-                -XX:+UseG1GC \
-                -XX:MaxMetaspaceSize=512m \
-                -XX:ReservedCodeCacheSize=256m \
-                -XX:MaxDirectMemorySize=8G \
-                -DINPUT_DIRECTORY="$INPUT_DIRECTORY" \
-                -DINPUT_FILES="$f" \
-                -DKEY_COLUMN_NAMES="$KEY_COLUMN_NAME" \
-                -DMETHODS="$method" \
-                -DOSORT_IMPLS="$TODO" \
-                -DOCOMPACT_ALGO="$OCOMPACT_ALGO" \
-                -DBITONIC_BLOCK_KB="$BITONIC_BLOCK_KB" \
-                -DCHECK_CORRECTNESS="$CHECK_CORRECTNESS" \
-                -DREPETITIONS="$REPETITIONS" \
-                -DSLEEPING_TIME="$SLEEPING_TIME" \
-                -jar "$JAR_PATH" 2>&1 | tee -a "$LOG_FILE"
-            EXIT_CODE=${PIPESTATUS[0]}
-
-            if [ $EXIT_CODE -eq 0 ]; then
-                echo "     [✓] $f, $method completed successfully!"
-                JOB_SUCCESS=true
-                break
-            fi
-            CURRENT_RETRY=$((CURRENT_RETRY + 1))
-            echo "CRASHED, $f, $method, Retry:$CURRENT_RETRY, ExitCode:$EXIT_CODE, $(date '+%Y-%m-%d %H:%M:%S')" | tee -a "$CRASH_LOG"
-            if [ $CURRENT_RETRY -lt $MAX_RETRIES ]; then
-                echo "     Sleeping for 60 seconds to release memory..."
-                sleep 60
-            fi
+        full=0
+        none=0
+        for m in "${marr[@]}"; do
+            miss=$(missing_impls "$f" "$m" "$impls")
+            if [ "$miss" == "$impls" ]; then full=$((full + 1)); fi
+            if [ -z "$miss" ]; then none=$((none + 1)); fi
         done
-        # Non-blocking: log the failure and continue with the next (file, method).
-        if [ "$JOB_SUCCESS" = false ]; then
-            echo "FATAL, $f, $method failed after $MAX_RETRIES attempts, $(date '+%Y-%m-%d %H:%M:%S')" | tee -a "$CRASH_LOG"
+        if [ "$none" -eq ${#marr[@]} ]; then
+            echo ">>> [series $((s + 1))] $f, $methods: already done (Median rows in $RESULT_CSV), skipped."
+        elif [ "$full" -eq ${#marr[@]} ]; then
+            batch+=("$f")
+        else
+            # Partly done: the files collected before it first (series order), then its missing runs.
+            run_batch || return 1
+            for m in "${marr[@]}"; do
+                miss=$(missing_impls "$f" "$m" "$impls")
+                [ -z "$miss" ] && continue
+                echo ">>> [series $((s + 1))] $f is partly done: $m, OSORT_IMPLS=$miss in its own JVM."
+                run_jvm "$f" "$m" "$miss" || { CRASHED_FILE="$f"; return 1; }
+            done
         fi
-        sleep 5
+    done
+    run_batch || return 1
+    return 0
+}
+
+declare -A CRASHES=() GAVE_UP=()
+for s in "${!SERIES_RUN[@]}"; do
+    [ -z "${SERIES_RUN[$s]// /}" ] && continue
+    for g in "${!GROUP_IMPLS[@]}"; do
+        methods="${GROUP_METHODS[$g]}"
+        impls="${GROUP_IMPLS[$g]}"
+        echo -e "\n####################################################################"
+        echo ">>> SERIES $((s + 1)) (${SERIES_NAMES[$s]}), $(wc -w <<< "${SERIES_RUN[$s]}") files:" \
+             "METHODS=$methods, OSORT_IMPLS=$impls   ($(date '+%Y-%m-%d %H:%M:%S'))"
+        echo -e "####################################################################\n"
+        # Non-blocking: after a crash the series goes on from the file it crashed on; a file that
+        # crashed MAX_RETRIES times is given up.
+        until series_pass "$s" "$methods" "$impls"; do
+            key="$CRASHED_FILE|$impls"
+            CRASHES[$key]=$(( ${CRASHES[$key]:-0} + 1 ))
+            echo "CRASHED, series $((s + 1)), $CRASHED_FILE, $methods, Retry:${CRASHES[$key]}, ExitCode:$LAST_EXIT, $(date '+%Y-%m-%d %H:%M:%S')" | tee -a "$CRASH_LOG"
+            if [ "${CRASHES[$key]}" -ge "$MAX_RETRIES" ]; then
+                echo "FATAL, series $((s + 1)), $CRASHED_FILE, $methods failed after $MAX_RETRIES attempts, $(date '+%Y-%m-%d %H:%M:%S')" | tee -a "$CRASH_LOG"
+                GAVE_UP[$key]="yes"
+            fi
+            echo "     Sleeping for 60 seconds to release memory, then the series goes on (finished files are skipped)..."
+            sleep 60
+        done
     done
 done
 
