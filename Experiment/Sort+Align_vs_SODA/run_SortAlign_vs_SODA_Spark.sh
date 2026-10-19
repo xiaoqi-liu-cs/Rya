@@ -17,7 +17,8 @@
 #   is skipped (SKIP_DONE), so the script can be started again after an interruption; a partly done file
 #   runs its missing (method, W) in their own JVMs. After a crash, the series goes on from the file it
 #   crashed on; a file that crashes MAX_RETRIES times is given up and the series goes on without it.
-# run_SortAlign_vs_SODA_ComputeOnly.sh starts this script when its RUN_SPARK_AFTER="true".
+# Started by hand (run_SortAlign_vs_SODA_ComputeOnly.sh starts run_SortAlign_vs_SODA_Spark_Clusters.sh when its
+# RUN_SPARK_CLUSTERS_AFTER="true").
 # ==============================================================================
 
 # Run from this script's directory, wherever it is started from (the Makefile and the manifest use $PWD).

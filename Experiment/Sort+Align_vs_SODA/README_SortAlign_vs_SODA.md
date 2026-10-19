@@ -7,17 +7,18 @@ The histogram step alone, measured in one harness:
 One runner (`SortAlignVsSODAJobs`) runs every method with the same SparkContext, input partitions, timer boundaries, OSort, serializer and reporting. Only the histogram algorithm differs.
 
 ## Code and jars
-Three source directories under `src/main/scala`, three projects in `build.sbt`, three jars (directory = package = jar name):
+Four source directories under `src/main/scala`, four projects in `build.sbt`, four jars (directory = package = jar name):
 
 | Directory (package) | What | Jar | Scripts |
 |---|---|---|---|
 | `SortAlignVsSODASpark` (`SortAlignVsSODASpark`) | the Spark harness; the reference code | `target/scala-2.12/SortAlignVsSODASpark.jar` (`sbt clean assembly`) | `run_/TEST_SortAlign_vs_SODA_Spark.sh` |
 | `SortAlignVsSODAComputeOnly` (`SortAlignVsSODAComputeOnly`) | computation only, no Spark | `build/ComputeOnly/target/scala-2.12/SortAlignVsSODAComputeOnly.jar` | `run_/TEST_SortAlign_vs_SODA_ComputeOnly.sh` |
 | `SODAVisualization` (`SODAVisualization`) | SODA-Paper (N nodes) and Sort+Align vs SODA (one node), step by step, no Spark | `build/SODAVisualization/target/scala-2.12/SODAVisualization.jar` | `run_SODA_Visualization.sh` |
+| `SortAlignVsSODASparkClusters` (`SortAlignVsSODASparkClusters`) | the Spark harness on a single-node Spark standalone cluster: one executor JVM (enclave) per node | `build/SparkClusters/target/scala-2.12/SortAlignVsSODASparkClusters.jar` (Spark `provided`) | `run_/TEST_SortAlign_vs_SODA_Spark_Clusters.sh` |
 
-The algorithm files of the two smaller jars are **verbatim copies** of the harness's files, in the same relative paths; only the package line differs. `Methods.scala` and `SODAProtocol/SODAVersion.scala` hold only the objects `Methods` / `SODAVersion`, because the rest of those harness files needs Spark. The visualization copies also have print lines that end in `// [VIS]`.
+The files of the other jars are **verbatim copies** of the harness's files, in the same relative paths; only the package line differs. In the two jars without Spark, `Methods.scala` and `SODAProtocol/SODAVersion.scala` hold only the objects `Methods` / `SODAVersion`, because the rest of those harness files needs Spark. The visualization copies also have print lines that end in `// [VIS]`. The Spark_Clusters jar copies every harness file and adds `ClusterSetup.scala` and five lines that end in `// [CLUSTER]` (see "Spark Clusters").
 
-Before it builds, every one of these scripts checks its copies against `SortAlignVsSODASpark` with `diff`, and stops if a copy differs. **After changing an algorithm file in `SortAlignVsSODASpark`, copy it again** into the other directories, change only the package line, and put back the `[VIS]` lines in the visualization copy.
+Before it builds, every one of these scripts checks its copies against `SortAlignVsSODASpark` with `diff`, and stops if a copy differs. **After changing an algorithm file in `SortAlignVsSODASpark`, copy it again** into the other directories, change only the package line, and put back the `[VIS]` / `[CLUSTER]` lines.
 
 The Makefile takes the jar the enclave runs as `JAR` (default: the harness's jar). The SGX manifest trusts only that jar.
 
@@ -63,6 +64,18 @@ For every run, the console shows the following blocks, and `result_plot/result_s
 | SODA | `OSORT-KEY` (Alg. 3 L1), `AGG-SCAN` (L2-8), `OSORT-BUCKET` (Alg. 1 L3), `ODISTRIBUTE` (Alg. 1 L4-12) | `OMERGE`, `AGG-SCAN-2`, `OLOCALFILTER` (Alg. 2) | `DRIVER-OMERGE` |
 
 Attribution: a stage's shuffle-in and glue go to its first row, its build-out to its last row, so the rows of a stage add up to the stage.
+
+## Spark Clusters (single-node cluster)
+`run_SortAlign_vs_SODA_Spark_Clusters.sh` (server) and `TEST_SortAlign_vs_SODA_Spark_Clusters.sh` (local) run the same harness and the same runs as the Spark scripts, but on a Spark standalone cluster on one machine, as `Experiment/Timing_Side_Channels` does for Rya and Weave.
+* **Every node is its own process.** `Clusters_Setup/single_node_cluster.sh` starts a Master and max(`NUM_WORKERS`) one-core Workers. A run with W nodes asks for W one-core executors (`spark.cores.max = W`), each a separate JVM. With `EXEC_MODE="sgx"` each executor is a separate enclave: `Clusters_Setup/executor-java` starts it under Gramine with its Worker's signed manifest (`build_executor_manifest.sh`, `executor.manifest.template`).
+* **What changes against local mode.** In local mode the W nodes are W task threads of one JVM, and no shuffle block or task result leaves that process. Here SODA's exchange, Sort+Align's tree aggregation and the gather to the driver go through Spark's authenticated, AES-encrypted network (loopback TCP) between processes, as between the machines of a cluster.
+* **The driver** is started by SparkSubmit (client mode). It, the Master and the Workers are native. The driver's part of the global step (the last fold of treeAggregate, SODA's OMerge of the R_j) therefore runs outside an enclave; [2] reports it separately (`driver`).
+* **Executors.** Every SparkContext (repetition) starts W new executor JVMs. Before Step 0, outside the timer, a barrier stage checks that there are W distinct executors in the expected mode, with the driver's algorithm properties. The same stage starts their memory probes and runs the JIT warm-up of the current method on each of them. The executors get `OSORT_IMPL`, `BITONIC_BLOCK_KB`, `OCOMPACT_ALGO`, `DEBUG_TASK_STEPS` and `MEMORY_MONITOR` through `spark.executor.extraJavaOptions`, with the JVM flags of the local-mode JVM and `-XX:ActiveProcessorCount=2` (as Timing_Side_Channels).
+* **Code.** `src/main/scala/SortAlignVsSODASparkClusters` is the harness's files verbatim (package line changed), plus `ClusterSetup.scala`, plus five lines that end in `// [CLUSTER]`: four calls of `ClusterSetup` in `SortAlignVsSODAJobs.scala` (point the SparkConf at the Master; prepare the executors; remember / restore SparkSubmit's class loader) and the CSV name in `IO/SaveResult.scala`. The scripts check this before they build. Spark is `provided`, so every executor of every repetition fetches a small jar (this package and the Scala library).
+* **Memory.** `DRIVER_MEM`; per executor `EXECUTOR_MEM` (heap) and `EXECUTOR_DIRECT_MEM`; in sgx `CLUSTER_ENCLAVE_SIZE`, a power of two above heap + direct + about 1.25 GB (metaspace, code cache, compressed classes) + Gramine.
+* **Batch.** As `run_SortAlign_vs_SODA_Spark.sh`: one driver JVM per (HIST_END, series), `SKIP_DONE`, retries. After a crash the cluster is restarted, and the executors' stdout / stderr of the crashed JVM are kept in `result_plot/Spark_Clusters_crash_executor_logs/`.
+* **Output.** `result_plot/result_spark_clusters.csv` (the columns of `result_spark.csv`), `Spark_Clusters_log.txt`, `Spark_Clusters_crashes.txt`.
+* **Setup.** `Clusters_Setup/` is copied from `Timing_Side_Channels/Clusters_Setup` (each file lists its changes): any number of Workers, its own runtime directory and ports (Master 17177, UI 18180; Workers 17190+i, UI 18180+i), so a Timing cluster on the same machine is not touched. `SPARK_HOME` (default `/opt/spark`) must be Spark 3.2.2; the cluster also needs `curl`, `openssl` and `python3`.
 
 ## Computation only (no Spark)
 `run_SortAlign_vs_SODA_ComputeOnly.sh` (server, SGX) and `TEST_SortAlign_vs_SODA_ComputeOnly.sh` (local) build and run `SortAlignVsSODAComputeOnly.jar` (`src/main/scala/SortAlignVsSODAComputeOnly`). Its structure follows `Experiment/Microbenchmark_OHIST`:
@@ -126,7 +139,7 @@ The paper and the authors' released code (flare, branch `oblivious_soda`) differ
 | stage 1, buckets | Alg. 1 BuildBuckets: l = \|P\|/N + 20·√(\|P\|/N); OSort by (bucket, valid, key); locations; padding; ODistribute | `obliv_agg_stage1`: `padding_len = calc(n_out, n)`; `cnts[b] += 1`; fillers with the last key, buckets by the reverse loop; one sort by (is_dummy, partid, key, is_valid); no ODistribute |
 | bucket of an invalid record | Hash(key‖nonce) mod N | `hash(rng.gen()) % n_out` |
 | stage 2 order | (valid, key) | (is_dummy, key, is_valid) |
-| local filter | Alg. 2: always chunks of cnt, one OSort per chunk | `obliv_local_filter`: chunks only if 0 < len ≤ \|D\|/2, otherwise one sort of all D by validity |
+| local filter | Alg. 2: always ⌈\|D\|/cnt⌉ chunks of cnt, one OSort per chunk. When cnt > \|D\|/2 (k close to n) that is two OSorts of cnt ≈ \|D\| | `obliv_local_filter`: chunks only if 0 < len ≤ \|D\|/2, otherwise one sort of all D by validity |
 
 **Primitives** (Sec. 4.1):
 * `OSort`: see `OSORT_IMPL`.
@@ -155,7 +168,7 @@ The paper and the authors' released code (flare, branch `oblivious_soda`) differ
 ### Logged deviations
 * **D1.** The released code relies on its oblivious-memory assumption ("assume the existence of OM"). It sorts cache-sized blocks with a non-oblivious `sort_unstable_by` / `sort_by`, moves whole blocks in `SortHelper`, and uses plain `if` in `obliv_place` and in the local filter. Here every sort is an oblivious network over single elements and every conditional is a masked swap / cmov, as the paper requires (Sec. 5: "all branches are converted into cmov").
 * **D2.** Stage 2 of the paper says the received records "can be further aggregated through a single scan". Records of one key come from different senders, so the N received buckets are first combined with OMerge. Each bucket is one sorted run. OMerge is the paper's primitive for merging sorted sequences, and the released stage 2 does the same (`SortHelper::new_with`).
-* **D3.** Alg. 2 line 8 writes |D|/cnt chunks. The last chunk is padded with bottom slots to a full chunk, as the released code resizes `data` to a multiple of `len`.
+* **D3.** Alg. 2 line 8 runs ⌈|D|/cnt⌉ chunks, as the code does. When cnt does not divide |D|, line 9's slice D[i·cnt : (i+1)·cnt] of the last chunk is shorter than cnt. That chunk is padded with bottom slots to cnt, as the released code resizes `data` to a multiple of `len`. The padding is needed for correctness: lines 10-16 give the invalid records of a chunk the positions 0 … start−1 in front of its valid records, so a chunk needs last + 1 slots, and the last chunk holds positions up to cnt − 1.
 * **D4.** `Hash()` is the splitmix64 finalizer. Hash(key‖nonce) is computed as Hash(key ⊕ nonce·φ). The released code's `partitioner` and `hash()` are Rust's.
 * **D5.** A bucket overflow (probability about 2·10⁻⁵⁷ for N = 16) throws an exception. The paper says to re-run.
 * **D6.** With `OSORT_IMPL="padded"`, OSort pads to the next power of two, so that both methods use Rya's OSort. The paper's bitonic sort runs on arbitrary sizes (`OSORT_IMPL="recursive"`).
@@ -181,13 +194,14 @@ The paper and the authors' released code (flare, branch `oblivious_soda`) differ
    * **OSort.** Each method's JVM gets the OSort of its variable; both are `recursive`, so the two methods differ only in the algorithm. `recursive` is SODA's own arbitrary-size sort (SODA's sizes l·N and cnt are not powers of two). For Sort+Align, whose input (n or n/W keys) is a power of two, it is the same bitonic network as Rya's `padded` sort and was faster in every run (6-8% at n = 2^24 and 2^26, see "Sort+Align here vs Rya_Jobs"). The `OSORT_IMPL` column of every CSV row says which OSort was used.
    * After a crash, the series is started again from the file it crashed on (the JVM saves a file's Median rows when the file is done). A file that crashes `MAX_RETRIES` times is given up, and the series goes on without it.
    * With `SKIP_DONE="true"`, a run whose Median row is already in the CSV is skipped, so an interrupted batch continues where it stopped. The run is (file, method, OSORT_IMPL) for ComputeOnly and (method, OSORT_IMPL, HIST_END, file, W) for Spark. The files with no Median row run together in the series' JVM; a partly done file (from an interrupted run) runs its missing methods (W) in their own JVMs, so no Median row is written twice.
-   * `RUN_SPARK_AFTER="true"` in the ComputeOnly script starts `run_SortAlign_vs_SODA_Spark.sh` when it is done.
+   * `RUN_SPARK_CLUSTERS_AFTER="true"` in the ComputeOnly script starts `run_SortAlign_vs_SODA_Spark_Clusters.sh` when it is done. `run_SortAlign_vs_SODA_Spark.sh` (local mode) is started by hand.
+   * `run_SortAlign_vs_SODA_Spark_Clusters.sh` runs the Spark batch (same series, `NUM_WORKERS`, `HIST_ENDS`, OSort) on the single-node cluster and writes `result_plot/result_spark_clusters.csv` ("Spark Clusters").
    * Each script `cd`s to its own directory, rebuilds its own jar and signs the enclave for that jar.
 5. **Local runs**: the `TEST_*` scripts are the local (WSL, native) versions, at n = 2^20 … 2^24, with the same method settings (`HIST_ENDS` for Spark, the OSort of each method). One JVM (per HIST_END for Spark) runs every file of `INPUT_FILES` and every method. They have no retry and no `SKIP_DONE`, and stop at the first crash.
 
 ```bash
 sudo chmod 666 /dev/sgx_enclave
-chmod +x run_SortAlign_vs_SODA_ComputeOnly.sh run_SortAlign_vs_SODA_Spark.sh
+chmod +x run_SortAlign_vs_SODA_ComputeOnly.sh run_SortAlign_vs_SODA_Spark.sh run_SortAlign_vs_SODA_Spark_Clusters.sh
 nohup ./run_SortAlign_vs_SODA_ComputeOnly.sh > batch_out.txt 2>&1 &
 ```
 

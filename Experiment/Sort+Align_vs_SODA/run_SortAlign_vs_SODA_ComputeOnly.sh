@@ -20,7 +20,8 @@
 #   is skipped (SKIP_DONE), so the script can be started again after an interruption; a partly done file
 #   runs its missing methods in their own JVMs. After a crash, the series goes on from the file it crashed
 #   on; a file that crashes MAX_RETRIES times is given up and the series goes on without it.
-# RUN_SPARK_AFTER="true": run_SortAlign_vs_SODA_Spark.sh (the Spark version) starts when this batch is done.
+# RUN_SPARK_CLUSTERS_AFTER="true": run_SortAlign_vs_SODA_Spark_Clusters.sh (the Spark version on the single-node
+# cluster) starts when this batch is done.
 # ==============================================================================
 
 # Run from this script's directory, wherever it is started from (the Makefile and the manifest use $PWD).
@@ -36,9 +37,10 @@ EXEC_MODE="sgx"
 export RE_BUILD="true"
 # --------------------------------------------------------
 
-# ----------------- [Then the Spark version] -----------------
-# "true": when this script is done, run run_SortAlign_vs_SODA_Spark.sh (the Spark version, its own settings).
-export RUN_SPARK_AFTER="true"
+# ------------- [Then the Spark Clusters version] -------------
+# "true": when this script is done, run run_SortAlign_vs_SODA_Spark_Clusters.sh (the Spark version on the
+# single-node cluster, its own settings).
+export RUN_SPARK_CLUSTERS_AFTER="true"
 # --------------------------------------------------------
 
 # ------------------ [Configure Input] -------------------
@@ -444,11 +446,11 @@ echo -e "\n>>> COMPUTATION-ONLY BATCH FINISHED at $(date '+%Y-%m-%d %H:%M:%S'). 
 if [ -f "$CRASH_LOG" ]; then echo ">>> Crashes were logged in $CRASH_LOG:"; cat "$CRASH_LOG"; fi
 
 # ===================================================================
-# Then the Spark version
+# Then the Spark Clusters version
 # ===================================================================
-if [ "$RUN_SPARK_AFTER" == "true" ]; then
+if [ "$RUN_SPARK_CLUSTERS_AFTER" == "true" ]; then
     echo -e "\n===================================================================="
-    echo ">>> RUN_SPARK_AFTER=true: starting run_SortAlign_vs_SODA_Spark.sh (the Spark version) ..."
+    echo ">>> RUN_SPARK_CLUSTERS_AFTER=true: starting run_SortAlign_vs_SODA_Spark_Clusters.sh (the Spark version on the single-node cluster) ..."
     echo -e "====================================================================\n"
-    bash ./run_SortAlign_vs_SODA_Spark.sh
+    bash ./run_SortAlign_vs_SODA_Spark_Clusters.sh
 fi
