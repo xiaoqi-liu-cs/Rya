@@ -1,0 +1,70 @@
+# Copied unchanged from Experiment/Timing_Side_Channels/Clusters_Setup/executor.manifest.template
+# (build_executor_manifest.sh fills it in for every Worker).
+# One executor JVM per SGX enclave. Each Worker has a separate fs.start_dir,
+# so concurrent Spark jar fetches cannot collide. Master, Worker daemons and
+# driver run natively.
+loader.entrypoint.uri = "file:{{ gramine.libos }}"
+libos.entrypoint = "{{ java_home }}/bin/java"
+fs.start_dir = "{{ worker_dir }}"
+loader.log_level = "{{ log_level }}"
+loader.insecure__use_host_env = true
+loader.insecure__use_cmdline_argv = true
+loader.insecure__disable_aslr = true
+loader.env.LD_LIBRARY_PATH = "/lib:{{ arch_libdir }}:/usr{{ arch_libdir }}"
+loader.env.SPARK_LOCAL_IP = "127.0.0.1"
+loader.env.SPARK_HOME = "{{ spark_home }}"
+loader.env.SPARK_CONF_DIR = "{{ conf_dir }}"
+loader.env.JAVA_HOME = "{{ java_home }}"
+sys.enable_extra_runtime_domain_names_conf = true
+sys.ioctl_structs.ifconf = [
+  { name = "len", size = 4, direction = "inout" },
+  { name = "padding", size = 4, direction = "in" },
+  { name = "buf", ptr = [{ size = "len", direction = "inout" }] }
+]
+sys.allowed_ioctls = [
+  { request_code = 0x8912, struct = "ifconf" },
+  { request_code = 0x8927 }
+]
+sys.disallow_subprocesses = true
+sgx.enclave_size = "{{ enclave_size }}"
+sgx.max_threads = {{ max_threads }}
+sgx.use_exinfo = true
+fs.mounts = [
+  { path = "/lib", uri = "file:{{ gramine.runtimedir }}" },
+  { path = "{{ java_home }}", uri = "file:{{ java_home }}" },
+  { path = "{{ arch_libdir }}", uri = "file:{{ arch_libdir }}" },
+  { path = "/usr{{ arch_libdir }}", uri = "file:/usr{{ arch_libdir }}" },
+  { path = "{{ spark_home }}", uri = "file:{{ spark_home }}" },
+  { path = "{{ repo_root }}", uri = "file:{{ repo_root }}" },
+{% if input_outside_repo == "true" %}
+  { path = "{{ input_dir }}", uri = "file:{{ input_dir }}" },
+{% endif %}
+  { path = "/tmp", uri = "file:/tmp" },
+  { path = "/etc/passwd", uri = "file:/etc/passwd" },
+  { path = "/etc/group", uri = "file:/etc/group" },
+  { path = "/etc/nsswitch.conf", uri = "file:/etc/nsswitch.conf" },
+  { path = "/etc/hosts", uri = "file:/etc/hosts" },
+  { path = "/etc/resolv.conf", uri = "file:/etc/resolv.conf" }
+]
+sgx.trusted_files = [
+  "file:{{ gramine.libos }}",
+  "file:{{ gramine.runtimedir }}/",
+  "file:{{ arch_libdir }}/",
+  "file:/usr{{ arch_libdir }}/",
+  "file:{{ java_home }}/",
+  "file:{{ spark_home }}/jars/",
+  "file:{{ app_jar }}"
+]
+# This is a timing diagnostic: inputs and runtime-created Spark files are passed
+# through. Do not use this manifest as a production integrity policy.
+sgx.allowed_files = [
+  "file:/etc/passwd",
+  "file:/etc/group",
+  "file:/etc/nsswitch.conf",
+  "file:/etc/hosts",
+  "file:/etc/resolv.conf",
+  "file:{{ spark_home }}/conf/",
+  "file:{{ repo_root }}/",
+  "file:{{ input_dir }}/",
+  "file:/tmp/"
+]

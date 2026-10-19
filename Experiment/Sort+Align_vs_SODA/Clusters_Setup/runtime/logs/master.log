@@ -1,0 +1,88 @@
+Using Spark's default log4j profile: org/apache/spark/log4j-defaults.properties
+26/10/19 03:44:07 INFO Master: Started daemon with process name: 1017@LAPTOP-Xiaoqi
+26/10/19 03:44:07 INFO SignalUtils: Registering signal handler for TERM
+26/10/19 03:44:07 INFO SignalUtils: Registering signal handler for HUP
+26/10/19 03:44:07 INFO SignalUtils: Registering signal handler for INT
+26/10/19 03:44:07 WARN NativeCodeLoader: Unable to load native-hadoop library for your platform... using builtin-java classes where applicable
+26/10/19 03:44:07 INFO SecurityManager: Changing view acls to: xiaoqi
+26/10/19 03:44:07 INFO SecurityManager: Changing modify acls to: xiaoqi
+26/10/19 03:44:07 INFO SecurityManager: Changing view acls groups to: 
+26/10/19 03:44:07 INFO SecurityManager: Changing modify acls groups to: 
+26/10/19 03:44:07 INFO SecurityManager: SecurityManager: authentication enabled; ui acls disabled; users  with view permissions: Set(xiaoqi); groups with view permissions: Set(); users  with modify permissions: Set(xiaoqi); groups with modify permissions: Set()
+26/10/19 03:44:08 INFO Utils: Successfully started service 'sparkMaster' on port 17177.
+26/10/19 03:44:08 INFO Master: Starting Spark master at spark://127.0.0.1:17177
+26/10/19 03:44:08 INFO Master: Running Spark version 3.2.2
+26/10/19 03:44:08 INFO Utils: Successfully started service 'MasterUI' on port 18180.
+26/10/19 03:44:08 INFO MasterWebUI: Bound MasterWebUI to 127.0.0.1, and started at http://localhost:18180
+26/10/19 03:44:09 INFO Master: I have been elected leader! New state: ALIVE
+26/10/19 03:44:12 INFO Master: Registering worker 127.0.0.1:17192 with 1 cores, 3.0 GiB RAM
+26/10/19 03:44:12 INFO Master: Registering worker 127.0.0.1:17191 with 1 cores, 3.0 GiB RAM
+26/10/19 03:44:16 INFO Master: Registering app SortAlignVsSODA--Workers-2
+26/10/19 03:44:16 INFO Master: Registered app SortAlignVsSODA--Workers-2 with ID app-20261019034416-0000
+26/10/19 03:44:16 INFO Master: Launching executor app-20261019034416-0000/0 on worker worker-20261019034411-127.0.0.1-17191
+26/10/19 03:44:16 INFO Master: Launching executor app-20261019034416-0000/1 on worker worker-20261019034411-127.0.0.1-17192
+26/10/19 03:44:33 INFO Master: Received unregister request from application app-20261019034416-0000
+26/10/19 03:44:33 INFO Master: Removing app app-20261019034416-0000
+26/10/19 03:44:33 INFO Master: 127.0.0.1:33416 got disassociated, removing it.
+26/10/19 03:44:33 INFO Master: 127.0.0.1:39605 got disassociated, removing it.
+26/10/19 03:44:33 WARN Master: Got status update for unknown executor app-20261019034416-0000/1
+26/10/19 03:44:33 WARN Master: Got status update for unknown executor app-20261019034416-0000/0
+26/10/19 03:44:35 INFO Master: Registering app SortAlignVsSODA--Workers-2
+26/10/19 03:44:35 INFO Master: Registered app SortAlignVsSODA--Workers-2 with ID app-20261019034435-0001
+26/10/19 03:44:35 INFO Master: Launching executor app-20261019034435-0001/0 on worker worker-20261019034411-127.0.0.1-17191
+26/10/19 03:44:35 INFO Master: Launching executor app-20261019034435-0001/1 on worker worker-20261019034411-127.0.0.1-17192
+26/10/19 03:44:51 INFO Master: Received unregister request from application app-20261019034435-0001
+26/10/19 03:44:51 INFO Master: Removing app app-20261019034435-0001
+26/10/19 03:44:51 INFO Master: 127.0.0.1:59330 got disassociated, removing it.
+26/10/19 03:44:51 INFO Master: 127.0.0.1:38503 got disassociated, removing it.
+26/10/19 03:44:51 WARN Master: Got status update for unknown executor app-20261019034435-0001/1
+26/10/19 03:44:51 WARN Master: Got status update for unknown executor app-20261019034435-0001/0
+26/10/19 03:44:54 INFO Master: Registering app SortAlignVsSODA--Workers-2
+26/10/19 03:44:54 INFO Master: Registered app SortAlignVsSODA--Workers-2 with ID app-20261019034454-0002
+26/10/19 03:44:54 INFO Master: Launching executor app-20261019034454-0002/0 on worker worker-20261019034411-127.0.0.1-17191
+26/10/19 03:44:54 INFO Master: Launching executor app-20261019034454-0002/1 on worker worker-20261019034411-127.0.0.1-17192
+26/10/19 03:45:10 INFO Master: Received unregister request from application app-20261019034454-0002
+26/10/19 03:45:10 INFO Master: Removing app app-20261019034454-0002
+26/10/19 03:45:10 INFO Master: 127.0.0.1:42364 got disassociated, removing it.
+26/10/19 03:45:10 INFO Master: 127.0.0.1:45249 got disassociated, removing it.
+26/10/19 03:45:10 WARN Master: Got status update for unknown executor app-20261019034454-0002/0
+26/10/19 03:45:10 WARN Master: Got status update for unknown executor app-20261019034454-0002/1
+26/10/19 03:45:17 INFO Master: Registering app SortAlignVsSODA--Workers-2
+26/10/19 03:45:17 INFO Master: Registered app SortAlignVsSODA--Workers-2 with ID app-20261019034517-0003
+26/10/19 03:45:17 INFO Master: Launching executor app-20261019034517-0003/0 on worker worker-20261019034411-127.0.0.1-17191
+26/10/19 03:45:17 INFO Master: Launching executor app-20261019034517-0003/1 on worker worker-20261019034411-127.0.0.1-17192
+26/10/19 03:45:34 INFO Master: Received unregister request from application app-20261019034517-0003
+26/10/19 03:45:34 INFO Master: Removing app app-20261019034517-0003
+26/10/19 03:45:34 INFO Master: 127.0.0.1:53944 got disassociated, removing it.
+26/10/19 03:45:34 INFO Master: 127.0.0.1:36609 got disassociated, removing it.
+26/10/19 03:45:34 WARN Master: Got status update for unknown executor app-20261019034517-0003/0
+26/10/19 03:45:34 WARN Master: Got status update for unknown executor app-20261019034517-0003/1
+26/10/19 03:45:36 INFO Master: Registering app SortAlignVsSODA--Workers-2
+26/10/19 03:45:36 INFO Master: Registered app SortAlignVsSODA--Workers-2 with ID app-20261019034536-0004
+26/10/19 03:45:36 INFO Master: Launching executor app-20261019034536-0004/0 on worker worker-20261019034411-127.0.0.1-17191
+26/10/19 03:45:36 INFO Master: Launching executor app-20261019034536-0004/1 on worker worker-20261019034411-127.0.0.1-17192
+26/10/19 03:45:52 INFO Master: Received unregister request from application app-20261019034536-0004
+26/10/19 03:45:52 INFO Master: Removing app app-20261019034536-0004
+26/10/19 03:45:52 INFO Master: 127.0.0.1:59266 got disassociated, removing it.
+26/10/19 03:45:52 INFO Master: 127.0.0.1:45363 got disassociated, removing it.
+26/10/19 03:45:52 WARN Master: Got status update for unknown executor app-20261019034536-0004/1
+26/10/19 03:45:52 WARN Master: Got status update for unknown executor app-20261019034536-0004/0
+26/10/19 03:45:54 INFO Master: Registering app SortAlignVsSODA--Workers-2
+26/10/19 03:45:54 INFO Master: Registered app SortAlignVsSODA--Workers-2 with ID app-20261019034554-0005
+26/10/19 03:45:54 INFO Master: Launching executor app-20261019034554-0005/0 on worker worker-20261019034411-127.0.0.1-17191
+26/10/19 03:45:54 INFO Master: Launching executor app-20261019034554-0005/1 on worker worker-20261019034411-127.0.0.1-17192
+26/10/19 03:46:10 INFO Master: Received unregister request from application app-20261019034554-0005
+26/10/19 03:46:10 INFO Master: Removing app app-20261019034554-0005
+26/10/19 03:46:10 INFO Master: 127.0.0.1:48996 got disassociated, removing it.
+26/10/19 03:46:10 INFO Master: 127.0.0.1:39325 got disassociated, removing it.
+26/10/19 03:46:10 WARN Master: Got status update for unknown executor app-20261019034554-0005/0
+26/10/19 03:46:10 WARN Master: Got status update for unknown executor app-20261019034554-0005/1
+26/10/19 03:46:13 INFO Master: 127.0.0.1:43450 got disassociated, removing it.
+26/10/19 03:46:13 INFO Master: 127.0.0.1:17191 got disassociated, removing it.
+26/10/19 03:46:13 INFO Master: Removing worker worker-20261019034411-127.0.0.1-17191 on 127.0.0.1:17191
+26/10/19 03:46:13 INFO Master: Telling app of lost worker: worker-20261019034411-127.0.0.1-17191
+26/10/19 03:46:13 INFO Master: 127.0.0.1:43434 got disassociated, removing it.
+26/10/19 03:46:13 INFO Master: 127.0.0.1:17192 got disassociated, removing it.
+26/10/19 03:46:13 INFO Master: Removing worker worker-20261019034411-127.0.0.1-17192 on 127.0.0.1:17192
+26/10/19 03:46:13 INFO Master: Telling app of lost worker: worker-20261019034411-127.0.0.1-17192
+26/10/19 03:46:14 ERROR Master: RECEIVED SIGNAL TERM
