@@ -38,21 +38,23 @@ export MAX_RETRIES="3"
 # --- Group 1 Configuration ---
 export INPUT_FILES1="Enron_Exploded_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES1="Word"
-export REDUCER_JOBS1=",histogram,globalsort,median,invertedindex"
+export REDUCER_JOBS1=",histogram,globalsort,globalmedian,invertedindex"
 export VALUE_COLUMN_INDEX1="1"	    # Only for REDUCER_JOB="perkeymedian", Enron: 1 -> Message-ID
 export VALUE_STRING1="true"         # Only for REDUCER_JOB="perkeymedian", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
 export VALUE_STRING_WIDTH1="14"     # Only for REDUCER_JOB="perkeymedian", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"+VALUE_STRING="true"
 export OHIST_METHOD1="Sort+Align"	# For k > 2^14, Enron-k = 521,885
+export NUM_UNIQUE_KEYS1="=n"		# k for OHIST / Sort+Align; see NUM_UNIQUE_KEYS below
 export NUM_WORKERS1="8,16,32"
 
 # --- Group 2 Configuration ---
 export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES2="pulocationid"
-export REDUCER_JOBS2=",histogram,globalsort,median,invertedindex"
+export REDUCER_JOBS2=",histogram,globalsort,perkeymedian,invertedindex"
 export VALUE_COLUMN_INDEX2="16"	    # Only for REDUCER_JOB="perkeymedian", NY Taxi: 16 -> total_amount
 export VALUE_STRING2="false"        # [Fallback to prevent NullPointer/Parse errors]
 export VALUE_STRING_WIDTH2="0"		# [Fallback to prevent NullPointer/Parse errors]
 export OHIST_METHOD2="OHIST"		# For k <= 2^14, NY Taxi-k = 264
+export NUM_UNIQUE_KEYS2="auto"		# k for OHIST / Sort+Align; see NUM_UNIQUE_KEYS below
 export NUM_WORKERS2="8,16,32"
 
 # --- Group 3 Configuration ---
@@ -63,6 +65,7 @@ export VALUE_COLUMN_INDEX3="1"      # [Fallback to prevent NullPointer/Parse err
 export VALUE_STRING3="false"        # [Fallback to prevent NullPointer/Parse errors]
 export VALUE_STRING_WIDTH3="0"		# [Fallback to prevent NullPointer/Parse errors]
 export OHIST_METHOD3="Sort+Align"	# For k <= 2^14, Pokec-k = 1,432,693
+export NUM_UNIQUE_KEYS3="=n"		# k for OHIST / Sort+Align; see NUM_UNIQUE_KEYS below
 export NUM_WORKERS3="8,16,32"
 # ----------------------------------------------------------------------
 
@@ -90,6 +93,14 @@ export BITONIC_BLOCK_KB="256"
 # --------------------------------------------------------
 
 # ------------------- [Configure Rya] --------------------
+# NUM_UNIQUE_KEYS is selected per group above (NUM_UNIQUE_KEYS<g>): the public bound k on the number of
+# distinct keys; OHIST and Sort+Align build a histogram of length k.
+#   "auto"   scan the input once and use its exact number of distinct keys (the previous behaviour)
+#   "=n"     k = n, the number of input records; no scan, valid for every input
+#   "=n/8"   k = ceil(n/8), any divisor works; no scan
+#   "16384"  k = this number; no scan
+# Keys lie in [0, k), so a declared k must be at least the number of distinct keys, otherwise the histogram is wrong.
+# One value applies to every input file of the group; a comma-separated list gives one value per file.
 export BATCH_SIZE="numUniqueKeys"  # Batch Size for OHIST
 export ALPHA="2"                   # Dummy factor for OALLOC
 # --------------------------------------------------------
@@ -195,6 +206,8 @@ for g in $GROUP_IDS; do
     # Export specific properties globally so `run_rya` and cmds_Rya_Jobs_Clusters.sh capture them.
 	var_ohist="OHIST_METHOD$g"
     export OHIST_METHOD="${!var_ohist}"
+    var_nuk="NUM_UNIQUE_KEYS$g"
+    export NUM_UNIQUE_KEYS="${!var_nuk}"
 	var_validx="VALUE_COLUMN_INDEX$g"
     export VALUE_COLUMN_INDEX="${!var_validx}"
     var_vstr="VALUE_STRING$g"
@@ -206,7 +219,7 @@ for g in $GROUP_IDS; do
     echo ">>> Starting Complete Group Run $g"
     echo ">>> Passing Complete Files: $CURRENT_GROUP_FILES"
     echo ">>> Passing Complete Jobs: ${CURRENT_GROUP_JOBS:-"Shuffle-Only"}"
-    echo ">>> Current OHIST_METHOD: $OHIST_METHOD | VALUE_COLUMN_INDEX:$VALUE_COLUMN_INDEX"
+    echo ">>> Current OHIST_METHOD: $OHIST_METHOD | NUM_UNIQUE_KEYS: $NUM_UNIQUE_KEYS | VALUE_COLUMN_INDEX:$VALUE_COLUMN_INDEX"
 	echo ">>> Workers: $CURRENT_GROUP_WORKERS"
     echo "===================================================================="
         

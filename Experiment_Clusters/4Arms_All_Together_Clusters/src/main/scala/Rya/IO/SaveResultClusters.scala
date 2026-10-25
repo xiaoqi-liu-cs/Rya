@@ -23,17 +23,19 @@ object SaveResultClusters {
     val needsHeader = !csvFile.exists()
     val fwCsv = new java.io.FileWriter(csvFile, true)
 
+    // Set by RyaJobs for the current input file: the k OHIST / Sort+Align built the histogram with.
+    val numUniqueKeys = sys.props.getOrElse("CURRENT_NUM_UNIQUE_KEYS", "")
     val all = phases :+ reducer
     if (needsHeader) {
       val phaseCols = all.map(p => s"${p.name}_IN(s),${p.name}_CPU(s),${p.name}_OUT(s),${p.name}_TOTAL(s)").mkString(",")
-      fwCsv.write("Baseline,OSORT_ALGO,InputFile,ReducerJob,NumWorkers,Alpha,Repetition," + phaseCols +
+      fwCsv.write("Baseline,OSORT_ALGO,OHIST_METHOD,NUM_UNIQUE_KEYS,InputFile,ReducerJob,NumWorkers,Alpha,Repetition," + phaseCols +
                   ",PROTOCOL_CPU(s),ALL_PHASE_CPU(s),TOTAL_TIME(s),JVM_GC_TIME(s),SHUFFLE_READ_WAIT(s),SHUFFLE_WRITE_DISK(s),SHUFFLE_READ(MB),SHUFFLE_WRITE(MB),MEM_SPILL(MB),DISK_SPILL(MB),SERIALIZATION(s)\n")
     }
 
     val phaseVals = all.map(p => s"${p.in},${p.cpu},${p.out},${p.total}").mkString(",")
     val protocolCpu = phases.map(_.cpu).sum
     val allCpu = protocolCpu + reducer.cpu
-    fwCsv.write(s"Rya,${config.osortAlgo},$currentFileName,${config.jobType},${config.numWeavers},${config.alpha},$repStr," +
+    fwCsv.write(s"Rya,${config.osortAlgo},${config.ohistMethod},$numUniqueKeys,$currentFileName,${config.jobType},${config.numWeavers},${config.alpha},$repStr," +
                 s"$phaseVals,$protocolCpu,$allCpu,$totalWallClock,$jvmGCTime,$fetchWaitTime,$writeTime,$shuffleReadMB,$shuffleWriteMB,$memSpillMB,$diskSpillMB,$serTimeSec\n")
     fwCsv.close()
   }

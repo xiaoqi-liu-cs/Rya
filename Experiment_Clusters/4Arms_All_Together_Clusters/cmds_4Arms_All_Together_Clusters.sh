@@ -293,6 +293,7 @@ run_4arms() {
         -DEXPERIMENTS="$5"
         -DNUM_WORKERS="$4"
         -DBATCH_SIZE="$BATCH_SIZE"
+        -DNUM_UNIQUE_KEYS="$NUM_UNIQUE_KEYS"
         -DALPHA="$ALPHA"
         -DBETA="$BETA"
         -DDELTA="$DELTA"

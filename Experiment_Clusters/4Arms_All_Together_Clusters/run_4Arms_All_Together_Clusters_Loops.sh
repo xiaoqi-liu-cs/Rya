@@ -41,6 +41,7 @@ export INPUT_FILES1="Enron_Exploded_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES1="Word"
 export REDUCER_JOBS1=",histogram,globalsort,globalmedian"
 export OHIST_METHOD1="Sort+Align"            # For k > 2^14, Enron-k = 521,885
+export NUM_UNIQUE_KEYS1="=n"               # k for OHIST / Sort+Align; see NUM_UNIQUE_KEYS below
 export VALUE_COLUMN_INDEX1="1"               # [Fallback to prevent NullPointer/Parse errors]
 export NUM_WORKERS1="8,16,32"
 export EXPERIMENTS1="Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark"
@@ -51,6 +52,7 @@ export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES2="pulocationid"
 export REDUCER_JOBS2=",histogram,globalsort"
 export OHIST_METHOD2="OHIST"                 # For k <= 2^14, NY Taxi-k = 264
+export NUM_UNIQUE_KEYS2="auto"               # k for OHIST / Sort+Align; see NUM_UNIQUE_KEYS below
 export VALUE_COLUMN_INDEX2="1"               # [Fallback to prevent NullPointer/Parse errors]
 export NUM_WORKERS2="8,16,32"
 export EXPERIMENTS2="Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark"
@@ -61,6 +63,7 @@ export INPUT_FILES3="pokec-relations_Rya_Input.csv"
 export KEY_COLUMN_NAMES3="source_node"
 export REDUCER_JOBS3="pagerank"
 export OHIST_METHOD3="Sort+Align"            # For k <= 2^14, Pokec-k = 1,432,693
+export NUM_UNIQUE_KEYS3="=n"               # k for OHIST / Sort+Align; see NUM_UNIQUE_KEYS below
 export VALUE_COLUMN_INDEX3="1"               # [Fallback to prevent NullPointer/Parse errors]
 export NUM_WORKERS3="8,16,32"
 export EXPERIMENTS3="Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark"
@@ -71,6 +74,7 @@ export INPUT_FILES4="Enron_Exploded_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES4="Word"
 export REDUCER_JOBS4="invertedindex"
 export OHIST_METHOD4="Sort+Align"            # For k > 2^14, Enron-k = 521,885
+export NUM_UNIQUE_KEYS4="=n"               # k for OHIST / Sort+Align; see NUM_UNIQUE_KEYS below
 export VALUE_COLUMN_INDEX4="1"               # [Fallback to prevent NullPointer/Parse errors]
 export NUM_WORKERS4="8,16,32"
 export EXPERIMENTS4="Weave,Rya,NativeSpark"
@@ -81,6 +85,7 @@ export INPUT_FILES5="yellow_tripdata_20152026_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES5="pulocationid"
 export REDUCER_JOBS5="invertedindex,perkeymedian"
 export OHIST_METHOD5="OHIST"                 # For k <= 2^14, NY Taxi-k = 264
+export NUM_UNIQUE_KEYS5="auto"               # k for OHIST / Sort+Align; see NUM_UNIQUE_KEYS below
 export VALUE_COLUMN_INDEX5="16"              # Only for REDUCER_JOB="perkeymedian", NY Taxi: 16 -> total_amount
 export NUM_WORKERS5="8,16,32"
 export EXPERIMENTS5="Weave,Rya,NativeSpark"
@@ -99,6 +104,14 @@ export OSHUFFLE_ALGO="orshuffle"
 #   "OHIST"      two sorts per batch plus a butterfly; cost grows with k.
 #   "Sort+Align" one whole-partition sort followed by OALIGN; independent of k.
 # The original Rya launcher recommends OHIST for k <= 2^14.
+# NUM_UNIQUE_KEYS is selected per group above (NUM_UNIQUE_KEYS<g>): the public bound k on the number of
+# distinct keys; OHIST and Sort+Align build a histogram of length k.
+#   "auto"   scan the input once and use its exact number of distinct keys (the previous behaviour)
+#   "=n"     k = n, the number of input records; no scan, valid for every input
+#   "=n/8"   k = ceil(n/8), any divisor works; no scan
+#   "16384"  k = this number; no scan
+# Keys lie in [0, k), so a declared k must be at least the number of distinct keys, otherwise the histogram is wrong.
+# One value applies to every input file of the group; a comma-separated list gives one value per file.
 # Cache-blocking budget for ONE bitonic block, in KB (0 disables).
 # The three bitonic sorts carry different payload sizes and strides:
 #   BitonicSort 4 B/element; KeyCounterPair 8 B; Record about 12 B.
@@ -235,10 +248,10 @@ validate_groups || exit 2
 # Inspect all five group settings without contacting the cluster or changing files.
 if [[ "${1:-}" == "--print-plan" ]]; then
     for g in $GROUP_IDS; do
-        printf 'Group %s | %s | key=%s | jobs=%s | workers=%s | arms=%s | OHIST=%s | valueColumn=%s\n' \
+        printf 'Group %s | %s | key=%s | jobs=%s | workers=%s | arms=%s | OHIST=%s | k=%s | valueColumn=%s\n' \
             "$g" "$(group_value INPUT_FILES "$g")" "$(group_value KEY_COLUMN_NAMES "$g")" \
             "$(group_value REDUCER_JOBS "$g")" "$(group_value NUM_WORKERS "$g")" \
-            "$(group_value EXPERIMENTS "$g")" "$(group_value OHIST_METHOD "$g")" \
+            "$(group_value EXPERIMENTS "$g")" "$(group_value OHIST_METHOD "$g")" "$(group_value NUM_UNIQUE_KEYS "$g")" \
             "$(group_value VALUE_COLUMN_INDEX "$g")"
     done
     exit 0
@@ -337,13 +350,15 @@ for g in $GROUP_IDS; do
     var_ohist="OHIST_METHOD$g"
     var_validx="VALUE_COLUMN_INDEX$g"
     export OHIST_METHOD="${!var_ohist}"
+    var_nuk="NUM_UNIQUE_KEYS$g"
+    export NUM_UNIQUE_KEYS="${!var_nuk}"
     export VALUE_COLUMN_INDEX="${!var_validx}"
 
     echo -e "\n===================================================================="
     echo ">>> Starting Complete Group Run $g"
     echo ">>> Passing Complete Files: $files"
     echo ">>> Passing Complete Jobs: ${jobs:-"Shuffle-Only"}"
-    echo ">>> Current OHIST_METHOD: $OHIST_METHOD | VALUE_COLUMN_INDEX: $VALUE_COLUMN_INDEX"
+    echo ">>> Current OHIST_METHOD: $OHIST_METHOD | NUM_UNIQUE_KEYS: $NUM_UNIQUE_KEYS | VALUE_COLUMN_INDEX: $VALUE_COLUMN_INDEX"
     echo ">>> Workers: $workers | Arms: $arms"
     echo "===================================================================="
 

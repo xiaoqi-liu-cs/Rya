@@ -369,6 +369,8 @@ object RyaJobs {
     val inputFilesStr = sys.props.getOrElse("INPUT_FILES", "Weaver_0.csv")
     // Map each file name to its absolute path immediately
     val inputFilesList = inputFilesStr.split(",").map(f => new java.io.File(inputDir, f.trim).getAbsolutePath)
+    // Parse NUM_UNIQUE_KEYS once here, so that a typo stops the run before the first experiment.
+    NumUniqueKeys.validate(inputFilesList.length)
 
     // Parse comma-separated strings for KEY_COLUMN_NAMES
     val keyColumnsStr = sys.props.getOrElse("KEY_COLUMN_NAMES", "id")
@@ -487,7 +489,15 @@ object RyaJobs {
             // Get number of total records
             val nGlobalTotal = recordsRDD.count().toInt
             // Rya requires numUniqueKeys for OHIST allocation
-            val numUniqueKeys = recordsRDD.map(_._1).distinct().count().toInt
+            // "auto" (default) runs the same distinct-key scan as before; a declared k ("=n", "=n/<d>"
+            // or an integer) is used directly and the scan is skipped. See NumUniqueKeys.scala.
+            val (numUniqueKeys, numUniqueKeysNote) = NumUniqueKeys.resolve(fileIdx, inputFilesList.length, nGlobalTotal,
+              recordsRDD.map(_._1).distinct().count().toInt)
+            val numUniqueKeysDeclared = NumUniqueKeys.isDeclared(fileIdx, inputFilesList.length)
+            println(Console.YELLOW + s"[Config] NUM_UNIQUE_KEYS      : k = $numUniqueKeys   ($numUniqueKeysNote; n = $nGlobalTotal)" + Console.RESET)
+            // SaveResult writes k into the NUM_UNIQUE_KEYS column, also for the Median row, whose config
+            // is a dummy; the property is set like CURRENT_INPUT_FILE and CURRENT_JOB above.
+            sys.props.put("CURRENT_NUM_UNIQUE_KEYS", numUniqueKeys.toString)
 
             // Load base Rya Config (will be dynamically reloaded for each InputFile, numWorkers and ReducerJob)
             val config = RyaConfig.load(nGlobalTotal, numUniqueKeys, isPrint = true)
@@ -640,6 +650,10 @@ object RyaJobs {
             // Using Thread.sleep(2000) guarantees the asynchronous SparkListener threads have enough time to flush the final GC and Shuffle metrics
             Thread.sleep(2000)
 
+            // A declared k is not checked against the data before the run, so check after the timed
+            // region that the histogram still counts all n records (a k below the key domain does not).
+            if (numUniqueKeysDeclared) NumUniqueKeys.checkHistogramSum(globalHistogram, nGlobalTotal)
+
 
             // ===============================================================================================
             // Step 3: CheckCorrectness & SaveResult
@@ -650,7 +664,13 @@ object RyaJobs {
               // Check Correctness for RYA
               println(s"\n[Check Correctness 1] Checking Rya OHIST Result ...")
               val startCheckCorrectnessSec0 = System.nanoTime()
-              RyaCheckCorrectness.checkOHISTGlobal(inKeys, globalHistogram, globalKeys)
+              // checkOHISTGlobal pairs histogram slot i with the i-th distinct key, so it needs
+              // k == number of distinct keys. A declared k can be larger (absent keys have count 0)
+              // or, by mistake, smaller; both are checked key by key instead.
+              if (globalHistogram.length == globalKeys.length)
+                RyaCheckCorrectness.checkOHISTGlobal(inKeys, globalHistogram, globalKeys)
+              else
+                NumUniqueKeys.checkGlobalHistogram(inKeys, globalHistogram)
               // Free Memory
               globalKeys = null
               println(f"      Finish in ${(System.nanoTime() - startCheckCorrectnessSec0)/1e9}%.4f s.")

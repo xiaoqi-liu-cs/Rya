@@ -49,6 +49,14 @@ export OSHUFFLE_ALGO="orshuffle"
 #   "Sort+Align"  One O(n log^2 n) sort over the whole partition, then OALIGN. Cost is INDEPENDENT of k.
 # RECOMMENDATION: use "OHIST" when k <= 2^14, "Sort+Align" after that.
 export OHIST_METHOD="OHIST"
+# NUM_UNIQUE_KEYS - the public bound k on the number of distinct keys; OHIST and Sort+Align build a histogram of length k.
+#   "auto"   scan the input once and use its exact number of distinct keys (the previous behaviour)
+#   "=n"     k = n, the number of input records; no scan, valid for every input
+#   "=n/8"   k = ceil(n/8), any divisor works; no scan
+#   "16384"  k = this number; no scan
+# Keys lie in [0, k), so a declared k must be at least the number of distinct keys, otherwise the histogram is wrong.
+# One value applies to every input file; a comma-separated list gives one value per file of INPUT_FILES.
+export NUM_UNIQUE_KEYS="auto"
 
 # Cache-blocking budget for ONE bitonic block, in KB (0 disables).
 # Using a stride to reduece cache pressure for all bitonic sorts.
@@ -254,6 +262,7 @@ echo "# ------------------- [Rya Configure] ---------------------"
 echo "Number of Workers (Weavers, Reducers, Spark Cores): $NUM_WORKERS"
 echo "Reducer Jobs: ${REDUCER_JOBS:-"Skip Reducer Jobs (Only Rya MapReduce Shuffle)"}"
 echo "alpha: $ALPHA"
+echo "numUniqueKeys (k): $NUM_UNIQUE_KEYS"
 echo -e "====================================================================\n"
 
 # Run the RyaJobs.jar by "-jar $JAR_PATH".
@@ -283,6 +292,7 @@ $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -DOSHUFFLE_ALGO="$OSHUFFLE_ALGO" \
     -DNUM_WORKERS="$NUM_WORKERS" \
     -DBATCH_SIZE="$BATCH_SIZE" \
+    -DNUM_UNIQUE_KEYS="$NUM_UNIQUE_KEYS" \
     -DALPHA="$ALPHA" \
     -DSPARK_COMPRESSION="$SPARK_COMPRESSION" \
     -DSTORE_IN_CACHE="$STORE_IN_CACHE" \

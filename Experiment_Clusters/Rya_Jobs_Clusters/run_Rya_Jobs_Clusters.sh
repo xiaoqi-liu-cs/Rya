@@ -56,6 +56,15 @@ export OSHUFFLE_ALGO="orshuffle"
 # RECOMMENDATION: use "OHIST" when k <= 2^14, "Sort+Align" after that.
 export OHIST_METHOD="OHIST"
 
+# NUM_UNIQUE_KEYS - the public bound k on the number of distinct keys; OHIST and Sort+Align build a histogram of length k.
+#   "auto"   scan the input once and use its exact number of distinct keys (the previous behaviour)
+#   "=n"     k = n, the number of input records; no scan, valid for every input
+#   "=n/8"   k = ceil(n/8), any divisor works; no scan
+#   "16384"  k = this number; no scan
+# Keys lie in [0, k), so a declared k must be at least the number of distinct keys, otherwise the histogram is wrong.
+# One value applies to every input file; a comma-separated list gives one value per file of INPUT_FILES.
+export NUM_UNIQUE_KEYS="auto"
+
 # Cache-blocking budget for ONE bitonic block, in KB (0 disables).
 # Using a stride to reduece cache pressure for all bitonic sorts.
 # The budget is in BYTES, the three sorts carry different
@@ -81,7 +90,7 @@ export ALPHA="2"                   # Dummy factor for OALLOC
 #          midpoint of the globally sorted data. "median" is still accepted as the old spelling
 #          of "perkeymedian".
 # Set REDUCER_JOB="" to skip the Reducer-Side Job, only do Rya MapReduce Shuffle
-export REDUCER_JOBS=",globalsort,median,invertedindex,pagerank" # Can choose multiple REDUCER_JOB to run step by step.
+export REDUCER_JOBS=",globalsort,perkeymedian,invertedindex,pagerank" # Can choose multiple REDUCER_JOB to run step by step.
 
 # Word is automatically set to Key!
 # Specify which column do you want to consider as docID when processing invertedIndex Job.
@@ -189,6 +198,7 @@ echo "# ------------------- [Rya Configure] ---------------------"
 echo "Number of Workers (Weavers, Reducers, Executors): $NUM_WORKERS"
 echo "Reducer Jobs: ${REDUCER_JOBS:-"Skip Reducer Jobs (Only Rya MapReduce Shuffle)"}"
 echo "alpha: $ALPHA"
+echo "numUniqueKeys (k): $NUM_UNIQUE_KEYS"
 echo -e "====================================================================\n"
 
 run_rya "$INPUT_FILES" "$KEY_COLUMN_NAMES" "$REDUCER_JOBS" "$NUM_WORKERS"
