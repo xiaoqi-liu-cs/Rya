@@ -15,6 +15,11 @@ case class RyaConfig(
     batchSize: Int,        // used for OHIST
     numBatches: Int,
     alpha: Double,         // used for OALLOC
+    sampling: Boolean,     // true: sampled histogram (RyaProtocolSampling); false: OHIST / Sort+Align over k slots
+    histPadding: Boolean,  // SAMPLING only: local histograms padded to ceil(beta * n/w) entries
+    beta: Double,          // sampling rate (1 when SAMPLING=false)
+    globalSeed: Long,      // PRG seed of the sampling, GLOBAL_SEED ^ weaver, as in Weave
+    bitonicVersion: String, // "padded" or "recursive" bitonic sort (OSORT_ALGO=bitonic)
     storeInCache: Boolean,
     checkCorrectness: Boolean,
     saveResult: Boolean,
@@ -59,7 +64,22 @@ object RyaConfig {
     // Rya Parameters
     val batchSizeStr = prop("BATCH_SIZE", "numUniqueKeys")
     val alpha = prop("ALPHA", "1.5").toDouble
-    
+    // SAMPLING="true": the sampled histogram (RyaProtocolSampling), for k not public and declared k = n.
+    // SAMPLING="false" (default, the version used so far): OHIST / Sort+Align over the k slots; BETA = 1.
+    // The histogram job always takes BETA = 1: its result IS the histogram of the k slots.
+    // No DELTA: every reducer receives n_r pairs either way (SampledHistogram.sampledCapacity).
+    // The samplinghistogram job always samples (it is the histogram for an unknown k).
+    val samplingSet = prop("SAMPLING", "false").toBoolean
+    val jobForSampling = prop("CURRENT_JOB", "").toLowerCase
+    val sampling = (samplingSet && jobForSampling != "histogram") || jobForSampling == "samplinghistogram"
+    val histPaddingSet = prop("HIST_PADDING", "false").toBoolean
+    val histPadding = sampling && histPaddingSet   // the k-slot histogram already has the public length k
+    val betaSet = prop("BETA", "0.01").toDouble
+    val beta = if (sampling) betaSet else 1.0
+    require(beta > 0.0 && beta <= 1.0, s"BETA must be in (0, 1], got $beta")
+    val globalSeed = prop("GLOBAL_SEED", "42").toLong
+    val bitonicVersion = if (RecursiveBitonicSort.enabled) "recursive" else "padded"
+
     val checkCorrectness = prop("CHECK_CORRECTNESS", "true").toBoolean
     val saveResult = prop("SAVE_RESULT", "true").toBoolean
     var storeInCache = prop("STORE_IN_CACHE", "true").toBoolean
@@ -92,6 +112,9 @@ object RyaConfig {
       alpha = alpha,
       batchSize = k,
       numBatches = nBatches,
+      // SAMPLING / HIST_PADDING / BITONIC_VERSION options
+      sampling = sampling, histPadding = histPadding, beta = beta,
+      globalSeed = globalSeed, bitonicVersion = bitonicVersion,
       storeInCache = storeInCache,
       checkCorrectness = checkCorrectness,
       saveResult=saveResult,
@@ -108,13 +131,23 @@ object RyaConfig {
       println(Console.YELLOW + f"[Config] OSORT_ALGO           : $osortAlgo" + Console.RESET)
       println(f"[Config] OSHUFFLE_ALGO        : $oshuffleAlgo")
       println(f"[Config] OCOMPACT_ALGO        : $ocompactAlgo")
-      println(Console.YELLOW + f"[Config] OHIST_METHOD         : $ohistMethod" + Console.RESET)
+      println(Console.YELLOW + f"[Config] OHIST_METHOD         : $ohistMethod" +
+              (if (sampling) "   (not used: SAMPLING=true builds its local histogram by Sort-Count)" else "") + Console.RESET)
       println(Console.YELLOW + f"[Config] CURRENT_NUM_WEAVERS  : $numWeavers" + Console.RESET)
       println(Console.YELLOW + f"[Config] CURRENT_NUM_REDUCERS : $numReducers" + Console.RESET)
       println(Console.YELLOW + f"[Config] CURRENT_SPARK_CORES  : $sparkCores" + Console.RESET)
       println(f"[Config] BATCH_SIZES          : $k")
       println(f"[Config] NUM_BATCH            : $nBatches")
       println(Console.YELLOW + f"[Config] ALPHA                : $alpha" + Console.RESET)
+      println(Console.YELLOW + f"[Config] BITONIC_VERSION      : $bitonicVersion" + Console.RESET)
+      println(Console.YELLOW + f"[Config] SAMPLING             : $sampling" +
+              (if (sampling) f"   (sampled histogram: BETA = $beta, GLOBAL_SEED = $globalSeed; " +
+                             "local histogram by Sort-Count)"
+               else "   (OHIST / Sort+Align over the k slots)") + Console.RESET)
+      if (samplingSet && !sampling)
+        println(Console.YELLOW + "[Config]                        SAMPLING=true is ignored by the histogram job (BETA = 1)" + Console.RESET)
+      println(Console.YELLOW + f"[Config] HIST_PADDING         : $histPadding" +
+              (if (histPaddingSet && !sampling) "   (HIST_PADDING=true applies only with SAMPLING=true)" else "") + Console.RESET)
       println(f"[Config] SPARK_COMPRESSION    : ${sys.props.getOrElse("SPARK_COMPRESSION", "false")}   (shuffle / spill / broadcast / rdd; off because compressed length leaks the key distribution)")
       println(f"[Config] STORE_IN_CACHE       : $storeInCache")
       println(f"[Config] CHECK_CORRECT        : $checkCorrectness")

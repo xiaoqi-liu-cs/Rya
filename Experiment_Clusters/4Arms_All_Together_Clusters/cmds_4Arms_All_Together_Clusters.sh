@@ -256,6 +256,7 @@ run_4arms() {
     # property per SparkContext by appending the selected mode to these shared options.
     algo_props=(
         -DOSORT_ALGO="$OSORT_ALGO"
+        -DBITONIC_VERSION="${BITONIC_VERSION:-padded}"
         -DBITONIC_BLOCK_KB="$BITONIC_BLOCK_KB"
         -DOCOMPACT_ALGO="$OCOMPACT_ALGO"
         -DOSHUFFLE_ALGO="$OSHUFFLE_ALGO"
@@ -295,8 +296,9 @@ run_4arms() {
         -DBATCH_SIZE="$BATCH_SIZE"
         -DNUM_UNIQUE_KEYS="$NUM_UNIQUE_KEYS"
         -DALPHA="$ALPHA"
-        -DBETA="$BETA"
-        -DDELTA="$DELTA"
+        -DSAMPLING="${SAMPLING:-false}"
+        -DHIST_PADDING="${HIST_PADDING:-false}"
+        -DBETA="${BETA:-0.01}"
         -DGLOBAL_SEED="$GLOBAL_SEED"
         -DPR_ITER="$PR_ITER"
         -DSPARK_COMPRESSION="$SPARK_COMPRESSION"

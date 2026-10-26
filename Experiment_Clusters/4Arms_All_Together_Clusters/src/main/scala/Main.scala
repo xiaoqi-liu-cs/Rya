@@ -57,8 +57,14 @@ object Main {
     OpaqueIntra -> Set("median", "perkeymedian", "invertedindex"),
     OpaqueOsort -> Set("median", "perkeymedian", "invertedindex"))
 
+  // "samplinghistogram" is the histogram job of the SAMPLING option (k unknown, k = n), which only Rya
+  // and Weave implement; the other arms would otherwise run it as an unknown job (shuffle only) and
+  // record a row under that name. It is dropped from their REDUCER_JOBS the same way.
+  private val SamplingOnlyJobs: Set[String] = Set("samplinghistogram")
+  private val SamplingArms: Set[String] = Set(Rya, Weave)
+
   private val KnownJobs = Set("", "none", "histogram", "globalsort", "globalmedian", "median",
-                              "perkeymedian", "invertedindex", "pagerank")
+                              "perkeymedian", "invertedindex", "pagerank", "samplinghistogram")
 
   private def restoreProperty(key: String, value: Option[String]): Unit = value match {
     case Some(v) => sys.props.put(key, v)
@@ -148,12 +154,18 @@ object Main {
     try {
       for ((name, idx) <- resolved.zipWithIndex) {
         val unsupported = UnsupportedJobs.getOrElse(name, Set.empty[String])
-        val keep = allJobsList.filterNot(unsupported.contains)
+        val samplingOnly = if (SamplingArms.contains(name)) Set.empty[String] else SamplingOnlyJobs
+        val keep = allJobsList.filterNot(j => unsupported.contains(j) || samplingOnly.contains(j))
         val dropped = allJobsList.filter(unsupported.contains)
+        val droppedSampling = allJobsList.filter(samplingOnly.contains)
 
         if (dropped.nonEmpty) {
           println(Console.YELLOW + s"[Main] $name cannot run: ${dropped.mkString(", ")} - dropped from " +
                   "its REDUCER_JOBS (per-key non-associative reduce)." + Console.RESET)
+        }
+        if (droppedSampling.nonEmpty) {
+          println(Console.YELLOW + s"[Main] $name cannot run: ${droppedSampling.mkString(", ")} - dropped from " +
+                  "its REDUCER_JOBS (SAMPLING histogram job, Rya and Weave only)." + Console.RESET)
         }
 
         if (keep.isEmpty) {

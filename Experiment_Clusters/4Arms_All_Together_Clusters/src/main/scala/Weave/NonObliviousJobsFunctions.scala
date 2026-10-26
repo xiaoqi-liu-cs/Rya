@@ -29,7 +29,10 @@ object NonObliviousJobsFunctions {
       numUniqueKeys: Int,
       beta: Double,
       // PUBLIC FixedLengthText width; Global Median pads its per-reducer slot to it.
-      recordBytes: Int
+      recordBytes: Int,
+      // SAMPLING: the exact real pairs per reducer, reported by the weavers before the
+      // shuffle when the histogram is a sample (WeaveProtocolSampling); null otherwise. Global Median only.
+      realCounts: Array[Int] = null
   )(implicit sc: SparkContext): (RDD[_], RDD[(Int, Array[String])], Array[(Int, Array[String])]) = {
     // Every job returns (as in Rya's JobsFunctions)
     //   _1  the RDD the run triggers and times,
@@ -52,6 +55,12 @@ object NonObliviousJobsFunctions {
           (jobResultRDD, jobResultRDD, Array.empty[(Int, Array[String])])
         }
     
+      // Exact histogram for an unknown k - SAMPLING forced, every record shipped as
+      // (key, 1), and the reducers count, as the BETA < 1 histogram does.
+      case "samplinghistogram" =>
+        val jobResultRDD = runHistogram(finalReducerRDD, metrics)
+        (jobResultRDD, jobResultRDD, Array.empty[(Int, Array[String])])
+
       case "globalsort" =>
         val sorted = runGlobalSort(finalReducerRDD, metrics, numReducers)
         // Since Weave Next-Fit assigns smaller keys to smaller Reducer IDs, the collected array 
@@ -68,7 +77,8 @@ object NonObliviousJobsFunctions {
         // One result for the whole dataset, assembled on the driver, so it is reported the same way
         // the BETA = 1 histogram job is: no distributed result RDD, only the collected array.
         val collectedArr = runGlobalMedian(finalReducerRDD, metrics, numReducers, nGlobalTotal,
-                                           globalHistogram, alpha, delta, beta, numFields, recordBytes)
+                                           globalHistogram, alpha, delta, beta, numFields, recordBytes,
+                                           realCounts)
         val empty = sc.emptyRDD[(Int, Array[String])]
         (empty, empty, collectedArr)
 
@@ -491,11 +501,17 @@ object NonObliviousJobsFunctions {
       delta: Double,
       beta: Double,
       numFields: Int,
-      recordBytes: Int
+      recordBytes: Int,
+      realCounts: Array[Int]   // SAMPLING: weaver-reported exact counts, or null
   )(implicit sc: SparkContext): Array[(Int, Array[String])] = {
-    if (beta != 1.0) {
-      println(Console.YELLOW + f"      [Global Median] BETA=$beta%.4f: the histogram is a sample, so the " +
-              "per-reducer real counts - and with them the median index - are estimates. Use BETA=1." + Console.RESET)
+    // With BETA < 1 (SAMPLING=true) the replay of Next-Fit on h-hat gives only ESTIMATED per-reducer real
+    // counts, and keys outside the sample are routed by key range (WeaveProtocolSampling, D3). The weavers
+    // therefore count their own real pairs per reducer before the shuffle and report them (r fixed-width
+    // Ints each, summed on the driver), the same round as Rya's sampled OALLOC.
+    val sampled = beta != 1.0
+    if (sampled) {
+      require(realCounts != null, "Global Median with BETA < 1 needs the weavers' real counts")
+      println(f"      [Global Median] BETA=$beta%.4f: target index from the weavers' exact real counts, not from the sampled histogram.")
     }
 
     // --- 1. Global Sort ------------------------------------------------------------------------
@@ -503,9 +519,12 @@ object NonObliviousJobsFunctions {
 
     // --- 2. Target Index, on the trusted driver ------------------------------------------------
     val startDriver = System.nanoTime()
-    val nrGlobalTarget = math.ceil((1.0 + delta) * alpha * nGlobalTotal / numReducers).toInt
-    val (_, _, cGlobalLoads) =
-      WeaveProtocol.computeWeaveNextFitStrategy(globalHistogram, numReducers, nrGlobalTarget)
+    val cGlobalLoads: Array[Int] =
+      if (sampled) realCounts
+      else {
+        val nrGlobalTarget = math.ceil((1.0 + delta) * alpha * nGlobalTotal / numReducers).toInt
+        WeaveProtocol.computeWeaveNextFitStrategy(globalHistogram, numReducers, nrGlobalTarget)._3
+      }
     var totalReals = 0L
     var j = 0
     while (j < numReducers) { totalReals += cGlobalLoads(j).toLong; j += 1 }

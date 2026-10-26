@@ -147,7 +147,7 @@ object PrintResult {
     if (sampleData.isEmpty) return
     
     jobType.toLowerCase match {
-      case "histogram" =>
+      case "histogram" | "samplinghistogram" =>
         sampleData.foreach { record =>
           // Assuming Hist saves the count in the record array
           println(s"Word: ${record._2(0)} | Count: ${record._2(1)}")

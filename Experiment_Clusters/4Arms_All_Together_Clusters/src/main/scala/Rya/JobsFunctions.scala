@@ -45,6 +45,11 @@ object JobsFunctions {
         val empty = sc.emptyRDD[(Int, Array[String])]
         (empty, empty, collectedArr)
 
+      // Exact histogram without a k-slot array (SAMPLING forced, SamplingHistogramJob).
+      case "samplinghistogram" =>
+        val hist = SamplingHistogramJob.run(finalReducerRDD, metrics)
+        (hist, hist, noRecords)
+
       case "globalsort" =>
         val sorted = runGlobalSort(finalReducerRDD, metrics)
         // Since Rya Next-Fit assigns smaller keys to smaller Reducer IDs, the collected array
@@ -55,7 +60,11 @@ object JobsFunctions {
       case "median" | "perkeymedian" =>
         // Rya's OHIST is exact (there is no beta sampling), so the histogram length IS the public
         // key-universe size; -DNUM_UNIQUE_KEYS overrides it when the universe is declared.
-        val kBound = if (publicKeyBound > 0) publicKeyBound else globalHistogram.length
+        // SAMPLING: a sampled run has no k-slot histogram; its k is the resolved
+        // NUM_UNIQUE_KEYS that RyaJobs publishes as CURRENT_NUM_UNIQUE_KEYS (the histogram length otherwise).
+        val kBound = if (publicKeyBound > 0) publicKeyBound
+                     else if (globalHistogram != null) globalHistogram.length
+                     else sys.props("CURRENT_NUM_UNIQUE_KEYS").toInt
         val medians = runPerKeyMedian(finalReducerRDD, metrics, numFields, kBound)
         (medians, medians, noRecords)
 

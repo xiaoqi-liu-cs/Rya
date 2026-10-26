@@ -15,6 +15,7 @@ object JobsCheckCorrectness {
 
     jobType.toLowerCase match {
       case "histogram" => checkHistogram(finalCollectedData, inKeys)
+      case "samplinghistogram" => SampledCheckCorrectness.checkSamplingHistogram(jobResultRDD, inKeys)
       case "globalsort" => checkGlobalSort(jobResultRDD, inKeys)
       case "median" | "perkeymedian" => checkPerKeyMedian(jobResultRDD, inKeys, inRecords)
       case "globalmedian" => checkGlobalMedian(finalCollectedData, inKeys)
