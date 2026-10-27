@@ -53,6 +53,7 @@ object RyaProtocolSampling {
     val beta = config.beta
     val histPadding = config.histPadding
     val seed = config.globalSeed
+    val samplingMethod = config.samplingMethod   // "ohist_without_oalign" (default) or "sort+count" (RyaConfig checked it)
 
     // PUBLIC sizes.
     val padLocal = SampledHistogram.paddedLength(beta, nGlobalTotal, numWeavers)        // P
@@ -119,7 +120,7 @@ object RyaProtocolSampling {
     // Step 2 (3.1): Local sampled histograms, and their exchange.   [SAMPLING, new]
     // ===============================================================================================
     println(s"\n[RYA 2] Sampled histogram across ${config.numWeavers} Weavers: BETA = $beta, P = $padLocal, " +
-            s"local histogram by Sort-Count, HIST_PADDING = $histPadding")
+            s"local histogram by SAMPLING_METHOD = $samplingMethod, HIST_PADDING = $histPadding")
 
     var localRDD = recordsRDD_Shuffled.mapPartitionsWithIndex { (wIdx, iter) =>
       val startOHIST = System.nanoTime()
@@ -136,8 +137,9 @@ object RyaProtocolSampling {
         throw new IllegalStateException(s"weaver $wIdx received ${wKeys.length} keys, expected $nW")
       // 3.1: exactly s_w = ceil(beta * n_w) keys, then the local histogram of P entries.
       val sample = SampledHistogram.sampleKeys(wKeys, SampledHistogram.sampleSize(beta, nW), seed ^ wIdx)
-      // Sort-Count (OSORT + count, no ReverseOCompact); OHIST_METHOD applies only when SAMPLING=false.
-      val localHist = SampledHistogram.localHistogram(sample, padLocal)
+      // SAMPLING_METHOD: OHIST without OALIGN (default) or Sort-Count (OSORT + count); OHIST_METHOD applies only when
+      // SAMPLING=false.
+      val localHist = SampledHistogram.localHistogram(sample, padLocal, samplingMethod)
       metrics.ohistTimeAcc.add(System.nanoTime() - startOHIST)
       Iterator((wIdx, wKeys, localHist))
     }.persist(StorageLevel.MEMORY_AND_DISK_SER)
@@ -159,7 +161,7 @@ object RyaProtocolSampling {
     // ===============================================================================================
     var planRDD = localRDD.mapPartitions { it =>
       val (wIdx, wKeys, _) = it.next()
-      // 3.2: OSORT + count + OCompact over a private copy of the concatenation.
+      // 3.2: OSORT + count over a private copy of the concatenation (no OCompact, see SampledHistogram 3.2).
       val startHat = System.nanoTime()
       val hHat = SampledHistogram.globalHistogram(concatBc.value.clone())
       metrics.ohistTimeAcc.add(System.nanoTime() - startHat)

@@ -298,6 +298,8 @@ run_4arms() {
         -DALPHA="$ALPHA"
         -DSAMPLING="${SAMPLING:-false}"
         -DHIST_PADDING="${HIST_PADDING:-false}"
+        # Empty when SAMPLING="false" (not used); unset -> the default, as in RyaConfig.
+        -DSAMPLING_METHOD="${SAMPLING_METHOD-ohist_without_oalign}"
         -DBETA="${BETA:-0.01}"
         -DGLOBAL_SEED="$GLOBAL_SEED"
         -DPR_ITER="$PR_ITER"

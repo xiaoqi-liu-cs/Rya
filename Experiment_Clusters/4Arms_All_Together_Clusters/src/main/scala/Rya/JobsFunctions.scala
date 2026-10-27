@@ -45,10 +45,10 @@ object JobsFunctions {
         val empty = sc.emptyRDD[(Int, Array[String])]
         (empty, empty, collectedArr)
 
-      // Exact histogram without a k-slot array (SAMPLING forced, SamplingHistogramJob).
-      case "samplinghistogram" =>
-        val hist = SamplingHistogramJob.run(finalReducerRDD, metrics)
-        (hist, hist, noRecords)
+      // _1 the timed (key, count) pairs, one per slot; _2 their rows, built only by the untimed steps.
+      case RyaConfig.HISTOGRAM_K_N =>
+        val pairs = runHistogramKn(finalReducerRDD, metrics)
+        (pairs, histogramKnRows(pairs), noRecords)
 
       case "globalsort" =>
         val sorted = runGlobalSort(finalReducerRDD, metrics)
@@ -120,6 +120,95 @@ object JobsFunctions {
       metrics.reducerJobTimeAcc.add(d)
       buf.iterator
     }
+
+  // ===============================================================================================
+  // Job: Histogram-k=n ("histogram-k=n", first named "samplinghistogram"): the exact histogram when the number
+  // of keys k is NOT public, so no k-slot (k = n) histogram is built anywhere.
+  //   map      every record becomes (key, 1): the payload shipped is the 1-field record "1" (RyaJobs).
+  //   protocol SAMPLING=true (forced for this job): the sampled histogram only places the reducer boundaries;
+  //            every reducer receives exactly n_r pairs, its real (key, 1) pairs and dummies.
+  //   reducer  the exact counts of the keys it owns, doubly oblivious:
+  //            1. pack (key, isDummy) of every slot and OSORT    -> equal keys contiguous, dummies last
+  //            2. scan, in place: the last slot of every run of a real key becomes (key, run length), every
+  //               other slot the dummy (Int.MaxValue, 0); selected with masks
+  //            3. emit exactly n_r (key, count) Int pairs in slot order, one specialised Tuple2 per slot, so
+  //               the work per slot is the same for a real and a dummy slot. No OCompact (k is not known, n_r
+  //               pairs leave either way) and no Strings: the rows that the untimed check / save / print steps
+  //               read are built from these pairs afterwards (histogramKnRows), as decoded() does for the
+  //               record jobs.
+  // The reducers own disjoint key ranges (globalsort's order), so every key is counted on one reducer and the
+  // union of the reducers' real pairs is the exact histogram. Nothing here depends on k.
+  // ===============================================================================================
+  private final val HKN_DUMMY: Long = Int.MaxValue.toLong << 32   // (Int.MaxValue, 0)
+
+  def runHistogramKn(shuffledRDD: RDD[(Int, Array[Byte])], metrics: RyaMetrics)(implicit sc: SparkContext): RDD[(Int, Int)] = {
+    shuffledRDD.mapPartitions { iter =>
+      val start = System.nanoTime()
+
+      // --- 1. pack (key, isDummy) for every slot, real or dummy, and OSORT ---------------------------
+      val metaB = scala.collection.mutable.ArrayBuilder.make[Long]()
+      // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
+      val iterTimed = TimedIO.pull(iter, metrics.reducerInAcc, null)
+      while (iterTimed.hasNext) {
+        val key = iterTimed.next()._1
+        val diff = key ^ Int.MaxValue
+        val isDummy = 1L - (((diff | -diff) >>> 31) & 1L)
+        metaB += ((key.toLong << 32) | (isDummy << 31))
+      }
+      val meta = metaB.result()
+      metaB.clear()
+      val n = meta.length
+
+      if (n == 0) {
+        metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
+        Iterator.empty
+      } else {
+        OSORT_KeyCounterPair.runOSORT(meta)
+
+        // --- 2. scan, in place: (key, isDummy) = meta >>> 31; slot i is read before it is written, and
+        //        slot i + 1 is still the sorted input when slot i reads it.
+        var run = 0L
+        var i = 0
+        while (i < n) {
+          val cur = meta(i)
+          val group = cur >>> 31
+          run += 1L
+          // lastMask = -1 iff slot i ends its run; i == n - 1 is a PUBLIC index, so it is peeled.
+          val lastMask: Long = if (i == n - 1) -1L else { val d = group ^ (meta(i + 1) >>> 31); (d | -d) >> 63 }
+          val realMask: Long = (group & 1L) - 1L                    // -1 iff isDummy == 0
+          val mark = lastMask & realMask
+          meta(i) = (((cur & 0xFFFFFFFF00000000L) | (run & 0xFFFFFFFFL)) & mark) | (HKN_DUMMY & ~mark)
+          run = run & ~lastMask                                     // a new run starts after a run end
+          i += 1
+        }
+        metrics.reducerJobTimeAcc.add(System.nanoTime() - start)
+
+        // --- 3. emit exactly n (key, count) pairs, in fixed chunks as Spark pulls them -----------------
+        (0 until n by EMIT_CHUNK).iterator.flatMap { off =>
+          val t = System.nanoTime()
+          val len = math.min(EMIT_CHUNK, n - off)
+          val buf = new Array[(Int, Int)](len)
+          var j = 0
+          while (j < len) {
+            val p = meta(off + j)
+            buf(j) = ((p >>> 32).toInt, p.toInt)   // Tuple2$mcII$sp: no boxing, the same object for every slot
+            j += 1
+          }
+          val d = System.nanoTime() - t
+          metrics.reducerOutAcc.add(d)
+          metrics.reducerJobTimeAcc.add(d)
+          buf.iterator
+        }
+      }
+    }
+  }
+
+  /** The (key, Array(key, count)) rows of runHistogramKn's pairs, dummy pairs as dummy rows. Built lazily and
+    * only by the untimed steps after the run (check, save, print), like decoded() for the record jobs. */
+  def histogramKnRows(pairs: RDD[(Int, Int)]): RDD[(Int, Array[String])] =
+    pairs.mapPartitions(_.map { case (k, c) =>
+      if (k == Int.MaxValue) (k, Array("DUMMY", "DUMMY")) else (k, Array(k.toString, c.toString))
+    }, preservesPartitioning = true)
 
   // ===============================================================================================
   // Job: Histogram (100% Oblivious using OHIST Output)

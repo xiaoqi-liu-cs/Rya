@@ -20,6 +20,7 @@ case class RyaConfig(
     beta: Double,          // sampling rate (1 when SAMPLING=false)
     globalSeed: Long,      // PRG seed of the sampling, GLOBAL_SEED ^ weaver, as in Weave
     bitonicVersion: String, // "padded" or "recursive" bitonic sort (OSORT_ALGO=bitonic)
+    samplingMethod: String, // SAMPLING only: "ohist_without_oalign" (default) or "sort+count"; "" when SAMPLING=false
     storeInCache: Boolean,
     checkCorrectness: Boolean,
     saveResult: Boolean,
@@ -42,6 +43,39 @@ object RyaConfig {
     val v = sys.props.getOrElse(key, default)
     if (v == null || v.trim.isEmpty) default else v
   }
+
+  /** The exact histogram for an unknown k (always sampled). "samplinghistogram" is its old name, still accepted. */
+  final val HISTOGRAM_K_N = "histogram-k=n"
+  def canonicalJob(job: String): String = if (job == "samplinghistogram") HISTOGRAM_K_N else job
+
+  /** Whether `job` runs sampled: SAMPLING=true except for "histogram" (its result IS the k-slot histogram), and
+    * always for "histogram-k=n". */
+  def samplingFor(job: String): Boolean = {
+    val samplingSet = prop("SAMPLING", "false").toBoolean
+    (samplingSet && job != "histogram") || job == HISTOGRAM_K_N
+  }
+
+  /** OHIST_METHOD and SAMPLING_METHOD as set, "" when set empty. Unlike prop(), an EMPTY value is kept: it means
+    * the method is not used. A property not passed at all takes its default: OHIST_METHOD "ohist" (as before
+    * SAMPLING_METHOD existed), SAMPLING_METHOD "ohist_without_oalign" (paper Sec. 5.5). */
+  def ohistMethodSet: String = sys.props.getOrElse("OHIST_METHOD", "ohist").trim.toLowerCase
+  def samplingMethodSet: String =
+    SampledHistogram.canonicalMethod(sys.props.getOrElse("SAMPLING_METHOD", SampledHistogram.OHIST_WITHOUT_OALIGN))
+
+  /** The method the job's histogram is built with must be set: SAMPLING_METHOD when the job runs sampled,
+    * OHIST_METHOD otherwise. Checked for every REDUCER_JOB at start-up (RyaJobs) and again in load. */
+  def requireHistogramMethod(job: String): Unit = {
+    val name = if (job.isEmpty) "(shuffle only)" else job
+    if (samplingFor(job))
+      require(SampledHistogram.SAMPLING_METHODS.contains(samplingMethodSet),
+        s"REDUCER_JOB $name runs with SAMPLING=true and needs SAMPLING_METHOD = " +
+        s"${SampledHistogram.SAMPLING_METHODS.mkString(" or ")}; it is '${sys.props.getOrElse("SAMPLING_METHOD", "")}'")
+    else
+      require(ohistMethodSet.nonEmpty,
+        s"REDUCER_JOB $name builds the exact k-slot histogram (SAMPLING=false, or the histogram job) and needs " +
+        s"OHIST_METHOD = ohist or sort+align; it is empty")
+  }
+
   // Dynamically load Configurations for Rya
   def load(N: Int, numUniqueKeys: Int, isPrint: Boolean = true): RyaConfig = {
 
@@ -54,7 +88,7 @@ object RyaConfig {
     val ocompactAlgo = prop("OCOMPACT_ALGO", "orcompact").toLowerCase
     // Histogram method: OHIST (Algorithms 1-3) or the single-sort Sort+Align.
     // HistogramMethod reads the same property; this copy is for reporting.
-    val ohistMethod = prop("OHIST_METHOD", "ohist").toLowerCase.trim
+    val ohistMethod = ohistMethodSet
     
     // Dynamically loads NUM_WEAVERS and NUM_REDUCERS set by the NumNodes loop
     val numWeavers = prop("NUM_WEAVERS", "4").toInt
@@ -68,10 +102,12 @@ object RyaConfig {
     // SAMPLING="false" (default, the version used so far): OHIST / Sort+Align over the k slots; BETA = 1.
     // The histogram job always takes BETA = 1: its result IS the histogram of the k slots.
     // No DELTA: every reducer receives n_r pairs either way (SampledHistogram.sampledCapacity).
-    // The samplinghistogram job always samples (it is the histogram for an unknown k).
+    // The histogram-k=n job always samples (it is the histogram for an unknown k).
     val samplingSet = prop("SAMPLING", "false").toBoolean
     val jobForSampling = prop("CURRENT_JOB", "").toLowerCase
-    val sampling = (samplingSet && jobForSampling != "histogram") || jobForSampling == "samplinghistogram"
+    val sampling = samplingFor(canonicalJob(jobForSampling))
+    requireHistogramMethod(canonicalJob(jobForSampling))
+    val samplingMethod = if (sampling) samplingMethodSet else ""
     val histPaddingSet = prop("HIST_PADDING", "false").toBoolean
     val histPadding = sampling && histPaddingSet   // the k-slot histogram already has the public length k
     val betaSet = prop("BETA", "0.01").toDouble
@@ -115,6 +151,7 @@ object RyaConfig {
       // SAMPLING / HIST_PADDING / BITONIC_VERSION options
       sampling = sampling, histPadding = histPadding, beta = beta,
       globalSeed = globalSeed, bitonicVersion = bitonicVersion,
+      samplingMethod = samplingMethod,   // SAMPLING_METHOD option
       storeInCache = storeInCache,
       checkCorrectness = checkCorrectness,
       saveResult=saveResult,
@@ -132,7 +169,9 @@ object RyaConfig {
       println(f"[Config] OSHUFFLE_ALGO        : $oshuffleAlgo")
       println(f"[Config] OCOMPACT_ALGO        : $ocompactAlgo")
       println(Console.YELLOW + f"[Config] OHIST_METHOD         : $ohistMethod" +
-              (if (sampling) "   (not used: SAMPLING=true builds its local histogram by Sort-Count)" else "") + Console.RESET)
+              (if (sampling) "   (not used: SAMPLING=true, see SAMPLING_METHOD)" else "") + Console.RESET)
+      println(Console.YELLOW + f"[Config] SAMPLING_METHOD      : $samplingMethod" +
+              (if (sampling) "" else "   (not used: SAMPLING=false)") + Console.RESET)
       println(Console.YELLOW + f"[Config] CURRENT_NUM_WEAVERS  : $numWeavers" + Console.RESET)
       println(Console.YELLOW + f"[Config] CURRENT_NUM_REDUCERS : $numReducers" + Console.RESET)
       println(Console.YELLOW + f"[Config] CURRENT_SPARK_CORES  : $sparkCores" + Console.RESET)
@@ -142,7 +181,7 @@ object RyaConfig {
       println(Console.YELLOW + f"[Config] BITONIC_VERSION      : $bitonicVersion" + Console.RESET)
       println(Console.YELLOW + f"[Config] SAMPLING             : $sampling" +
               (if (sampling) f"   (sampled histogram: BETA = $beta, GLOBAL_SEED = $globalSeed; " +
-                             "local histogram by Sort-Count)"
+                             s"local histogram by $samplingMethod)"   // SAMPLING_METHOD
                else "   (OHIST / Sort+Align over the k slots)") + Console.RESET)
       if (samplingSet && !sampling)
         println(Console.YELLOW + "[Config]                        SAMPLING=true is ignored by the histogram job (BETA = 1)" + Console.RESET)

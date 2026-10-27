@@ -144,7 +144,7 @@ object WeavePrintResult {
     if (sampleData.isEmpty) return
     
     jobType.toLowerCase match {
-      case "histogram" | "samplinghistogram" =>
+      case "histogram" | WeaveConfig.HISTOGRAM_K_N =>
         sampleData.foreach { record =>
           // Assuming Hist saves the count in the record array
           println(s"Word: ${record._2(0)} | Count: ${record._2(1)}")

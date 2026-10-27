@@ -40,10 +40,11 @@ export MAX_RETRIES="3"
 export INPUT_FILES1="Enron_Exploded_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES1="Word"
 export REDUCER_JOBS1=",histogram,globalsort,globalmedian"
-export OHIST_METHOD1="Sort+Align"            # For k > 2^14, Enron-k = 521,885 [Fallback to prevent NullPointer/Parse errors]
+export OHIST_METHOD1="Sort+Align"            # For k > 2^14, Enron-k = 521,885 [Fallback to prevent NullPointer/Parse errors]; kept with SAMPLING1="true": the histogram job builds the exact k-slot histogram
 export NUM_UNIQUE_KEYS1="=n"                 # k for OHIST / Sort+Align; see NUM_UNIQUE_KEYS below
-export SAMPLING1="true"		                 # k unknown (k = n): sampled histogram; see SAMPLING below
+export SAMPLING1="true"                      # k unknown (k = n): sampled histogram; see SAMPLING below
 export HIST_PADDING1="true"	                 # Only with SAMPLING1="true"; see HIST_PADDING below
+export SAMPLING_METHOD1="ohist_without_oalign" # Only with SAMPLING1="true"; see SAMPLING_METHOD below
 export VALUE_COLUMN_INDEX1="1"               # [Fallback to prevent NullPointer/Parse errors]
 export NUM_WORKERS1="8,16,32"
 export EXPERIMENTS1="Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark"
@@ -55,8 +56,9 @@ export KEY_COLUMN_NAMES2="pulocationid"
 export REDUCER_JOBS2=",histogram,globalsort"
 export OHIST_METHOD2="OHIST"                 # For k <= 2^14, NY Taxi-k = 264
 export NUM_UNIQUE_KEYS2="auto"               # k for OHIST / Sort+Align; see NUM_UNIQUE_KEYS below
-export SAMPLING2="false"		             # k known and small: exact histogram; see SAMPLING below
+export SAMPLING2="false"                     # k known and small: exact histogram; see SAMPLING below
 export HIST_PADDING2="false"	             # Only with SAMPLING2="true"; see HIST_PADDING below
+export SAMPLING_METHOD2=""                   # Only with SAMPLING2="true"; see SAMPLING_METHOD below
 export VALUE_COLUMN_INDEX2="1"               # [Fallback to prevent NullPointer/Parse errors]
 export NUM_WORKERS2="8,16,32"
 export EXPERIMENTS2="Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark"
@@ -66,10 +68,11 @@ export EXPERIMENTS2="Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark"
 export INPUT_FILES3="pokec-relations_Rya_Input.csv"
 export KEY_COLUMN_NAMES3="source_node"
 export REDUCER_JOBS3="pagerank"
-export OHIST_METHOD3="Sort+Align"            # For k <= 2^14, Pokec-k = 1,432,693 [Fallback to prevent NullPointer/Parse errors]
+export OHIST_METHOD3=""                      # Not used: SAMPLING3="true" (SAMPLING_METHOD3 builds every histogram). With SAMPLING3="false": "Sort+Align", For k <= 2^14, Pokec-k = 1,432,693 [Fallback to prevent NullPointer/Parse errors]
 export NUM_UNIQUE_KEYS3="=n"                 # k for OHIST / Sort+Align; see NUM_UNIQUE_KEYS below
-export SAMPLING3="true"		                 # k unknown (k = n): sampled histogram; see SAMPLING below
+export SAMPLING3="true"                      # k unknown (k = n): sampled histogram; see SAMPLING below
 export HIST_PADDING3="true"	                 # Only with SAMPLING3="true"; see HIST_PADDING below
+export SAMPLING_METHOD3="ohist_without_oalign" # Only with SAMPLING3="true"; see SAMPLING_METHOD below
 export VALUE_COLUMN_INDEX3="1"               # [Fallback to prevent NullPointer/Parse errors]
 export NUM_WORKERS3="8,16,32"
 export EXPERIMENTS3="Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark"
@@ -79,10 +82,11 @@ export EXPERIMENTS3="Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark"
 export INPUT_FILES4="Enron_Exploded_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES4="Word"
 export REDUCER_JOBS4="invertedindex"
-export OHIST_METHOD4="Sort+Align"            # For k > 2^14, Enron-k = 521,885 [Fallback to prevent NullPointer/Parse errors]
+export OHIST_METHOD4=""                      # Not used: SAMPLING4="true" (SAMPLING_METHOD4 builds every histogram). With SAMPLING4="false": "Sort+Align", For k > 2^14, Enron-k = 521,885 [Fallback to prevent NullPointer/Parse errors]
 export NUM_UNIQUE_KEYS4="=n"                 # k for OHIST / Sort+Align; see NUM_UNIQUE_KEYS below
-export SAMPLING4="true"		                 # k unknown (k = n): sampled histogram; see SAMPLING below
+export SAMPLING4="true"                      # k unknown (k = n): sampled histogram; see SAMPLING below
 export HIST_PADDING4="true"	                 # Only with SAMPLING4="true"; see HIST_PADDING below
+export SAMPLING_METHOD4="ohist_without_oalign" # Only with SAMPLING4="true"; see SAMPLING_METHOD below
 export VALUE_COLUMN_INDEX4="1"               # [Fallback to prevent NullPointer/Parse errors]
 export NUM_WORKERS4="8,16,32"
 export EXPERIMENTS4="Weave,Rya,NativeSpark"
@@ -94,8 +98,9 @@ export KEY_COLUMN_NAMES5="pulocationid"
 export REDUCER_JOBS5="invertedindex,perkeymedian"
 export OHIST_METHOD5="OHIST"                 # For k <= 2^14, NY Taxi-k = 264
 export NUM_UNIQUE_KEYS5="auto"               # k for OHIST / Sort+Align; see NUM_UNIQUE_KEYS below
-export SAMPLING5="false"		             # k known and small: exact histogram; see SAMPLING below
+export SAMPLING5="false"                     # k known and small: exact histogram; see SAMPLING below
 export HIST_PADDING5="false"	             # Only with SAMPLING5="true"; see HIST_PADDING below
+export SAMPLING_METHOD5=""                   # Only with SAMPLING5="true"; see SAMPLING_METHOD below
 export VALUE_COLUMN_INDEX5="16"              # Only for REDUCER_JOB="perkeymedian", NY Taxi: 16 -> total_amount
 export NUM_WORKERS5="8,16,32"
 export EXPERIMENTS5="Weave,Rya,NativeSpark"
@@ -126,7 +131,8 @@ export OSHUFFLE_ALGO="orshuffle"
 #   "OHIST"      two sorts per batch plus a butterfly; cost grows with k.
 #   "Sort+Align" one whole-partition sort followed by OALIGN; independent of k.
 # The original Rya launcher recommends OHIST for k <= 2^14.
-# Used only when SAMPLING<g>="false"; with SAMPLING<g>="true" the local sampled histogram is always Sort-Count.
+# Used only for the exact k-slot histogram (SAMPLING<g>="false", and the histogram job); "" when
+# SAMPLING_METHOD<g> builds every histogram of the group (see SAMPLING_METHOD below).
 # --------------------------------------------------------
 
 # --------------- [Configure k is unknown] ---------------
@@ -138,17 +144,27 @@ export OSHUFFLE_ALGO="orshuffle"
 #   "16384"  k = this number; no scan
 # Keys lie in [0, k), so a declared k must be at least the number of distinct keys, otherwise the histogram is wrong.
 # One value applies to every input file of the group; a comma-separated list gives one value per file.
-# SAMPLING and HIST_PADDING are selected per group above (SAMPLING<g>, HIST_PADDING<g>).
+# SAMPLING, SAMPLING_METHOD and HIST_PADDING are selected per group above (SAMPLING<g>, SAMPLING_METHOD<g>,
+# HIST_PADDING<g>).
 # SAMPLING and HIST_PADDING are ONLY for inputs whose number of keys k is NOT known, i.e. the runs
 # that set k = n (Rya: NUM_UNIQUE_KEYS="=n"), here Enron and Pokec. With a small k that is known
 # (NY Taxi: 265 keys) keep both "false": the histogram is already small and exact.
 # SAMPLING="true": each weaver samples ceil(BETA * n/w) of its keys and builds a small local histogram
-#                  by Sort-Count (Sort+Align without RevOCompact); the weavers exchange these, OSORT + count + compact them into one
+#                  by SAMPLING_METHOD (below); the weavers exchange these, OSORT + count them into one
 #                  global sampled histogram, run Next-Fit on it (a key between two sampled keys stays
 #                  on the current reducer, so the key order holds for globalsort); every reducer still
 #                  receives exactly n_r pairs (Next-Fit keeps a reserve for the sampling error).
 # SAMPLING="false": OHIST / Sort+Align over the k slots (the version used so far); BETA unused.
 # REDUCER_JOBS="histogram" always runs with BETA = 1 (SAMPLING is ignored for it).
+# SAMPLING_METHOD (only with SAMPLING="true"): how each weaver builds its local sampled histogram.
+#   "ohist_without_oalign"  (default) OHIST's steps 1-8 on the sample (OLABEL + OBINSUM) without OALIGN (paper Sec. 5.5).
+#   "sort+count"            OSORT the sample, then one scan counts every run of equal keys (faster on its own, the
+#                           same E2E: the global OSORT that follows costs ~10x the local step).
+# Both sort the sample with the recursive bitonic sort and give the same P entries, so the global histogram
+# (OSORT + count of all weavers' entries) and everything after it are the same for both.
+# Only the method a group uses is set: SAMPLING<g>="true" -> OHIST_METHOD<g>="" (unless the group runs the
+# "histogram" job, which always builds the exact k-slot histogram with OHIST_METHOD<g>), SAMPLING<g>="false" ->
+# SAMPLING_METHOD<g>="". At least one of the two must be set (checked below; RyaJobs checks every job).
 # HIST_PADDING="true": every local sampled histogram is padded to ceil(BETA * n/w) entries before it
 #                  is sent; "false": only its real entries are sent. Used only with SAMPLING="true".
 # Rya and Weave read SAMPLING, HIST_PADDING, BETA and GLOBAL_SEED (the same values for both arms);
@@ -180,8 +196,9 @@ export OM_SIZE_RECORDS="524288"
 
 # ------------ [Configure Reducer-side Job] --------------
 # REDUCER_JOBS may contain an initial empty entry (shuffle-only), histogram,
-# globalsort, globalmedian, invertedindex, perkeymedian, pagerank, or samplinghistogram.
-# "samplinghistogram" = an optimized version of histogram when k=n (Can not sample in this case);
+# globalsort, globalmedian, invertedindex, perkeymedian, pagerank, or histogram-k=n.
+# "histogram-k=n" = an optimized version of histogram when k=n (Can not sample in this case;
+# "samplinghistogram", its earlier name, is still accepted);
 # only Rya and Weave have it, so Main drops it from the other arms' REDUCER_JOBS.
 # Opaque does not support invertedindex/perkeymedian. Enron omits perkeymedian;
 # NY Taxi omits globalmedian. Those combinations are rejected by validate_groups.
@@ -251,6 +268,10 @@ validate_groups() {
             || { echo "Invalid NUM_WORKERS$g: $workers" >&2; return 1; }
         [[ "$(group_value SAMPLING "$g")" =~ ^(true|false)$ && "$(group_value HIST_PADDING "$g")" =~ ^(true|false)$ ]] \
             || { echo "SAMPLING$g and HIST_PADDING$g must be true or false" >&2; return 1; }
+        # OHIST_METHOD<g> builds the exact k-slot histogram, SAMPLING_METHOD<g> the sampled one: at least one must be
+        # set. (RyaJobs then checks, for every REDUCER_JOB, that the one that job uses is set.)
+        [[ -n "$(group_value OHIST_METHOD "$g")" || -n "$(group_value SAMPLING_METHOD "$g")" ]] \
+            || { echo "OHIST_METHOD$g and SAMPLING_METHOD$g are both empty: set at least one of them" >&2; return 1; }
         IFS=',' read -r -a arm_array <<< "$arms"
         for arm in "${arm_array[@]}"; do
             case "$arm" in Weave|Rya|Opaque-IntraSort|Opaque-OsortWhole|NativeSpark) ;;
@@ -258,7 +279,7 @@ validate_groups() {
         done
         IFS=',' read -r -a job_array <<< "$jobs"
         for job in "${job_array[@]}"; do
-            case "$job" in ''|histogram|globalsort|globalmedian|perkeymedian|invertedindex|pagerank|samplinghistogram) ;;
+            case "$job" in ''|histogram|globalsort|globalmedian|perkeymedian|invertedindex|pagerank|histogram-k=n|samplinghistogram) ;;
                 *) echo "Unknown reducer job in group $g: $job" >&2; return 1;; esac
         done
         if [[ "$files" == Enron_* && ",$jobs," == *,perkeymedian,* ]]; then
@@ -282,11 +303,12 @@ validate_groups || exit 2
 # Inspect all five group settings without contacting the cluster or changing files.
 if [[ "${1:-}" == "--print-plan" ]]; then
     for g in $GROUP_IDS; do
-        printf 'Group %s | %s | key=%s | jobs=%s | workers=%s | arms=%s | OHIST=%s | k=%s | sampling=%s | histPadding=%s | valueColumn=%s\n' \
+        printf 'Group %s | %s | key=%s | jobs=%s | workers=%s | arms=%s | OHIST=%s | k=%s | sampling=%s | samplingMethod=%s | histPadding=%s | valueColumn=%s\n' \
             "$g" "$(group_value INPUT_FILES "$g")" "$(group_value KEY_COLUMN_NAMES "$g")" \
             "$(group_value REDUCER_JOBS "$g")" "$(group_value NUM_WORKERS "$g")" \
             "$(group_value EXPERIMENTS "$g")" "$(group_value OHIST_METHOD "$g")" "$(group_value NUM_UNIQUE_KEYS "$g")" \
-            "$(group_value SAMPLING "$g")" "$(group_value HIST_PADDING "$g")" "$(group_value VALUE_COLUMN_INDEX "$g")"
+            "$(group_value SAMPLING "$g")" "$(group_value SAMPLING_METHOD "$g")" "$(group_value HIST_PADDING "$g")" \
+            "$(group_value VALUE_COLUMN_INDEX "$g")"
     done
     exit 0
 fi
@@ -390,13 +412,15 @@ for g in $GROUP_IDS; do
     export SAMPLING="${!var_sampling}"
     var_hpad="HIST_PADDING$g"
     export HIST_PADDING="${!var_hpad}"
+    var_smethod="SAMPLING_METHOD$g"
+    export SAMPLING_METHOD="${!var_smethod}"
     export VALUE_COLUMN_INDEX="${!var_validx}"
 
     echo -e "\n===================================================================="
     echo ">>> Starting Complete Group Run $g"
     echo ">>> Passing Complete Files: $files"
     echo ">>> Passing Complete Jobs: ${jobs:-"Shuffle-Only"}"
-    echo ">>> Current OHIST_METHOD: $OHIST_METHOD | NUM_UNIQUE_KEYS: $NUM_UNIQUE_KEYS | SAMPLING: $SAMPLING (beta: $BETA) | HIST_PADDING: $HIST_PADDING | VALUE_COLUMN_INDEX: $VALUE_COLUMN_INDEX"
+    echo ">>> Current OHIST_METHOD: ${OHIST_METHOD:-"(none)"} | NUM_UNIQUE_KEYS: $NUM_UNIQUE_KEYS | SAMPLING: $SAMPLING (beta: $BETA) | SAMPLING_METHOD: ${SAMPLING_METHOD:-"(none)"} | HIST_PADDING: $HIST_PADDING | VALUE_COLUMN_INDEX: $VALUE_COLUMN_INDEX"
     echo ">>> Workers: $workers | Arms: $arms"
     echo "===================================================================="
 

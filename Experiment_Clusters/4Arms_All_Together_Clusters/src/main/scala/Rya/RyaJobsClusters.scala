@@ -451,7 +451,10 @@ object RyaJobsClusters {
 
     // Parse comma-separated strings for REDUCER_JOBS
     val reducerJobsStr = sys.props.getOrElse("REDUCER_JOBS", "")
-    val reducerJobsList = reducerJobsStr.split(",").map(_.trim.toLowerCase)
+    val reducerJobsList = reducerJobsStr.split(",").map(j => RyaConfig.canonicalJob(j.trim.toLowerCase))
+    // Before any input is read: every job must have the histogram method it is built with (OHIST_METHOD or
+    // SAMPLING_METHOD; the run script only rejects both empty).
+    reducerJobsList.foreach(RyaConfig.requireHistogramMethod)
 
     // Parse comma-separated strings for NUM_WORKERS
     val numWorkersStr = sys.props.getOrElse("NUM_WORKERS", sys.props.getOrElse("NUM_WEAVERS", "3"))
@@ -580,7 +583,7 @@ object RyaJobsClusters {
             val config = RyaConfig.load(nGlobalTotal, numUniqueKeys, isPrint = true)
             // The pair shipped is the 1-field record "1" (HistogramCount's map), so no record payload crosses
             // the network; shipFields = 1 is what the protocol's dummies are built with.
-            val keyOnly = config.jobType == "samplinghistogram"
+            val keyOnly = config.jobType == RyaConfig.HISTOGRAM_K_N
             val shipFields = if (keyOnly) 1 else numFields
             val recordBytes =
               if (keyOnly) math.max(FixedLengthText.width(Array("1")), FixedLengthText.width(Array("DUMMY")))
@@ -631,7 +634,7 @@ object RyaJobsClusters {
                   val started = System.nanoTime()
                   while (iter.hasNext && bufferSize < chunkSize) {
                     val (key, record) = iter.next()
-                    // samplinghistogram: (key, "1"), a FRESH array per record - one shared
+                    // histogram-k=n: (key, "1"), a FRESH array per record - one shared
                     // reference would serialize shorter than the separate dummy objects and leak the reals.
                     buffer(bufferSize) = (key, FixedLengthText.encode(if (keyOnly) Array("1") else record, recordBytes))
                     bufferSize += 1

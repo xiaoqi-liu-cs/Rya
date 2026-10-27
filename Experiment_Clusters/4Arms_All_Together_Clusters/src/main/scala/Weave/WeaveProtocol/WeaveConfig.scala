@@ -22,6 +22,10 @@ case class WeaveConfig(
 
 object WeaveConfig {
 
+  final val HISTOGRAM_K_N = "histogram-k=n"
+  def canonicalJob(job: String): String = if (job == "samplinghistogram") HISTOGRAM_K_N else job
+
+
   /**
    * Reads a system property, treating an EMPTY value as ABSENT.
    *
@@ -52,10 +56,11 @@ object WeaveConfig {
     // No DELTA (removed 2026-10-26): in Alg. 1 the fakes are computed from h-hat, so (1 + delta) * kv_tot only
     // added the same delta * kv_tot fakes to every reducer and changed neither correctness nor how far a
     // reducer's total departs from the quota (actual - estimated reals). delta = 0, as all runs before used.
-    // The samplinghistogram job always samples (it is the histogram for an unknown k).
+    // The histogram-k=n job always samples (it is the histogram for an unknown k).
     val samplingSet = prop("SAMPLING", "false").toBoolean
     val jobForSampling = prop("CURRENT_JOB", "").toLowerCase
-    val sampling = (samplingSet && jobForSampling != "histogram") || jobForSampling == "samplinghistogram"
+    /** The exact histogram for an unknown k (always sampled); "samplinghistogram" is its old name. */
+    val sampling = (samplingSet && jobForSampling != "histogram") || jobForSampling == HISTOGRAM_K_N
     val histPadding = prop("HIST_PADDING", "false").toBoolean
     val betaSet = prop("BETA", "0.01").toDouble
     val beta = if (sampling) betaSet else 1.0

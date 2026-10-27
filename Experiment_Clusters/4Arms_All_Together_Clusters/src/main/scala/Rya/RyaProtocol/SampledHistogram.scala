@@ -5,12 +5,19 @@ package Rya
 // declared as k = n (NUM_UNIQUE_KEYS="=n"): there the dense k-slot histogram of OHIST / Sort+Align, and
 // the w * k histogram exchange behind it, are replaced by a small sample. Steps (2026-10-26):
 //
-//   3.1  every weaver samples exactly s_w = ceil(BETA * n_w) of its n_w keys and builds a small local
-//        histogram from the sample with OSORT + count (Sort+Align's steps 1-2) WITHOUT ReverseOCompact:
-//        one entry per sampled key; the last entry of every run of equal keys carries (key, run length)
-//        and every other entry is a dummy. Padded to P = ceil(BETA * ceil(n/w)) entries.
-//   3.2  the weavers exchange the small histograms; every weaver concatenates them, OSORTs by key,
-//        counts (sums the counts of equal keys) and compacts the real entries to the front.
+//   3.1  every weaver samples exactly s_w = ceil(BETA * n_w) of its n_w keys and builds a local histogram of
+//        the sample by SAMPLING_METHOD, both with the recursive bitonic sort:
+//          "ohist_without_oalign" (default; paper Sec. 5.5 step (2)): OHIST lines 1-8 without OALIGN
+//                                 (OHISTWithoutOALIGN): OLABEL + OBINSUM, entry i = final bin RevLex(i);
+//          "sort+count":          OSORT the sample, then one scan (Sort+Align's steps 1-2 without
+//                                 ReverseOCompact): the last entry of every run of equal keys carries
+//                                 (key, run length), every other entry is a dummy.
+//        Either way one entry per sampled key slot, the distinct keys with their counts and dummies, padded
+//        to P = ceil(BETA * ceil(n/w)) entries; 3.2 - 3.4 cannot tell the two methods apart.
+//   3.2  the weavers exchange the local histograms; every weaver concatenates them, OSORTs by key and counts
+//        (sums the counts of equal keys: the sum stays in the last entry of each key, the others become dummies
+//        in place). No OCompact: the real entries stay in key order with dummies between them, and Next-Fit
+//        skips a dummy (count 0 neither adds load nor closes a reducer).
 //   3.3  every weaver runs Next-Fit over that global sampled histogram, counts scaled by 1/BETA. A key in
 //        the gap between two sampled keys goes to the CURRENT reducer: when Next-Fit closes reducer j at
 //        the sampled key k, last_key(j) = k - 1, so every key below k stays on j and the key order across
@@ -24,7 +31,7 @@ package Rya
 // (Int.MaxValue, 0), so it sorts behind every real key. Keys are non-negative (Rya's precondition).
 //
 // Obliviousness: the sampling decisions read only the PRG and two counters; every scan below has a
-// public length (s_w, P, w * P, n_w) and selects with masks; OSORT and OCompact are Rya's oblivious
+// public length (s_w, P, w * P, n_w) and selects with masks; OSORT, OLABEL and OBINSUM are Rya's oblivious
 // primitives. With HIST_PADDING=false the lengths w * P become sum_w K_w (K_w = distinct keys in weaver
 // w's sample), which is the leak that option accepts.
 // =================================================================================================
@@ -84,7 +91,8 @@ object SampledHistogram {
   }
 
   // ===============================================================================================
-  // 3.1b  Local sampled histogram: OSORT + count, no ReverseOCompact, padded to `padTo` entries.
+  // 3.1b  Local sampled histogram, SAMPLING_METHOD = "sort+count": OSORT + count, no ReverseOCompact, padded
+  //       to `padTo` entries. ("ohist_without_oalign", the default, is OHISTWithoutOALIGN.localHistogram.)
   //       The sample is sorted in place.
   // ===============================================================================================
   def localHistogram(sample: Array[Int], padTo: Int): Array[Long] = {
@@ -107,16 +115,40 @@ object SampledHistogram {
     out
   }
 
+  // 3.1b by SAMPLING_METHOD. Both methods sort the sample with sortInts (the recursive bitonic sort when
+  // OSORT_ALGO = bitonic) and return P entries (key << 32 | count, dummies (Int.MaxValue, 0)) whose real
+  // entries are the sample's distinct keys with their counts, so 3.2 cannot tell them apart.
+  final val SORT_COUNT = "sort+count"
+  final val OHIST_WITHOUT_OALIGN = "ohist_without_oalign"
+  final val SAMPLING_METHODS = Seq(SORT_COUNT, OHIST_WITHOUT_OALIGN)
+
+  /** The canonical SAMPLING_METHOD of a spelling ("" when empty, unchanged when unknown). */
+  def canonicalMethod(raw: String): String = raw.trim.toLowerCase.replace(" ", "") match {
+    case "sort+count" | "sortcount" | "sort_count" | "sort-count" => SORT_COUNT
+    case "ohist_without_oalign" | "ohistwithoutoalign" | "ohist-without-oalign" => OHIST_WITHOUT_OALIGN
+    case other => other
+  }
+
+  def localHistogram(sample: Array[Int], padTo: Int, method: String): Array[Long] = method match {
+    case SORT_COUNT => localHistogram(sample, padTo)
+    case OHIST_WITHOUT_OALIGN => OHISTWithoutOALIGN.localHistogram(sample, padTo, sortInts)
+    case other => throw new IllegalArgumentException(
+      s"SAMPLING_METHOD '$other' is not one of ${SAMPLING_METHODS.mkString(", ")}")
+  }
+
   // ===============================================================================================
   // 3.2  Global sampled histogram from the concatenated local ones, in place: OSORT by key, count
-  //      (the last entry of every run of equal keys carries the run's summed count), OCompact the real
-  //      entries to the front. The array keeps its length; the dummies end up behind the reals.
+  //      (the last entry of every run of equal keys carries the run's summed count, the others become
+  //      dummies). The array keeps its length; the real entries stay in key order, dummies between them.
   // ===============================================================================================
   def globalHistogram(g: Array[Long]): Array[Long] = {
     val n = g.length
     if (n == 0) return g
     sortLongs(g)                                      // (key, count) order; dummies (Int.MaxValue, 0) last
-    val marks = new Array[Int](n)
+    // The scan below turns every entry but the last of a run of equal keys into a dummy IN PLACE, so the real
+    // entries stay in key order with dummies between them. Next-Fit and requireFits skip a dummy (count 0: it
+    // neither adds load nor closes a reducer, and its key is never used), so the reducer boundaries are the same
+    // as with the real entries compacted to the front; the former OCompact only moved them there.
     var run = 0L
     var prevKey = -1                                  // keys are >= 0, so entry 0 never continues a run
     var i = 0
@@ -131,11 +163,9 @@ object SampledHistogram {
       val realMask = (dm | -dm) >> 31                 // -1 iff k is not the dummy key
       val mark = lastMask & realMask
       g(i) = OALLOC.cMoveLong(mark & 1, DUMMY, pack(k, run))
-      marks(i) = mark & 1
       prevKey = k
       i += 1
     }
-    OCompact.run(g, marks, n)
     g
   }
 
@@ -178,7 +208,7 @@ object SampledHistogram {
   }
 
   // ===============================================================================================
-  // 3.3  Next-Fit over h-hat (sorted, compacted), the same branchless scan as OALLOC.computeNextFit:
+  // 3.3  Next-Fit over h-hat (real entries in key order, dummies between them), the same branchless scan as OALLOC.computeNextFit:
   //      capacity from OALLOC.nextFitCapacity, the condition of Weave's Algorithm 1, the safety cap on
   //      the last reducer. Returns last_key. Gaps between sampled keys stay on the current reducer.
   // ===============================================================================================

@@ -66,8 +66,8 @@ object WeaveSaveResultClusters {
       case "histogram" =>
         if (finalCollectedData.nonEmpty) saveHistogram(finalCollectedData)
         else saveHistogram(NonObliviousJobsFunctions.mergeHistogram(jobResultRDD.filter(_._1 != Int.MaxValue).collect()))
-      // samplinghistogram - the reducers' rows, merged on the master.
-      case "samplinghistogram" =>
+      // histogram-k=n - the reducers' rows, merged on the master.
+      case WeaveConfig.HISTOGRAM_K_N =>
         saveHistogram(NonObliviousJobsFunctions.mergeHistogram(jobResultRDD.filter(_._1 != Int.MaxValue).collect()))
       case "globalsort" | "" | "none" => saveRecords(jobResultRDD, originalHeader, numFields)
       case "median" | "perkeymedian" => savePerKeyMedian(jobResultRDD, originalHeader)

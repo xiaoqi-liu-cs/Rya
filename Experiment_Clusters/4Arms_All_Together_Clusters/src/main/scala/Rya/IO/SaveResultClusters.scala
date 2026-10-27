@@ -30,17 +30,19 @@ object SaveResultClusters {
       val phaseCols = all.map(p => s"${p.name}_IN(s),${p.name}_CPU(s),${p.name}_OUT(s),${p.name}_TOTAL(s)").mkString(",")
       // BITONIC_VERSION after OSORT_ALGO, SAMPLING,HIST_PADDING,BETA,GLOBAL_SEED after
       // NUM_UNIQUE_KEYS - archive an older result.csv first.
-      fwCsv.write("Baseline,OSORT_ALGO,BITONIC_VERSION,OHIST_METHOD,NUM_UNIQUE_KEYS,SAMPLING,HIST_PADDING,BETA,GLOBAL_SEED,InputFile,ReducerJob,NumWorkers,Alpha,Repetition," + phaseCols +
+      fwCsv.write("Baseline,OSORT_ALGO,BITONIC_VERSION,OHIST_METHOD,SAMPLING_METHOD,NUM_UNIQUE_KEYS,SAMPLING,HIST_PADDING,BETA,GLOBAL_SEED,InputFile,ReducerJob,NumWorkers,Alpha,Repetition," + phaseCols +
                   ",PROTOCOL_CPU(s),ALL_PHASE_CPU(s),TOTAL_TIME(s),JVM_GC_TIME(s),SHUFFLE_READ_WAIT(s),SHUFFLE_WRITE_DISK(s),SHUFFLE_READ(MB),SHUFFLE_WRITE(MB),MEM_SPILL(MB),DISK_SPILL(MB),SERIALIZATION(s)\n")
     }
 
     val phaseVals = all.map(p => s"${p.in},${p.cpu},${p.out},${p.total}").mkString(",")
     val protocolCpu = phases.map(_.cpu).sum
     val allCpu = protocolCpu + reducer.cpu
-    // The effective BITONIC_VERSION / SAMPLING / HIST_PADDING / BETA / GLOBAL_SEED of this
-    // run. A sampled run builds its local histogram by Sort-Count whatever OHIST_METHOD says, so it is recorded as such.
-    val ohistMethod = if (config.sampling) "Sort+Count" else config.ohistMethod
-    fwCsv.write(s"Rya,${config.osortAlgo},${config.bitonicVersion},$ohistMethod,$numUniqueKeys,${config.sampling},${config.histPadding},${config.beta},${config.globalSeed},$currentFileName,${config.jobType},${config.numWeavers},${config.alpha},$repStr," +
+    // The effective BITONIC_VERSION / SAMPLING / HIST_PADDING / BETA / GLOBAL_SEED of this run.
+    // Only the method the run used is recorded: a sampled run has SAMPLING_METHOD and an empty OHIST_METHOD,
+    // every other run (SAMPLING=false, and the histogram job) OHIST_METHOD and an empty SAMPLING_METHOD.
+    val ohistMethod = if (config.sampling) "" else config.ohistMethod
+    val samplingMethod = if (config.sampling) config.samplingMethod else ""
+    fwCsv.write(s"Rya,${config.osortAlgo},${config.bitonicVersion},$ohistMethod,$samplingMethod,$numUniqueKeys,${config.sampling},${config.histPadding},${config.beta},${config.globalSeed},$currentFileName,${config.jobType},${config.numWeavers},${config.alpha},$repStr," +
                 s"$phaseVals,$protocolCpu,$allCpu,$totalWallClock,$jvmGCTime,$fetchWaitTime,$writeTime,$shuffleReadMB,$shuffleWriteMB,$memSpillMB,$diskSpillMB,$serTimeSec\n")
     fwCsv.close()
   }
@@ -69,8 +71,7 @@ object SaveResultClusters {
 
     config.jobType.toLowerCase match {
       case "histogram" => saveHistogram(finalCollectedData)
-      // samplinghistogram - the reducers' real rows, merged on the master in key order.
-      case "samplinghistogram" => saveHistogram(jobResultRDD.filter(_._1 != Int.MaxValue).collect().sortBy(_._1))
+      case RyaConfig.HISTOGRAM_K_N => saveHistogramKn(jobResultRDD)
       case "globalsort" | "" | "none" => saveRecords(jobResultRDD, originalHeader, numFields)
       case "median" | "perkeymedian" => savePerKeyMedian(jobResultRDD, originalHeader)
       case "globalmedian" => saveGlobalMedian(finalCollectedData, originalHeader)
@@ -134,6 +135,13 @@ object SaveResultClusters {
       println(Console.GREEN + s"      [✓] Saved Global Histogram to ${outputFile.getPath}" + Console.RESET)
     }
   }
+  // ===============================================================================================
+  // Histogram-k=n: the reducers' real rows, merged on the master in key order, written as the histogram
+  // job writes its result (Reducer_Results/histogram.csv), so the two outputs can be compared directly.
+  // ===============================================================================================
+  private def saveHistogramKn(rdd: RDD[(Int, Array[String])]): Unit =
+    saveHistogram(rdd.filter(_._1 != Int.MaxValue).collect().sortBy(_._1))
+
   // ===============================================================================================
   // Per-Key Median: one row per distinct key
   // ===============================================================================================

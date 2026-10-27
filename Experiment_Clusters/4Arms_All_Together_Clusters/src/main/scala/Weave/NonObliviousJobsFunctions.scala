@@ -57,7 +57,7 @@ object NonObliviousJobsFunctions {
     
       // Exact histogram for an unknown k - SAMPLING forced, every record shipped as
       // (key, 1), and the reducers count, as the BETA < 1 histogram does.
-      case "samplinghistogram" =>
+      case WeaveConfig.HISTOGRAM_K_N =>
         val jobResultRDD = runHistogram(finalReducerRDD, metrics)
         (jobResultRDD, jobResultRDD, Array.empty[(Int, Array[String])])
 

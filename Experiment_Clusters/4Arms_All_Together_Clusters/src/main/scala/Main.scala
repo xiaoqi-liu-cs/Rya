@@ -57,14 +57,17 @@ object Main {
     OpaqueIntra -> Set("median", "perkeymedian", "invertedindex"),
     OpaqueOsort -> Set("median", "perkeymedian", "invertedindex"))
 
-  // "samplinghistogram" is the histogram job of the SAMPLING option (k unknown, k = n), which only Rya
+  // "histogram-k=n" is the histogram job of the SAMPLING option (k unknown, k = n), which only Rya
   // and Weave implement; the other arms would otherwise run it as an unknown job (shuffle only) and
   // record a row under that name. It is dropped from their REDUCER_JOBS the same way.
-  private val SamplingOnlyJobs: Set[String] = Set("samplinghistogram")
+  // "samplinghistogram", its earlier name, is still accepted and renamed (Rya's and Weave's canonicalJob).
+  private val HistogramKn = _root_.Rya.RyaConfig.HISTOGRAM_K_N
+  private def canonicalJob(job: String): String = _root_.Rya.RyaConfig.canonicalJob(job)
+  private val SamplingOnlyJobs: Set[String] = Set(HistogramKn)
   private val SamplingArms: Set[String] = Set(Rya, Weave)
 
   private val KnownJobs = Set("", "none", "histogram", "globalsort", "globalmedian", "median",
-                              "perkeymedian", "invertedindex", "pagerank", "samplinghistogram")
+                              "perkeymedian", "invertedindex", "pagerank", HistogramKn)
 
   private def restoreProperty(key: String, value: Option[String]): Unit = value match {
     case Some(v) => sys.props.put(key, v)
@@ -129,7 +132,7 @@ object Main {
     val allJobs = sys.props.getOrElse("REDUCER_JOBS", "")
     // "" is a real job: the shuffle-only run. split drops a trailing empty field but keeps a leading
     // one, which is why ",globalsort" means "shuffle-only, then globalsort".
-    val allJobsList = allJobs.split(",", -1).map(_.trim.toLowerCase)
+    val allJobsList = allJobs.split(",", -1).map(j => canonicalJob(j.trim.toLowerCase))
     val unknownJobs = allJobsList.filterNot(KnownJobs.contains)
     require(unknownJobs.isEmpty,
       s"Unknown REDUCER_JOBS: ${unknownJobs.mkString(", ")}. Known: ${KnownJobs.toSeq.sorted.mkString(", ")}")

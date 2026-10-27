@@ -413,7 +413,7 @@ object WeaveJobsClusters {
 
     // Parse comma-separated strings for REDUCER_JOBS
     val reducerJobsStr = sys.props.getOrElse("REDUCER_JOBS", "")
-    val reducerJobsList = reducerJobsStr.split(",").map(_.trim.toLowerCase)
+    val reducerJobsList = reducerJobsStr.split(",").map(j => WeaveConfig.canonicalJob(j.trim.toLowerCase))
     
     // Parse comma-separated strings for NUM_WORKERS
     val numWorkersStr = sys.props.getOrElse("NUM_WORKERS", "3")
@@ -526,7 +526,7 @@ object WeaveJobsClusters {
             // PUBLIC wire size of every weaver -> reducer pair: the largest encoded record, or ALLOC's dummy.
             // The pair shipped is the 1-field record "1" (HistogramCount's map), as in Rya, so no record payload
             // crosses the network; shipFields = 1 is what the protocol's fakes are built with.
-            val keyOnly = config.jobType == "samplinghistogram"
+            val keyOnly = config.jobType == WeaveConfig.HISTOGRAM_K_N
             val shipFields = if (keyOnly) 1 else numFields
             val recordBytes =
               if (keyOnly) math.max(FixedLengthText.width(Array("1")), FixedLengthText.width(Array("DUMMY")))
@@ -579,7 +579,7 @@ object WeaveJobsClusters {
                   val started = System.nanoTime()
                   while (iter.hasNext && bufferSize < chunkSize) {
                     val (key, record) = iter.next()
-                    // samplinghistogram: (key, "1"), a FRESH array per record - one shared
+                    // histogram-k=n: (key, "1"), a FRESH array per record - one shared
                     // reference would serialize shorter than the separate fake objects and leak the reals.
                     buffer(bufferSize) = (key, FixedLengthText.encode(if (keyOnly) Array("1") else record, recordBytes))
                     bufferSize += 1

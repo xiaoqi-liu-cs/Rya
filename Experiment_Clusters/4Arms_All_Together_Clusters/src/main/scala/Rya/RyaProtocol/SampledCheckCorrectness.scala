@@ -30,17 +30,20 @@ object SampledCheckCorrectness {
          (if (d.histPadding) s", padded to w * P = ${w * d.padLocal} entries." else s" in ${d.concat.length} unpadded entries."))
     else bad(s"Sampled Check 1 Failed: $total samples (expected $expectSamples), ${d.concat.length} entries (padded: ${d.histPadding}, P = ${d.padLocal}).")
 
-    // S2: h-hat (OSORT + count + OCompact) equals a plain merge of the local histograms, in key order,
-    //     reals first. This also shows that OCompact kept the sorted order.
+    // S2: h-hat (OSORT + count) equals a plain merge of the local histograms: its real entries, in array order,
+    //     are the distinct sampled keys in increasing key order with their summed counts; every other entry is
+    //     a dummy, and the length is that of the concatenation.
     val ref = scala.collection.mutable.HashMap[Int, Long]()
     for (e <- real) ref(keyOf(e)) = ref.getOrElse(keyOf(e), 0L) + countOf(e)
     val refSorted = ref.toArray.sortBy(_._1)
     val h = hHat(d)
-    val nReal = h.indexWhere(_ == DUMMY) match { case -1 => h.length; case i => i }
-    val tailDummies = h.drop(nReal).forall(_ == DUMMY)
-    val same = nReal == refSorted.length && (0 until nReal).forall(i => keyOf(h(i)) == refSorted(i)._1 && countOf(h(i)) == refSorted(i)._2)
-    if (same && tailDummies) ok(s"Sampled Check 2 Passed: h-hat holds the $nReal sampled keys in key order with their summed counts, dummies behind.")
-    else bad(s"Sampled Check 2 Failed: h-hat differs from the plain merge (reals $nReal vs ${refSorted.length}, dummies behind: $tailDummies).")
+    val hReal = h.filter(_ != DUMMY)
+    val nReal = hReal.length
+    val lenOk2 = h.length == d.concat.length
+    val same = nReal == refSorted.length && (0 until nReal).forall(i => keyOf(hReal(i)) == refSorted(i)._1 && countOf(hReal(i)) == refSorted(i)._2)
+    if (same && lenOk2) ok(s"Sampled Check 2 Passed: h-hat holds the $nReal sampled keys in key order with their summed counts, " +
+                           s"dummies between them (${h.length - nReal} dummies, not compacted).")
+    else bad(s"Sampled Check 2 Failed: h-hat differs from the plain merge (reals $nReal vs ${refSorted.length}, length ${h.length} vs ${d.concat.length}).")
 
     // S3: every sampled key is an input key.
     val inSet = new java.util.HashSet[Integer](); inKeys.foreach(k => inSet.add(k))
@@ -54,40 +57,8 @@ object SampledCheckCorrectness {
     else bad(s"Sampled Check 4 Failed: driver last_key ${lk.mkString(",")} vs weavers ${d.lastKey.mkString(",")}")
   }
 
-  // ===============================================================================================
-  // Job samplinghistogram: the reducers' (key, Array(key, count)) rows against the input keys.
-  // ===============================================================================================
-  def checkSamplingHistogram(jobResultRDD: org.apache.spark.rdd.RDD[(Int, Array[String])], inKeys: Array[Int]): Unit = {
-    println("\n      [Check Correctness] Validating Sampling Histogram Result (reducers' rows)...")
-    val parts = jobResultRDD.glom().collect()
-    val real = parts.flatMap(_.filter(_._1 != Int.MaxValue))
-    val expected = inKeys.groupBy(identity).map { case (k, a) => (k, a.length) }
-
-    // H1: the counts sum to n.
-    val total = real.map(_._2(1).toLong).sum
-    if (total == inKeys.length.toLong) ok(s"Sampling Histogram Check 1 Passed: the counts sum to n = $total.")
-    else bad(s"Sampling Histogram Check 1 Failed: the counts sum to $total, expected ${inKeys.length}.")
-
-    // H2: every distinct input key is emitted exactly once, across all reducers.
-    val keys = real.map(_._1)
-    val dup = keys.length - keys.distinct.length
-    if (dup == 0 && keys.length == expected.size && keys.forall(expected.contains))
-      ok(s"Sampling Histogram Check 2 Passed: ${keys.length} distinct keys, each emitted exactly once.")
-    else bad(s"Sampling Histogram Check 2 Failed: expected ${expected.size} keys, got ${keys.length} rows ($dup duplicates).")
-
-    // H3: every key carries exactly its input frequency.
-    val wrong = real.count { case (k, row) => expected.getOrElse(k, -1) != row(1).toInt }
-    if (wrong == 0) ok("Sampling Histogram Check 3 Passed: every key's count equals its input frequency.")
-    else bad(s"Sampling Histogram Check 3 Failed: $wrong key(s) carry a wrong count.")
-
-    // H4: each reducer emits its real rows first, in key order, and as many rows as it received pairs.
-    val ordered = parts.forall { p =>
-      val r = p.takeWhile(_._1 != Int.MaxValue)
-      p.drop(r.length).forall(_._1 == Int.MaxValue) && r.indices.drop(1).forall(i => r(i - 1)._1 < r(i)._1)
-    }
-    if (ordered) ok(s"Sampling Histogram Check 4 Passed: per reducer, real rows first in key order (rows per reducer: ${parts.map(_.length).mkString(", ")}).")
-    else bad("Sampling Histogram Check 4 Failed: a reducer's rows are not real-first in key order.")
-  }
+  // (The check of the job histogram-k=n, checkSamplingHistogram, moved to JobsCheckCorrectness.checkHistogramKn,
+  //  2026-10-26.)
 
   // ===============================================================================================
   // Step 3.4: allocation. finalPartitions(j) = the keys reducer j received (Int.MaxValue = dummy).

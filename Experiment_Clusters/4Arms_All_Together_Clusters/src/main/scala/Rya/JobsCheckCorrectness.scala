@@ -15,7 +15,7 @@ object JobsCheckCorrectness {
 
     jobType.toLowerCase match {
       case "histogram" => checkHistogram(finalCollectedData, inKeys)
-      case "samplinghistogram" => SampledCheckCorrectness.checkSamplingHistogram(jobResultRDD, inKeys)
+      case RyaConfig.HISTOGRAM_K_N => checkHistogramKn(jobResultRDD, inKeys)
       case "globalsort" => checkGlobalSort(jobResultRDD, inKeys)
       case "median" | "perkeymedian" => checkPerKeyMedian(jobResultRDD, inKeys, inRecords)
       case "globalmedian" => checkGlobalMedian(finalCollectedData, inKeys)
@@ -57,6 +57,44 @@ object JobsCheckCorrectness {
   // Check Correctness for GlobalSort
   // Validates if the final collected array is strictly sorted and contains all original records.
   // ===============================================================================================
+  // ===============================================================================================
+  // Histogram-k=n: the reducers' (key, Array(key, count)) rows against the input keys.
+  // ===============================================================================================
+  def checkHistogramKn(jobResultRDD: RDD[(Int, Array[String])], inKeys: Array[Int]): Unit = {
+    def ok(msg: String): Unit = println(Console.GREEN + s"      [✓] $msg" + Console.RESET)
+    def bad(msg: String): Unit = println(Console.RED + s"      [X] $msg" + Console.RESET)
+    println("\n      [Check Correctness] Validating Histogram-k=n Result (reducers' rows)...")
+    val parts = jobResultRDD.glom().collect()
+    val real = parts.flatMap(_.filter(_._1 != Int.MaxValue))
+    val expected = inKeys.groupBy(identity).map { case (k, a) => (k, a.length) }
+
+    // H1: the counts sum to n.
+    val total = real.map(_._2(1).toLong).sum
+    if (total == inKeys.length.toLong) ok(s"Histogram-k=n Check 1 Passed: the counts sum to n = $total.")
+    else bad(s"Histogram-k=n Check 1 Failed: the counts sum to $total, expected ${inKeys.length}.")
+
+    // H2: every distinct input key is emitted exactly once, across all reducers.
+    val keys = real.map(_._1)
+    val dup = keys.length - keys.distinct.length
+    if (dup == 0 && keys.length == expected.size && keys.forall(expected.contains))
+      ok(s"Histogram-k=n Check 2 Passed: ${keys.length} distinct keys, each emitted exactly once.")
+    else bad(s"Histogram-k=n Check 2 Failed: expected ${expected.size} keys, got ${keys.length} rows ($dup duplicates).")
+
+    // H3: every key carries exactly its input frequency.
+    val wrong = real.count { case (k, row) => expected.getOrElse(k, -1) != row(1).toInt }
+    if (wrong == 0) ok("Histogram-k=n Check 3 Passed: every key's count equals its input frequency.")
+    else bad(s"Histogram-k=n Check 3 Failed: $wrong key(s) carry a wrong count.")
+
+    // H4: each reducer emits its real rows in key order (dummy rows between them), and as many rows as it
+    //     received pairs (printed).
+    val ordered = parts.forall { p =>
+      val r = p.filter(_._1 != Int.MaxValue)
+      r.indices.drop(1).forall(i => r(i - 1)._1 < r(i)._1)
+    }
+    if (ordered) ok(s"Histogram-k=n Check 4 Passed: per reducer, the real rows are in key order (rows per reducer: ${parts.map(_.length).mkString(", ")}).")
+    else bad("Histogram-k=n Check 4 Failed: a reducer's real rows are not in key order.")
+  }
+
   def checkGlobalSort(jobResultRDD: RDD[(Int, Array[String])], inKeys: Array[Int]): Unit = {
     println("\n      [Check Correctness] Validating GlobalSort Result...")
     var passed = true
