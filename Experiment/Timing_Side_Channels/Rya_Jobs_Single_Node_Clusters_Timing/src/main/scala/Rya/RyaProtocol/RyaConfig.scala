@@ -50,6 +50,8 @@ object RyaConfig {
     // Histogram method: OHIST (Algorithms 1-3) or the single-sort Sort+Align.
     // HistogramMethod reads the same property; this copy is for reporting.
     val ohistMethod = prop("OHIST_METHOD", "ohist").toLowerCase.trim
+    // OALLOC_SECURITY / LAMBDA, rejected early if misspelled; OALLOC reads them again in every executor.
+    OALLOC.requireValidOptions()
     
     // Dynamically loads NUM_WEAVERS and NUM_REDUCERS set by the NumNodes loop
     val numWeavers = prop("NUM_WEAVERS", "4").toInt
@@ -115,6 +117,10 @@ object RyaConfig {
       println(f"[Config] BATCH_SIZES          : $k")
       println(f"[Config] NUM_BATCH            : $nBatches")
       println(Console.YELLOW + f"[Config] ALPHA                : $alpha" + Console.RESET)
+      println(Console.YELLOW + f"[Config] BITONIC_VERSION      : ${if (RecursiveBitonicSort.enabled) "recursive" else "padded"}" + Console.RESET)
+      println(Console.YELLOW + f"[Config] OALLOC_SECURITY      : ${OALLOC.security}" +
+              (if (OALLOC.lambdaOn) f"   (LAMBDA = ${OALLOC.lambda}%.0f: C(lambda) pairs per weaver-reducer pair)"
+               else "   (quotas split n_r exactly, Next-Fit keeps a reserve)") + Console.RESET)
       println(f"[Config] SPARK_COMPRESSION    : ${sys.props.getOrElse("SPARK_COMPRESSION", "false")}   (shuffle / spill / broadcast / rdd; off because compressed length leaks the key distribution)")
       println(f"[Config] STORE_IN_CACHE       : $storeInCache")
       println(f"[Config] CHECK_CORRECT        : $checkCorrectness")

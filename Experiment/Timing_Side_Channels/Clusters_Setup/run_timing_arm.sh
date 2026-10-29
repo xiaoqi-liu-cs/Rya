@@ -68,8 +68,10 @@ case "$arm" in
     project="$here/../Rya_Jobs_Single_Node_Clusters_Timing"; jar="$project/target/scala-2.12/RyaJobs.jar"
     main_class=Rya.RyaJobs; result_root="$project"
     log4j="$project/spark-log4j.properties"
-    executor_props='-DOSORT_ALGO=bitonic -DBITONIC_BLOCK_KB=256 -DOCOMPACT_ALGO=orcompact -DOSHUFFLE_ALGO=orshuffle -DOHIST_METHOD=OHIST'
-    driver_props=(-DOSORT_ALGO=bitonic -DBITONIC_BLOCK_KB=256 -DOCOMPACT_ALGO=orcompact -DOSHUFFLE_ALGO=orshuffle -DOHIST_METHOD=OHIST -DBATCH_SIZE=numUniqueKeys)
+    # BITONIC_VERSION, OALLOC_SECURITY and LAMBDA: [Configure Rya] of run_Clusters_Timing.sh / TEST.sh.
+    rya_props="-DBITONIC_VERSION=${BITONIC_VERSION:-recursive} -DOALLOC_SECURITY=${OALLOC_SECURITY:-lambda} -DLAMBDA=${LAMBDA:-20}"
+    executor_props="-DOSORT_ALGO=bitonic -DBITONIC_BLOCK_KB=256 -DOCOMPACT_ALGO=orcompact -DOSHUFFLE_ALGO=orshuffle -DOHIST_METHOD=OHIST $rya_props"
+    driver_props=(-DOSORT_ALGO=bitonic -DBITONIC_BLOCK_KB=256 -DOCOMPACT_ALGO=orcompact -DOSHUFFLE_ALGO=orshuffle -DOHIST_METHOD=OHIST -DBATCH_SIZE=numUniqueKeys $rya_props)
     ;;
   weave)
     project="$here/../Baseline_Weave_Jobs_Single_Node_Clusters_Timing"; jar="$project/target/scala-2.12/WeaveJobs.jar"
@@ -112,6 +114,9 @@ mkdir -p "$run_dir/result_plot"
 echo "[Run] $run_dir"
 echo "[Config] arm=$arm mode=$mode rows=2^$rows_power keys=2^$keys_power repetitions=$repetitions executor-heap=$executor_heap driver-heap=$driver_heap"
 echo "[Config] input=$input_files"
+if [[ "$arm" == rya ]]; then
+  echo "[Config] rya: BITONIC_VERSION=${BITONIC_VERSION:-recursive} OALLOC_SECURITY=${OALLOC_SECURITY:-lambda} LAMBDA=${LAMBDA:-20}"
+fi
 export SPARK_HOME="$spark_home" SPARK_CONF_DIR="$runtime/conf" SPARK_LOCAL_IP=127.0.0.1
 real_java="$(readlink -f "$(command -v java)")"
 common_java=(

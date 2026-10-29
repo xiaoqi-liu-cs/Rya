@@ -3,10 +3,10 @@ package Rya
 // =================================================================================================
 // Bitonic sort on ARBITRARY sizes, selected by -DBITONIC_VERSION=recursive (OSORT_ALGO=bitonic only).
 //
-//   BITONIC_VERSION = "padded"    (default) Rya's iterative bitonic sorts, unchanged: BitonicSort,
+//   BITONIC_VERSION = "recursive" (default) this object: no padding of sizes that are not a power of two.
+//   BITONIC_VERSION = "padded"    Rya's iterative bitonic sorts, unchanged: BitonicSort,
 //                                 BitonicSort_KeyCounterPair, BitonicSort_Record pad the input to the next
 //                                 power of two.
-//   BITONIC_VERSION = "recursive" this object: no padding of sizes that are not a power of two.
 //
 // Copied from Experiment/Sort+Align_vs_SODA (SortAlignVsSODASpark/Primitives/ObliviousSort/OSort.scala,
 // OSORT_IMPL=recursive there), an element-level port of the SODA authors' SortHelper (flare, branch
@@ -28,8 +28,11 @@ package Rya
 // =================================================================================================
 object RecursiveBitonicSort {
 
-  // -DBITONIC_VERSION=padded|recursive, read like OSORT_ALGO.
-  def enabled: Boolean = sys.props.getOrElse("BITONIC_VERSION", "padded").trim.equalsIgnoreCase("recursive")
+  // -DBITONIC_VERSION=recursive|padded, read like OSORT_ALGO; unset or empty selects "recursive".
+  def enabled: Boolean = {
+    val v = sys.props.getOrElse("BITONIC_VERSION", "").trim
+    v.isEmpty || v.equalsIgnoreCase("recursive")
+  }
 
   def sort(a: Array[Int]): Unit = sortI(a, 0, a.length, asc = true)
   def sort(a: Array[Long]): Unit = sortL(a, 0, a.length, asc = true)

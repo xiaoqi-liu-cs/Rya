@@ -7,7 +7,7 @@ This directory contains the Rya and Weave single-node Spark Standalone timing ex
 - `Rya_Jobs_Single_Node_Clusters_Timing/`: Rya Scala source, build files, arm launcher, and editable `TEST.sh`.
 - `Baseline_Weave_Jobs_Single_Node_Clusters_Timing/`: Weave Scala source, build files, arm launcher, and editable `TEST.sh`.
 - `Clusters_Setup/`: local Master/Worker lifecycle, common arm runner, executor wrapper, and SGX manifest.
-- `run_Clusters_Timing.sh`: the six-group chain.
+- `run_Clusters_Timing.sh`: the group chain (Rya G1-G3 by default; `TIMING_ARMS="weave rya"` for the six-group chain).
 
 ## Experiment design
 
@@ -24,7 +24,7 @@ The server campaign uses `2^27` rows, `2^20` keys, `alpha=2.0`, four one-core wo
 | 2 | identical10%, identical20%, identical40% |
 | 3 | identical5%, identical15%, identical25%, identical35%, identical45% |
 
-The chain order is Weave G1 → Rya G1 → Weave G2 → Rya G2 → Weave G3 → Rya G3.
+By default the chain runs Rya only: Rya G1 → Rya G2 → Rya G3. `TIMING_ARMS="weave rya"` runs the original order Weave G1 → Rya G1 → Weave G2 → Rya G2 → Weave G3 → Rya G3.
 
 ## Input data and dependencies
 
@@ -36,13 +36,16 @@ The SGX manifest mounts this directory into each executor enclave. The manifest'
 
 Java 17, Spark 3.2.2, Scala/sbt are required. SGX runs also need Gramine and access to `/dev/sgx_enclave`. `SPARK_HOME` defaults to `/opt/spark`. The arm runner uses `SBT_BIN` if set, otherwise `/opt/sbt/bin/sbt` or an `sbt` executable on `PATH`. It builds an assembly JAR on demand when the JAR is missing or older than its Scala sources.
 
-## Run the six-group chain
+## Run the chain
 
 From this `Timing_Side_Channels` directory:
 
 ```bash
-./run_Clusters_Timing.sh sgx 27 20 6
+./run_Clusters_Timing.sh sgx 27 20 6                          # Rya G1 -> Rya G2 -> Rya G3
+TIMING_ARMS="weave rya" ./run_Clusters_Timing.sh sgx 27 20 6  # the six-group chain with Weave
 ```
+
+Rya runs the revised OALLOC (paper Alg. 5) with the settings of the `[Configure Rya]` part of `run_Clusters_Timing.sh`: `BITONIC_VERSION="recursive"`, `OALLOC_SECURITY="lambda"` (every weaver sends `C(lambda)` pairs to every reducer, Thm. 5.4) and `LAMBDA="20"`; Step 1 sends every pair to the weaver an independent w-sided die picks (paper Sec. 5.1). `Clusters_Setup/run_timing_arm.sh` passes the three settings to the driver and to every executor, and they can also be set in the environment, e.g. `LAMBDA=40 ./run_Clusters_Timing.sh sgx 27 20 6`. `result.csv` records them after `OSORT_ALGO`.
 
 The defaults are a 25 GiB executor heap and a 32 GiB enclave per executor; override them with `TIMING_EXECUTOR_HEAP` and `TIMING_ENCLAVE_SIZE`. The Master and driver remain native.
 
@@ -52,7 +55,7 @@ To resume from a group, pass its name as the fifth argument:
 ./run_Clusters_Timing.sh sgx 27 20 6 rya1
 ```
 
-Valid starting points are `weave1`, `rya1`, `weave2`, `rya2`, `weave3`, and `rya3`. Use `Ctrl+C` to end a chain; `Ctrl+Z` merely suspends the shell, Master, Workers, and executors while leaving resources occupied.
+Valid starting points are the groups of the chain: `rya1`, `rya2`, `rya3` (and `weave1`, `weave2`, `weave3` with `TIMING_ARMS="weave rya"`). Use `Ctrl+C` to end a chain; `Ctrl+Z` merely suspends the shell, Master, Workers, and executors while leaving resources occupied.
 
 ## One-file native tests
 

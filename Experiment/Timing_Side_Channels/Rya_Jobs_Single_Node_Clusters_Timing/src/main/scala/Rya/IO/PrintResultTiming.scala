@@ -142,6 +142,8 @@ object PrintResult {
               f"${tail(w)}%10.4f s ${other}%10.4f s")
     }
     println("    BUILD/PACK excludes iterator pulls. OTHER includes work between checkpoints and bookkeeping.")
+    println("    OALLOC: BUILD/PACK = Next-Fit, reading the reals, their destinations and the dummies; SORT = OSORT of the")
+    println("    n_w reals + the reverse compaction; SPLIT/SCAN = the cut into the r partitions.")
   }
 
   private def printPhaseBlock(phases: Seq[PhaseTime], reducer: PhaseTime): Unit = {

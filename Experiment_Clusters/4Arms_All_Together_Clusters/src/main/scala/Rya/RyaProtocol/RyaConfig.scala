@@ -115,6 +115,8 @@ object RyaConfig {
     require(beta > 0.0 && beta <= 1.0, s"BETA must be in (0, 1], got $beta")
     val globalSeed = prop("GLOBAL_SEED", "42").toLong
     val bitonicVersion = if (RecursiveBitonicSort.enabled) "recursive" else "padded"
+    // OALLOC_SECURITY / LAMBDA, rejected early if misspelled; OALLOC reads them again in every executor.
+    OALLOC.requireValidOptions()
 
     val checkCorrectness = prop("CHECK_CORRECTNESS", "true").toBoolean
     val saveResult = prop("SAVE_RESULT", "true").toBoolean
@@ -179,6 +181,9 @@ object RyaConfig {
       println(f"[Config] NUM_BATCH            : $nBatches")
       println(Console.YELLOW + f"[Config] ALPHA                : $alpha" + Console.RESET)
       println(Console.YELLOW + f"[Config] BITONIC_VERSION      : $bitonicVersion" + Console.RESET)
+      println(Console.YELLOW + f"[Config] OALLOC_SECURITY      : ${OALLOC.security}" +
+              (if (OALLOC.lambdaOn) f"   (LAMBDA = ${OALLOC.lambda}%.0f: C(lambda) pairs per weaver-reducer pair)"
+               else "   (quotas split n_r exactly, Next-Fit keeps a reserve)") + Console.RESET)
       println(Console.YELLOW + f"[Config] SAMPLING             : $sampling" +
               (if (sampling) f"   (sampled histogram: BETA = $beta, GLOBAL_SEED = $globalSeed; " +
                              s"local histogram by $samplingMethod)"   // SAMPLING_METHOD

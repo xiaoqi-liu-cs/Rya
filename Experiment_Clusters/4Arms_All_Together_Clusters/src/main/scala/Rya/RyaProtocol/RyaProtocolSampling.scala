@@ -16,8 +16,9 @@ case class SampledDiag(
     beta: Double,
     histPadding: Boolean,
     nrGlobal: Int,            // n_r = ceil(alpha * n / r)
-    capacity: Int,            // SampledHistogram.sampledCapacity(n_r, w, beta)
-    quotaTotal: Int           // n_r: pairs every reducer receives
+    capacity: Int,            // Next-Fit capacity: n_r (OALLOC_SECURITY=lambda) or SampledHistogram.sampledCapacity
+    quotaTotal: Int,          // pairs every reducer receives: w * C~(lambda), or n_r (OALLOC_SECURITY=off)
+    weaverSizes: Array[Int]   // n_w of every weaver (Step 1 is random, so n_w is Binomial(n, 1/w))
 )
 
 // =================================================================================================
@@ -30,12 +31,14 @@ case class SampledDiag(
 //                  collects the w local histograms and broadcasts their concatenation: it relays the
 //                  messages of "each weaver broadcasts its small histogram to the others" and merges
 //                  nothing itself.
-//   job 2 (eager)  each weaver builds h-hat (3.2), runs Next-Fit (3.3) and counts its real keys per
-//                  reducer (3.4a); it returns last_key and its r counts (2r Ints, fixed size). The
-//                  driver sums the counts: real_counts, exact, for Global Median.
-//   job 3 (lazy)   OALLOCSampling (3.4) and the shuffle to the reducers, run by the reducer job.
-// Timing: reading keys -> OHIST_IN; sampling, local histogram and h-hat -> OHIST; Next-Fit, the real
-// counts and the allocation -> OALLOC, as Next-Fit is OALLOC's Phase 1 in RyaProtocol.
+//   job 2 (eager)  each weaver builds h-hat (3.2) and runs Next-Fit (3.3); it returns last_key and n_w
+//                  (r + 1 Ints, fixed size).
+//   job 3 (lazy)   OALLOCSampling (3.4) and the shuffle to the reducers, run by the reducer job. OALLOCSampling
+//                  counts this weaver's reals per reducer after its OSORT (Alg. 6 L10) and returns them; the
+//                  driver sums them (real_counts, exact) for Global Median and for CHECK_CORRECTNESS, after
+//                  running OALLOC's map stage first (OALLOC.realCountsFromOALLOC).
+// Timing: reading keys -> OHIST_IN; sampling, local histogram and h-hat -> OHIST; Next-Fit and the
+// allocation -> OALLOC, as Next-Fit is OALLOC's Phase 1 in RyaProtocol.
 // =================================================================================================
 object RyaProtocolSampling {
 
@@ -58,11 +61,25 @@ object RyaProtocolSampling {
     // PUBLIC sizes.
     val padLocal = SampledHistogram.paddedLength(beta, nGlobalTotal, numWeavers)        // P
     val nr_global = math.ceil(config.alpha * nGlobalTotal / numReducers).toInt         // n_r, as in OALLOC
-    // No DELTA: every reducer receives exactly n_r pairs, as without sampling; the head-room for the sampling
-    // error is a reserve inside n_r (SampledHistogram.sampledCapacity).
-    val capacity = SampledHistogram.sampledCapacity(nr_global, numWeavers, beta)        // Next-Fit capacity
-    val quotaTotal = nr_global                                                          // pairs per reducer
+    // OALLOC_SECURITY=lambda (Thm. 5.6, Alg. 6 L9): Next-Fit packs h-hat up to n_r, every reducer has room for
+    // n_r~ = n_r + 2 eps and every pair carries C~(lambda) = ceil(n_r~/w + s~(lambda)) pairs.
+    // OALLOC_SECURITY=off: no DELTA, every reducer receives exactly n_r pairs, as without sampling; the head-room for
+    // the sampling error is a reserve inside n_r (SampledHistogram.sampledCapacity).
+    val lambdaOn = OALLOC.lambdaOn
+    val nrTilde = if (lambdaOn) OALLOC.sampledNrTilde(nr_global, nGlobalTotal, beta, OALLOC.lambda) else nr_global.toLong
+    val pairQuotaLam = if (lambdaOn) OALLOC.pairQuotaLambda(nrTilde, numWeavers, OALLOC.lambda) else 0
+    val capacity =                                                                      // Next-Fit capacity
+      if (lambdaOn) nr_global else SampledHistogram.sampledCapacity(nr_global, numWeavers, beta)
+    val quotaTotal = nr_global                                                          // OALLOC_SECURITY=off: pairs per reducer
     val alpha = config.alpha
+    // Pairs every reducer receives, for the check: w * C~(lambda), or n_r.
+    val pairsPerReducer = if (lambdaOn) numWeavers * pairQuotaLam else quotaTotal
+    if (lambdaOn)
+      println(f"      [OALLOC_SECURITY=lambda] lambda = ${OALLOC.lambda}%.0f: n_r = $nr_global, n_r~ = n_r + 2 eps = $nrTilde, " +
+              f"C~(lambda) = $pairQuotaLam per pair, $pairsPerReducer per reducer " +
+              f"(${(pairsPerReducer.toDouble / nr_global - 1) * 100}%.2f%% above n_r)")
+    // Random distribution (paper Sec. 5.1), as in RyaProtocol: one SecureRandom seed per run.
+    val diceSeed = OALLOC.newDiceSeed()
 
     // ===============================================================================================
     // Step 1: Random Shuffle (Mapper -> Weavers)   [copy of RyaProtocol, unchanged]
@@ -73,6 +90,8 @@ object RyaProtocolSampling {
       val chunkSize = 100000 // Process 100k records at a time to prevent JVM OOM
       val buffer = new Array[(Int, (Int, Array[Byte]))](chunkSize)
       val rand = new scala.util.Random(42 ^ mIdx)
+      // This mapper's die (as RyaProtocol)
+      val dice = OALLOC.dice(diceSeed, mIdx)
       new Iterator[(Int, (Int, Array[Byte]))] {
         var bufferSize = 0 // How many valid items are currently in the buffer
         var bufferPtr = 0  // The pointer to the next item we should emit
@@ -83,9 +102,8 @@ object RyaProtocolSampling {
           while (iter.hasNext && bufferSize < chunkSize) {
             val tupleWithGlobalIdx = iter.next()
             val tuple = tupleWithGlobalIdx._1 // (Key, Record)
-            val globalIdx = tupleWithGlobalIdx._2
-            // [ROUND-ROBIN ROUTING]
-            val targetWeaver = (globalIdx % config.numWeavers).toInt
+            // [RANDOM ROUTING] the die picks the weaver (zipWithIndex kept as in RyaProtocol)
+            val targetWeaver = dice.nextInt(config.numWeavers)
             buffer(bufferSize) = (targetWeaver, tuple)
             bufferSize += 1
           }
@@ -132,11 +150,11 @@ object RyaProtocolSampling {
       }
       val wKeys = wKeysBuilder.result()
       wKeysBuilder.clear()
-      val nW = SampledHistogram.weaverSize(nGlobalTotal, numWeavers, wIdx)
-      if (wKeys.length != nW)
-        throw new IllegalStateException(s"weaver $wIdx received ${wKeys.length} keys, expected $nW")
-      // 3.1: exactly s_w = ceil(beta * n_w) keys, then the local histogram of P entries.
-      val sample = SampledHistogram.sampleKeys(wKeys, SampledHistogram.sampleSize(beta, nW), seed ^ wIdx)
+      // n_w is Binomial(n, 1/w) (random distribution), so every weaver samples the PUBLIC s = P keys
+      // (min(P, n_w)), and the local histogram still fits P entries.
+      val sampleCount = math.min(padLocal, wKeys.length)
+      // 3.1: s = min(P, n_w) keys, then the local histogram of P entries.
+      val sample = SampledHistogram.sampleKeys(wKeys, sampleCount, seed ^ wIdx)
       // SAMPLING_METHOD: OHIST without OALIGN (default) or Sort-Count (OSORT + count); OHIST_METHOD applies only when
       // SAMPLING=false.
       val localHist = SampledHistogram.localHistogram(sample, padLocal, samplingMethod)
@@ -165,26 +183,32 @@ object RyaProtocolSampling {
       val startHat = System.nanoTime()
       val hHat = SampledHistogram.globalHistogram(concatBc.value.clone())
       metrics.ohistTimeAcc.add(System.nanoTime() - startHat)
-      // 3.3 Next-Fit (OALLOC's Phase 1 in RyaProtocol) and 3.4a this weaver's real keys per reducer.
+      // 3.3 Next-Fit (OALLOC's Phase 1 in RyaProtocol). This weaver's real keys per reducer are counted by
+      // OALLOCSampling after its OSORT (Alg. 6 L10), so the plan carries n_w only.
       val startFit = System.nanoTime()
       SampledHistogram.requireFits(SampledHistogram.scaledCounts(hHat, beta), numReducers, capacity, alpha)
       val lastKey = SampledHistogram.nextFit(hHat, beta, numReducers, capacity)
-      val realCounts = SampledHistogram.realCountsPerReducer(wKeys, lastKey)
       metrics.oallocTimeAcc.add(System.nanoTime() - startFit)
-      Iterator((wIdx, lastKey, realCounts))
+      Iterator((wIdx, lastKey, wKeys.length))
     }.persist(StorageLevel.MEMORY_AND_DISK_SER)
 
     val plans = planRDD.collect()
     val lastKey = plans(0)._2
     if (!plans.forall(p => java.util.Arrays.equals(p._2, lastKey)))
       throw new IllegalStateException("the weavers computed different last_key arrays from the same h-hat")
-    // real_counts(j): the REAL pairs reducer j receives in total, exact (the sum of the weavers' own counts).
+    // real_counts(j): the REAL pairs reducer j receives in total, exact (the sum of the weavers' own counts),
+    // filled after OALLOC's map stage (Step 3.5) when the reducer job or the check needs it.
     val realCounts = new Array[Int](numReducers)
-    for (p <- plans; j <- 0 until numReducers) realCounts(j) += p._3(j)
+    val weaverSizes = new Array[Int](numWeavers)
+    for (p <- plans) weaverSizes(p._1) = p._3
     localRDD.unpersist(blocking = false)
     localRDD = null
-    println(s"      [RYA 2] n_r = $nr_global pairs per reducer, Next-Fit capacity = $capacity " +
-            s"(n_r minus the reserve for the shuffle deviation and the sampling error)")
+    if (lambdaOn)
+      println(s"      [RYA 2] n_r = $nr_global, Next-Fit capacity = n_r; every reducer receives $pairsPerReducer pairs " +
+              s"(w * C~(lambda), room for n_r~ = $nrTilde reals)")
+    else
+      println(s"      [RYA 2] n_r = $nr_global pairs per reducer, Next-Fit capacity = $capacity " +
+              s"(n_r minus the reserve for the shuffle deviation and the sampling error)")
 
 
     // ===============================================================================================
@@ -192,19 +216,24 @@ object RyaProtocolSampling {
     // ===============================================================================================
     println(s"\n[RYA 3] Executing OALLOC distributed across ${config.numWeavers} Weavers...")
 
+    // Every weaver returns its RealCnt with its partitions (Alg. 5); keyed by weaver, so a recomputed task cannot
+    // count twice.
+    val realCountsAcc = sc.collectionAccumulator[(Int, Array[Int])]("Rya_OALLOC_RealCounts")
+
     var oallocResultRDD = planRDD.zipPartitions(recordsRDD_Shuffled, preservesPartitioning = true) { (planIter, recordsIter) =>
       if (planIter.hasNext) {
-        val (wIdx, wLastKey, wRealCounts) = planIter.next()
+        val (wIdx, wLastKey, wN) = planIter.next()
 
         // ========================================
         // Record CPU +I/O time for OALLOC of local Weaver
         val startOALLOC = System.nanoTime()
 
-        val partitions = OALLOCSampling.runOALLOC(
+        val (partitions, wRealCounts) = OALLOCSampling.runOALLOC(
           recordsIter,
           wLastKey,
-          wRealCounts,
+          wN,
           quotaTotal,
+          pairQuotaLam,
           config.numReducers,
           config.numWeavers,
           numFields,
@@ -212,6 +241,7 @@ object RyaProtocolSampling {
           wIdx,  // Current Weaver ID
           metrics.oallocInAcc
         )
+        realCountsAcc.add((wIdx, wRealCounts))
 
         // End Record time for the current Weaver's OALLOC (CPU + I/O)
         metrics.oallocTimeAcc.add(System.nanoTime() - startOALLOC)
@@ -245,8 +275,17 @@ object RyaProtocolSampling {
     // Step 3.5: Final Distribution via Spark (Merge Reducer Inputs)   [copy of RyaProtocol, unchanged]
     // ===============================================================================================
     println("\n[RYA 3.5] Distributing Records to Final Reducers via Spark...")
-    // Every weaver sends exactly pairQuota(quotaTotal, w, wIdx, j) records to reducer j (OALLOCSampling).
-    val finalReducerRDD = oallocResultRDD.partitionBy(new HashPartitioner(config.numReducers))
+    // Every weaver sends exactly C~(lambda) records to reducer j (pairQuota(quotaTotal, w, wIdx, j) with
+    // OALLOC_SECURITY=off; OALLOCSampling).
+    // Global Median, or CHECK_CORRECTNESS (Sampled Check 5): run OALLOC's map stage first (RyaMapStage; the reducer
+    // job reuses its shuffle output, nothing runs twice) so that the master holds real_counts before the reducers
+    // start; every other job stays one lazy job.
+    val toReducers = oallocResultRDD.partitionBy(new HashPartitioner(config.numReducers))
+    if (OALLOC.needsRealCountsEarly(config.jobType, sampling = true, config.checkCorrectness)) {
+      val total = OALLOC.realCountsFromOALLOC(sc, toReducers, realCountsAcc, numWeavers, numReducers)
+      System.arraycopy(total, 0, realCounts, 0, numReducers)
+    }
+    val finalReducerRDD = toReducers
       .mapPartitions(_.map(_._2), preservesPartitioning = true)
 
     // Free Memory
@@ -255,7 +294,7 @@ object RyaProtocolSampling {
     oallocResultRDD = null
 
     val diag = SampledDiag(concat, lastKey, nGlobalTotal, numWeavers, padLocal, beta, histPadding,
-                           nr_global, capacity, quotaTotal)
+                           nr_global, capacity, pairsPerReducer, weaverSizes)
     (finalReducerRDD, realCounts, diag)
   }
 }

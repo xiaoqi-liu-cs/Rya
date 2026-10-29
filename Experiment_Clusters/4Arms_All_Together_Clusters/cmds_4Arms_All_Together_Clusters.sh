@@ -256,7 +256,9 @@ run_4arms() {
     # property per SparkContext by appending the selected mode to these shared options.
     algo_props=(
         -DOSORT_ALGO="$OSORT_ALGO"
-        -DBITONIC_VERSION="${BITONIC_VERSION:-padded}"
+        -DBITONIC_VERSION="${BITONIC_VERSION:-recursive}"
+        -DOALLOC_SECURITY="${OALLOC_SECURITY:-lambda}"
+        -DLAMBDA="${LAMBDA:-20}"
         -DBITONIC_BLOCK_KB="$BITONIC_BLOCK_KB"
         -DOCOMPACT_ALGO="$OCOMPACT_ALGO"
         -DOSHUFFLE_ALGO="$OSHUFFLE_ALGO"

@@ -382,8 +382,10 @@ object RyaJobsClusters {
   // System properties that are read INSIDE the executors. Executors only get them through
   // spark.executor.extraJavaOptions, and a missing one does not fail: it silently selects the
   // default algorithm.
-  // BITONIC_VERSION is read by RecursiveBitonicSort.enabled inside every OSORT call.
-  val ExecutorSideProps = Seq("OSORT_ALGO", "BITONIC_VERSION", "BITONIC_BLOCK_KB", "OCOMPACT_ALGO", "OSHUFFLE_ALGO", "OHIST_METHOD", "MEMORY_MONITOR")
+  // BITONIC_VERSION is read by RecursiveBitonicSort.enabled inside every OSORT call; OALLOC_SECURITY and LAMBDA by
+  // OALLOC (the per-pair quotas) inside every weaver.
+  val ExecutorSideProps = Seq("OSORT_ALGO", "BITONIC_VERSION", "BITONIC_BLOCK_KB", "OCOMPACT_ALGO", "OSHUFFLE_ALGO", "OHIST_METHOD",
+                              "OALLOC_SECURITY", "LAMBDA", "MEMORY_MONITOR")
 
   def prepareExecutors(numWorkers: Int)(implicit sc: SparkContext): Unit = {
     if (sc.isLocal) return

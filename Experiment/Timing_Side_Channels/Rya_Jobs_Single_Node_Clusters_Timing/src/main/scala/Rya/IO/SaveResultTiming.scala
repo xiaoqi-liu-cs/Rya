@@ -26,14 +26,17 @@ object SaveResult {
     val all = phases :+ reducer
     if (needsHeader) {
       val phaseCols = all.map(p => s"${p.name}_IN(s),${p.name}_CPU(s),${p.name}_OUT(s),${p.name}_TOTAL(s)").mkString(",")
-      fwCsv.write("Baseline,OSORT_ALGO,InputFile,ReducerJob,NumWorkers,Alpha,Repetition," + phaseCols +
+      // BITONIC_VERSION, OALLOC_SECURITY, LAMBDA (empty with OALLOC_SECURITY=off) after OSORT_ALGO; every run has its
+      // own run directory, so no older header is extended.
+      fwCsv.write("Baseline,OSORT_ALGO,BITONIC_VERSION,OALLOC_SECURITY,LAMBDA,InputFile,ReducerJob,NumWorkers,Alpha,Repetition," + phaseCols +
                   ",PROTOCOL_CPU(s),ALL_PHASE_CPU(s),TOTAL_TIME(s),JVM_GC_TIME(s),SHUFFLE_READ_WAIT(s),SHUFFLE_WRITE_DISK(s),SHUFFLE_READ(MB),SHUFFLE_WRITE(MB),MEM_SPILL(MB),DISK_SPILL(MB),SERIALIZATION(s)\n")
     }
 
     val phaseVals = all.map(p => s"${p.in},${p.cpu},${p.out},${p.total}").mkString(",")
     val protocolCpu = phases.map(_.cpu).sum
     val allCpu = protocolCpu + reducer.cpu
-    fwCsv.write(s"Rya,${config.osortAlgo},$currentFileName,${config.jobType},${config.numWeavers},${config.alpha},$repStr," +
+    val bitonicVersion = if (RecursiveBitonicSort.enabled) "recursive" else "padded"
+    fwCsv.write(s"Rya,${config.osortAlgo},$bitonicVersion,${OALLOC.security},${OALLOC.lambdaLabel},$currentFileName,${config.jobType},${config.numWeavers},${config.alpha},$repStr," +
                 s"$phaseVals,$protocolCpu,$allCpu,$totalWallClock,$jvmGCTime,$fetchWaitTime,$writeTime,$shuffleReadMB,$shuffleWriteMB,$memSpillMB,$diskSpillMB,$serTimeSec\n")
     fwCsv.close()
   }

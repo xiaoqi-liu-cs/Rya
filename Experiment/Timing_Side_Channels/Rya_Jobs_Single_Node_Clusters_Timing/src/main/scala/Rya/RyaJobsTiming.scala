@@ -413,12 +413,14 @@ object RyaJobs {
     val registered = sc.statusTracker.getExecutorInfos.length - 1 // exclude driver
     require(registered == numWorkers, s"Expected $numWorkers executors, registered $registered")
     val expectedMode = sys.props.getOrElse("TIMING_EXEC_MODE", "native")
-    val expectedProps = Seq("OSORT_ALGO", "BITONIC_BLOCK_KB", "OCOMPACT_ALGO", "OSHUFFLE_ALGO", "OHIST_METHOD")
+    val expectedProps = Seq("OSORT_ALGO", "BITONIC_VERSION", "BITONIC_BLOCK_KB", "OCOMPACT_ALGO", "OSHUFFLE_ALGO", "OHIST_METHOD",
+                            "OALLOC_SECURITY", "LAMBDA")
       .map(k => s"$k=${sys.props.getOrElse(k, "")}").mkString(" ")
     val reports = sc.parallelize(0 until numWorkers, numWorkers).barrier().mapPartitions { _ =>
       val mode = if (new File("/dev/attestation/attestation_type").exists) "sgx"
                  else if (new File("/dev/attestation").exists) "direct" else "native"
-      val props = Seq("OSORT_ALGO", "BITONIC_BLOCK_KB", "OCOMPACT_ALGO", "OSHUFFLE_ALGO", "OHIST_METHOD")
+      val props = Seq("OSORT_ALGO", "BITONIC_VERSION", "BITONIC_BLOCK_KB", "OCOMPACT_ALGO", "OSHUFFLE_ALGO", "OHIST_METHOD",
+                        "OALLOC_SECURITY", "LAMBDA")
         .map(k => s"$k=${sys.props.getOrElse(k, "")}").mkString(" ")
       runJITWarmup(4, 4, 1.5, 2)
       Iterator((org.apache.spark.SparkEnv.get.executorId, mode, props))
@@ -668,7 +670,7 @@ object RyaJobs {
             println(s"\n[Step 1] Executing RYA Protocol ...")
 
             // finalReducerRDD: (Key, FixedLengthText bytes), already partitioned by reducer
-            var (finalReducerRDD, globalHistogram, realCounts) = RyaProtocol.runRya(recordsBytesRDD, config, numFields, numUniqueKeys, metrics, nGlobalTotal, recordBytes)
+            var (finalReducerRDD, globalHistogram, realCounts, realCountsAcc) = RyaProtocol.runRya(recordsBytesRDD, config, numFields, numUniqueKeys, metrics, nGlobalTotal, recordBytes)
 
             // In industry, DO NOT persist an RDD unless it is strictly consumed by MULTIPLE downstream actions.
             // finalReducerRDD will be used in checkCorrectness, thus we persist it to prevent recomputations of Weave Protocol.
@@ -718,6 +720,13 @@ object RyaJobs {
 
             // Using Thread.sleep(2000) guarantees the asynchronous SparkListener threads have enough time to flush the final GC and Shuffle metrics
             Thread.sleep(2000)
+
+            // real_counts for the per-worker report (REALS_OWNED), after the timed region: the weavers' RealCnt,
+            // gathered while OALLOC ran in the job above (Global Median summed them before its reducers started).
+            if (!OALLOC.needsRealCountsEarly(config.jobType)) {
+              val total = OALLOC.sumRealCounts(realCountsAcc, config.numWeavers, config.numReducers)
+              if (total != null) System.arraycopy(total, 0, realCounts, 0, config.numReducers)
+            }
 
 
             // ===============================================================================================

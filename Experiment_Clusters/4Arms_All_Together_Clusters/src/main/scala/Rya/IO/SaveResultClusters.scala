@@ -28,9 +28,10 @@ object SaveResultClusters {
     val all = phases :+ reducer
     if (needsHeader) {
       val phaseCols = all.map(p => s"${p.name}_IN(s),${p.name}_CPU(s),${p.name}_OUT(s),${p.name}_TOTAL(s)").mkString(",")
-      // BITONIC_VERSION after OSORT_ALGO, SAMPLING,HIST_PADDING,BETA,GLOBAL_SEED after
-      // NUM_UNIQUE_KEYS - archive an older result.csv first.
-      fwCsv.write("Baseline,OSORT_ALGO,BITONIC_VERSION,OHIST_METHOD,SAMPLING_METHOD,NUM_UNIQUE_KEYS,SAMPLING,HIST_PADDING,BETA,GLOBAL_SEED,InputFile,ReducerJob,NumWorkers,Alpha,Repetition," + phaseCols +
+      // BITONIC_VERSION after OSORT_ALGO, OALLOC_SECURITY,LAMBDA after BITONIC_VERSION (LAMBDA is empty with
+      // OALLOC_SECURITY=off), SAMPLING,HIST_PADDING,BETA,GLOBAL_SEED after NUM_UNIQUE_KEYS - archive an older
+      // result.csv first.
+      fwCsv.write("Baseline,OSORT_ALGO,BITONIC_VERSION,OALLOC_SECURITY,LAMBDA,OHIST_METHOD,SAMPLING_METHOD,NUM_UNIQUE_KEYS,SAMPLING,HIST_PADDING,BETA,GLOBAL_SEED,InputFile,ReducerJob,NumWorkers,Alpha,Repetition," + phaseCols +
                   ",PROTOCOL_CPU(s),ALL_PHASE_CPU(s),TOTAL_TIME(s),JVM_GC_TIME(s),SHUFFLE_READ_WAIT(s),SHUFFLE_WRITE_DISK(s),SHUFFLE_READ(MB),SHUFFLE_WRITE(MB),MEM_SPILL(MB),DISK_SPILL(MB),SERIALIZATION(s)\n")
     }
 
@@ -42,7 +43,7 @@ object SaveResultClusters {
     // every other run (SAMPLING=false, and the histogram job) OHIST_METHOD and an empty SAMPLING_METHOD.
     val ohistMethod = if (config.sampling) "" else config.ohistMethod
     val samplingMethod = if (config.sampling) config.samplingMethod else ""
-    fwCsv.write(s"Rya,${config.osortAlgo},${config.bitonicVersion},$ohistMethod,$samplingMethod,$numUniqueKeys,${config.sampling},${config.histPadding},${config.beta},${config.globalSeed},$currentFileName,${config.jobType},${config.numWeavers},${config.alpha},$repStr," +
+    fwCsv.write(s"Rya,${config.osortAlgo},${config.bitonicVersion},${OALLOC.security},${OALLOC.lambdaLabel},$ohistMethod,$samplingMethod,$numUniqueKeys,${config.sampling},${config.histPadding},${config.beta},${config.globalSeed},$currentFileName,${config.jobType},${config.numWeavers},${config.alpha},$repStr," +
                 s"$phaseVals,$protocolCpu,$allCpu,$totalWallClock,$jvmGCTime,$fetchWaitTime,$writeTime,$shuffleReadMB,$shuffleWriteMB,$memSpillMB,$diskSpillMB,$serTimeSec\n")
     fwCsv.close()
   }

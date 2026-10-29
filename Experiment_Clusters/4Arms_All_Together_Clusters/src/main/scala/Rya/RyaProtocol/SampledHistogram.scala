@@ -5,8 +5,9 @@ package Rya
 // declared as k = n (NUM_UNIQUE_KEYS="=n"): there the dense k-slot histogram of OHIST / Sort+Align, and
 // the w * k histogram exchange behind it, are replaced by a small sample. Steps (2026-10-26):
 //
-//   3.1  every weaver samples exactly s_w = ceil(BETA * n_w) of its n_w keys and builds a local histogram of
-//        the sample by SAMPLING_METHOD, both with the recursive bitonic sort:
+//   3.1  every weaver samples s = min(P, n_w) of its n_w keys (P public, below; n_w is Binomial(n, 1/w) under
+//        the random distribution of Step 1) and builds a local histogram of the sample by SAMPLING_METHOD, both
+//        with the recursive bitonic sort:
 //          "ohist_without_oalign" (default; paper Sec. 5.5 step (2)): OHIST lines 1-8 without OALIGN
 //                                 (OHISTWithoutOALIGN): OLABEL + OBINSUM, entry i = final bin RevLex(i);
 //          "sort+count":          OSORT the sample, then one scan (Sort+Align's steps 1-2 without
@@ -23,15 +24,16 @@ package Rya
 //        the sampled key k, last_key(j) = k - 1, so every key below k stays on j and the key order across
 //        reducers is kept for globalsort / globalmedian. A reducer that is never closed keeps a virtual
 //        last key Int.MaxValue - r + j, above every real key.
-//   3.4  each weaver counts its own real keys per reducer (r registers) for the per-pair dummies;
-//        the balanced allocation itself is OALLOCSampling. Every reducer receives exactly n_r pairs (no
-//        DELTA); Next-Fit packs up to sampledCapacity, which reserves room for the sampling error.
+//   3.4  the balanced allocation is OALLOCSampling: it counts this weaver's real keys per reducer after its
+//        OSORT. OALLOC_SECURITY=lambda: Next-Fit packs up to n_r and every pair carries C~(lambda), computed from
+//        n_r~ = n_r + 2 eps (OALLOC.sampledNrTilde). OALLOC_SECURITY=off: every reducer receives exactly n_r pairs
+//        (no DELTA); Next-Fit packs up to sampledCapacity, which reserves room for the sampling error.
 //
 // One histogram entry is a Long: key in the high 32 bits, count in the low 32 bits. A dummy entry is
 // (Int.MaxValue, 0), so it sorts behind every real key. Keys are non-negative (Rya's precondition).
 //
 // Obliviousness: the sampling decisions read only the PRG and two counters; every scan below has a
-// public length (s_w, P, w * P, n_w) and selects with masks; OSORT, OLABEL and OBINSUM are Rya's oblivious
+// public length (s, P, w * P, n_w) and selects with masks; OSORT, OLABEL and OBINSUM are Rya's oblivious
 // primitives. With HIST_PADDING=false the lengths w * P become sum_w K_w (K_w = distinct keys in weaver
 // w's sample), which is the leak that option accepts.
 // =================================================================================================
@@ -43,10 +45,10 @@ object SampledHistogram {
   @inline private def pack(key: Int, count: Long): Long = (key.toLong << 32) | (count & 0xFFFFFFFFL)
 
   /**
-   * The two sorts of the sampled histogram (the sample, s_w keys; the concatenation, w * P or sum_w K_w entries)
+   * The two sorts of the sampled histogram (the sample, s keys; the concatenation, w * P or sum_w K_w entries)
    * have public lengths that are not powers of two by construction, so with OSORT_ALGO=bitonic they always use
-   * the recursive bitonic sort, which does not pad. BITONIC_VERSION applies to every other sort (OALLOC, the
-   * reducers, the k-slot histograms), whose arrays are powers of two and where the padded sort measured faster.
+   * the recursive bitonic sort, which does not pad. BITONIC_VERSION (default "recursive") applies to every other
+   * sort (OALLOC, the reducers, the k-slot histograms).
    */
   private def bitonic: Boolean = sys.props.getOrElse("OSORT_ALGO", "bitonic").toLowerCase == "bitonic"
   private def sortInts(a: Array[Int]): Unit = if (bitonic) RecursiveBitonicSort.sort(a) else OSORT.runOSORT(a)
@@ -54,9 +56,6 @@ object SampledHistogram {
 
   /** s = ceil(beta * n), at most n: the PUBLIC sample size of a weaver holding n keys. */
   def sampleSize(beta: Double, n: Int): Int = math.min(n, math.ceil(beta * n).toInt)
-
-  /** Pairs weaver wIdx receives from Step 1's round-robin: ceil((n - wIdx) / w). PUBLIC. */
-  def weaverSize(n: Int, numWeavers: Int, wIdx: Int): Int = (n - wIdx + numWeavers - 1) / numWeavers
 
   /** P: the PUBLIC length every local sampled histogram is padded to, ceil(beta * ceil(n / w)). */
   def paddedLength(beta: Double, n: Int, numWeavers: Int): Int = sampleSize(beta, (n + numWeavers - 1) / numWeavers)
@@ -98,7 +97,7 @@ object SampledHistogram {
   def localHistogram(sample: Array[Int], padTo: Int): Array[Long] = {
     val s = sample.length
     require(s <= padTo, s"sample of $s keys does not fit the public length $padTo")
-    sortInts(sample)                                  // recursive bitonic: s_w is not a power of two
+    sortInts(sample)                                  // recursive bitonic: s is not a power of two
     val out = new Array[Long](padTo)
     var run = 0L
     var i = 0
@@ -240,30 +239,5 @@ object SampledHistogram {
       i += 1
     }
     lastKey
-  }
-
-  // ===============================================================================================
-  // 3.4a  This weaver's real keys per reducer: key goes to the first reducer j with key <= last_key(j),
-  //       the rule OALLOC's extraction uses. r branchless comparisons per key.
-  // ===============================================================================================
-  def realCountsPerReducer(keys: Array[Int], lastKey: Array[Int]): Array[Int] = {
-    val r = lastKey.length
-    val counts = new Array[Int](r)
-    var i = 0
-    while (i < keys.length) {
-      val key = keys(i).toLong
-      var found = 0
-      var j = 0
-      while (j < r) {
-        val diff = key - lastKey(j).toLong - 1L
-        val isLessEq = (diff >>> 63).toInt
-        val m = isLessEq & (1 - found)
-        counts(j) += m
-        found |= m
-        j += 1
-      }
-      i += 1
-    }
-    counts
   }
 }

@@ -32,6 +32,20 @@ NUM_WORKERS=4
 # checking, and saving reducer output are disabled.
 # The common launcher builds the assembly JAR only when missing or outdated.
 
+# -------------------- [Configure Rya] --------------------
+# Rya only (the Weave arm ignores them). Clusters_Setup/run_timing_arm.sh passes them to the driver and to every
+# executor, and the driver checks that every executor sees the same values.
+# BITONIC_VERSION: "recursive" (default) bitonic sort on arbitrary sizes, no padding to a power of two;
+#                  "padded" pads every sort to the next power of two.
+# OALLOC_SECURITY (Step 3, OALLOC):
+#   "lambda"  (default) the paper's padding (Thm. 5.4): Next-Fit fills up to n_r, every weaver sends
+#             C(lambda) = ceil(n_r/w + sqrt(4*lambda*n_r/w) + 2*lambda) pairs to every reducer.
+#   "off"     the per-pair quotas split n_r exactly; Next-Fit keeps a 6-sigma reserve inside n_r.
+# LAMBDA: statistical security parameter of OALLOC_SECURITY="lambda" (failure probability 2^-LAMBDA).
+export BITONIC_VERSION="${BITONIC_VERSION:-recursive}"
+export OALLOC_SECURITY="${OALLOC_SECURITY:-lambda}"
+export LAMBDA="${LAMBDA:-20}"
+
 # ---------------- [Configure Repetitions] ----------------
 # 1 = one measured run; values >1 exclude the first run as warm-up.
 REPETITIONS="${TIMING_TEST_REPETITIONS:-1}"
@@ -130,6 +144,7 @@ echo "===================================================================="
 echo "3. Starting Rya Timing Job..."
 echo "Input: $input_path"
 echo "Reducer job: perkeymedian; repetitions: $REPETITIONS"
+echo "BITONIC_VERSION: $BITONIC_VERSION; OALLOC_SECURITY: $OALLOC_SECURITY; LAMBDA: $LAMBDA"
 echo "The common runner builds the JAR only if missing or older than its sources."
 "$here/run_Rya_Jobs_Clusters_Timing.sh" "$EXEC_MODE" "$distribution" "$rows_power" "$keys_power" "$REPETITIONS"
 echo "[Done] Rya native single-file test completed."

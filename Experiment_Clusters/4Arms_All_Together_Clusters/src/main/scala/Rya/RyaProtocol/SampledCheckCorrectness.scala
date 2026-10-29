@@ -19,10 +19,12 @@ object SampledCheckCorrectness {
   def checkHistogram(inKeys: Array[Int], d: SampledDiag): Unit = {
     import SampledHistogram._
     val w = d.numWeavers
-    val expectSamples = (0 until w).map(i => sampleSize(d.beta, weaverSize(d.nGlobalTotal, w, i)).toLong).sum
+    // Every weaver samples min(P, n_w) keys (RyaProtocolSampling 3.1; n_w from the random distribution of Step 1).
+    val expectSamples = d.weaverSizes.map(nw => math.min(d.padLocal, nw).toLong).sum
     val real = d.concat.filter(_ != DUMMY)
 
-    // S1: the local histograms hold exactly the s_w samples, and have the public length w * P when padded.
+    // S1: the local histograms hold exactly the min(P, n_w) samples of every weaver, and have the public length
+    //     w * P when padded.
     val total = real.map(e => countOf(e).toLong).sum
     val lenOk = !d.histPadding || d.concat.length == w * d.padLocal
     if (total == expectSamples && lenOk)
@@ -72,7 +74,7 @@ object SampledCheckCorrectness {
     if (java.util.Arrays.equals(reals, realCounts)) ok(s"Sampled Check 5 Passed: real_counts ${realCounts.mkString("[", ", ", "]")} match the reducers' reals.")
     else bad(s"Sampled Check 5 Failed: real_counts ${realCounts.mkString(",")} vs received ${reals.mkString(",")}")
 
-    // A2: every reducer receives exactly n_r pairs, real or dummy.
+    // A2: every reducer receives exactly d.quotaTotal pairs, real or dummy (w * C~(lambda), or n_r).
     val sizes = finalPartitions.map(_.length)
     if (sizes.forall(_ == d.quotaTotal)) ok(s"Sampled Check 6 Passed: every reducer received exactly ${d.quotaTotal} pairs.")
     else bad(s"Sampled Check 6 Failed: reducer sizes ${sizes.mkString(",")}, expected ${d.quotaTotal} each.")

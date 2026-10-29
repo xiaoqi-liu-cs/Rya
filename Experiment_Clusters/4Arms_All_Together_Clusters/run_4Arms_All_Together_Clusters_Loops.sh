@@ -46,6 +46,9 @@ export SAMPLING1="true"                      # k unknown (k = n): sampled histog
 export HIST_PADDING1="true"	                 # Only with SAMPLING1="true"; see HIST_PADDING below
 export SAMPLING_METHOD1="ohist_without_oalign" # Only with SAMPLING1="true"; see SAMPLING_METHOD below
 export VALUE_COLUMN_INDEX1="1"               # [Fallback to prevent NullPointer/Parse errors]
+export BITONIC_VERSION1="recursive"         # Rya only; see BITONIC_VERSION below
+export OALLOC_SECURITY1="lambda"            # Rya only; see OALLOC_SECURITY in [Configure Rya]
+export LAMBDA1="20"                         # Rya only, with OALLOC_SECURITY1="lambda"; see LAMBDA in [Configure Rya]
 export NUM_WORKERS1="8,16,32"
 export EXPERIMENTS1="Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark"
 
@@ -60,6 +63,9 @@ export SAMPLING2="false"                     # k known and small: exact histogra
 export HIST_PADDING2="false"	             # Only with SAMPLING2="true"; see HIST_PADDING below
 export SAMPLING_METHOD2=""                   # Only with SAMPLING2="true"; see SAMPLING_METHOD below
 export VALUE_COLUMN_INDEX2="1"               # [Fallback to prevent NullPointer/Parse errors]
+export BITONIC_VERSION2="recursive"          # see BITONIC_VERSION below
+export OALLOC_SECURITY2="lambda"             # see OALLOC_SECURITY in [Configure Rya]
+export LAMBDA2="20"                          # with OALLOC_SECURITY2="lambda"; see LAMBDA in [Configure Rya]
 export NUM_WORKERS2="8,16,32"
 export EXPERIMENTS2="Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark"
 
@@ -74,6 +80,9 @@ export SAMPLING3="true"                      # k unknown (k = n): sampled histog
 export HIST_PADDING3="true"	                 # Only with SAMPLING3="true"; see HIST_PADDING below
 export SAMPLING_METHOD3="ohist_without_oalign" # Only with SAMPLING3="true"; see SAMPLING_METHOD below
 export VALUE_COLUMN_INDEX3="1"               # [Fallback to prevent NullPointer/Parse errors]
+export BITONIC_VERSION3="recursive"          # see BITONIC_VERSION below
+export OALLOC_SECURITY3="lambda"             # see OALLOC_SECURITY in [Configure Rya]
+export LAMBDA3="20"                          # with OALLOC_SECURITY3="lambda"; see LAMBDA in [Configure Rya]
 export NUM_WORKERS3="8,16,32"
 export EXPERIMENTS3="Weave,Rya,Opaque-IntraSort,Opaque-OsortWhole,NativeSpark"
 
@@ -88,6 +97,9 @@ export SAMPLING4="true"                      # k unknown (k = n): sampled histog
 export HIST_PADDING4="true"	                 # Only with SAMPLING4="true"; see HIST_PADDING below
 export SAMPLING_METHOD4="ohist_without_oalign" # Only with SAMPLING4="true"; see SAMPLING_METHOD below
 export VALUE_COLUMN_INDEX4="1"               # [Fallback to prevent NullPointer/Parse errors]
+export BITONIC_VERSION4="recursive"          # see BITONIC_VERSION below
+export OALLOC_SECURITY4="lambda"             # see OALLOC_SECURITY in [Configure Rya]
+export LAMBDA4="20"                          # with OALLOC_SECURITY4="lambda"; see LAMBDA in [Configure Rya]
 export NUM_WORKERS4="8,16,32"
 export EXPERIMENTS4="Weave,Rya,NativeSpark"
 
@@ -102,6 +114,9 @@ export SAMPLING5="false"                     # k known and small: exact histogra
 export HIST_PADDING5="false"	             # Only with SAMPLING5="true"; see HIST_PADDING below
 export SAMPLING_METHOD5=""                   # Only with SAMPLING5="true"; see SAMPLING_METHOD below
 export VALUE_COLUMN_INDEX5="16"              # Only for REDUCER_JOB="perkeymedian", NY Taxi: 16 -> total_amount
+export BITONIC_VERSION5="recursive"          # see BITONIC_VERSION below
+export OALLOC_SECURITY5="lambda"             # see OALLOC_SECURITY in [Configure Rya]
+export LAMBDA5="20"                          # with OALLOC_SECURITY5="lambda"; see LAMBDA in [Configure Rya]
 export NUM_WORKERS5="8,16,32"
 export EXPERIMENTS5="Weave,Rya,NativeSpark"
 # ----------------------------------------------------------------------
@@ -110,12 +125,11 @@ export EXPERIMENTS5="Weave,Rya,NativeSpark"
 # Shared settings
 # OSORT_ALGO: "bitonic", "bucket", or "bucket_strict".
 export OSORT_ALGO="bitonic"
-# BITONIC_VERSION (Rya only, only with OSORT_ALGO="bitonic"):
+# BITONIC_VERSION is selected per group above (BITONIC_VERSION<g>; Rya only, only with OSORT_ALGO="bitonic"):
+#   "recursive"  (default) bitonic sort on arbitrary sizes, no padding to a power of two.
 #   "padded"     pad every sort to the next power of two
-#   "recursive"  bitonic sort on arbitrary sizes, no padding to a power of two.
-# With SAMPLING="true" the two sorts of the sampled histogram (the sample, s_w keys, and the merged w * P
+# With SAMPLING="true" the two sorts of the sampled histogram (the sample, s keys, and the merged w * P
 # entries; their sizes are not powers of two) always use "recursive"; BITONIC_VERSION sets every other sort.
-export BITONIC_VERSION="padded"
 # Cache-blocking budget for ONE bitonic block, in KB (0 disables).
 # The three bitonic sorts carry different payload sizes and strides:
 #   BitonicSort 4 B/element; KeyCounterPair 8 B; Record about 12 B.
@@ -153,7 +167,7 @@ export OSHUFFLE_ALGO="orshuffle"
 #                  by SAMPLING_METHOD (below); the weavers exchange these, OSORT + count them into one
 #                  global sampled histogram, run Next-Fit on it (a key between two sampled keys stays
 #                  on the current reducer, so the key order holds for globalsort); every reducer still
-#                  receives exactly n_r pairs (Next-Fit keeps a reserve for the sampling error).
+#                  receives the same public number of pairs (OALLOC_SECURITY in [Configure Rya]).
 # SAMPLING="false": OHIST / Sort+Align over the k slots (the version used so far); BETA unused.
 # REDUCER_JOBS="histogram" always runs with BETA = 1 (SAMPLING is ignored for it).
 # SAMPLING_METHOD (only with SAMPLING="true"): how each weaver builds its local sampled histogram.
@@ -178,6 +192,14 @@ export GLOBAL_SEED="42"   # PRG seed of the sampling, GLOBAL_SEED ^ weaver (Rya 
 # numUniqueKeys makes the OHIST batch size depend on the input's key count.
 export BATCH_SIZE="numUniqueKeys"
 export ALPHA="2"                           # Dummy factor for OALLOC
+# OALLOC_SECURITY and LAMBDA are selected per group above (OALLOC_SECURITY<g>, LAMBDA<g>; Rya only).
+# OALLOC_SECURITY (Step 3, OALLOC):
+#   "lambda"  (default) the paper's padding (Thm. 5.4): Next-Fit fills up to n_r, every weaver sends
+#             C(lambda) = ceil(n_r/w + sqrt(4*lambda*n_r/w) + 2*lambda) pairs to every reducer. With SAMPLING="true"
+#             n_r is replaced by n_r~ = n_r + 2*eps (Thm. 5.6; eps from a Chernoff bound over all key ranges).
+#   "off"     the per-pair quotas split n_r exactly; Next-Fit keeps a 6-sigma reserve inside n_r.
+# LAMBDA: statistical security parameter of OALLOC_SECURITY="lambda" (failure probability 2^-LAMBDA).
+#   n = 2^30, r = w = 32, alpha = 2: 20 -> +0.62% pairs over alpha*n, 40 -> +0.88%.
 # --------------------------------------------------------
 
 # ----------------- [Configure PageRank] -----------------
@@ -268,6 +290,13 @@ validate_groups() {
             || { echo "Invalid NUM_WORKERS$g: $workers" >&2; return 1; }
         [[ "$(group_value SAMPLING "$g")" =~ ^(true|false)$ && "$(group_value HIST_PADDING "$g")" =~ ^(true|false)$ ]] \
             || { echo "SAMPLING$g and HIST_PADDING$g must be true or false" >&2; return 1; }
+        # Rya's per-group algorithm settings.
+        [[ "$(group_value BITONIC_VERSION "$g")" =~ ^(recursive|padded)$ ]] \
+            || { echo "BITONIC_VERSION$g must be recursive or padded" >&2; return 1; }
+        [[ "$(group_value OALLOC_SECURITY "$g")" =~ ^(lambda|off)$ ]] \
+            || { echo "OALLOC_SECURITY$g must be lambda or off" >&2; return 1; }
+        [[ "$(group_value LAMBDA "$g")" =~ ^[0-9]+([.][0-9]+)?$ ]] \
+            || { echo "Invalid LAMBDA$g: $(group_value LAMBDA "$g")" >&2; return 1; }
         # OHIST_METHOD<g> builds the exact k-slot histogram, SAMPLING_METHOD<g> the sampled one: at least one must be
         # set. (RyaJobs then checks, for every REDUCER_JOB, that the one that job uses is set.)
         [[ -n "$(group_value OHIST_METHOD "$g")" || -n "$(group_value SAMPLING_METHOD "$g")" ]] \
@@ -303,12 +332,13 @@ validate_groups || exit 2
 # Inspect all five group settings without contacting the cluster or changing files.
 if [[ "${1:-}" == "--print-plan" ]]; then
     for g in $GROUP_IDS; do
-        printf 'Group %s | %s | key=%s | jobs=%s | workers=%s | arms=%s | OHIST=%s | k=%s | sampling=%s | samplingMethod=%s | histPadding=%s | valueColumn=%s\n' \
+        printf 'Group %s | %s | key=%s | jobs=%s | workers=%s | arms=%s | OHIST=%s | k=%s | sampling=%s | samplingMethod=%s | histPadding=%s | valueColumn=%s | bitonic=%s | security=%s | lambda=%s\n' \
             "$g" "$(group_value INPUT_FILES "$g")" "$(group_value KEY_COLUMN_NAMES "$g")" \
             "$(group_value REDUCER_JOBS "$g")" "$(group_value NUM_WORKERS "$g")" \
             "$(group_value EXPERIMENTS "$g")" "$(group_value OHIST_METHOD "$g")" "$(group_value NUM_UNIQUE_KEYS "$g")" \
             "$(group_value SAMPLING "$g")" "$(group_value SAMPLING_METHOD "$g")" "$(group_value HIST_PADDING "$g")" \
-            "$(group_value VALUE_COLUMN_INDEX "$g")"
+            "$(group_value VALUE_COLUMN_INDEX "$g")" "$(group_value BITONIC_VERSION "$g")" \
+            "$(group_value OALLOC_SECURITY "$g")" "$(group_value LAMBDA "$g")"
     done
     exit 0
 fi
@@ -415,12 +445,20 @@ for g in $GROUP_IDS; do
     var_smethod="SAMPLING_METHOD$g"
     export SAMPLING_METHOD="${!var_smethod}"
     export VALUE_COLUMN_INDEX="${!var_validx}"
+    # Rya's per-group algorithm settings (cmds_4Arms_All_Together_Clusters.sh passes them to the driver and executors).
+    var_bitonic="BITONIC_VERSION$g"
+    export BITONIC_VERSION="${!var_bitonic}"
+    var_security="OALLOC_SECURITY$g"
+    export OALLOC_SECURITY="${!var_security}"
+    var_lambda="LAMBDA$g"
+    export LAMBDA="${!var_lambda}"
 
     echo -e "\n===================================================================="
     echo ">>> Starting Complete Group Run $g"
     echo ">>> Passing Complete Files: $files"
     echo ">>> Passing Complete Jobs: ${jobs:-"Shuffle-Only"}"
     echo ">>> Current OHIST_METHOD: ${OHIST_METHOD:-"(none)"} | NUM_UNIQUE_KEYS: $NUM_UNIQUE_KEYS | SAMPLING: $SAMPLING (beta: $BETA) | SAMPLING_METHOD: ${SAMPLING_METHOD:-"(none)"} | HIST_PADDING: $HIST_PADDING | VALUE_COLUMN_INDEX: $VALUE_COLUMN_INDEX"
+    echo ">>> Rya: BITONIC_VERSION: $BITONIC_VERSION | OALLOC_SECURITY: $OALLOC_SECURITY | LAMBDA: $LAMBDA"
     echo ">>> Workers: $workers | Arms: $arms"
     echo "===================================================================="
 
