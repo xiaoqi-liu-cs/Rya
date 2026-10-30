@@ -6,11 +6,48 @@ import SODACommon._
 // Correctness checks of the SODA protocol, run on the driver after the timer has stopped (client-side,
 // as RyaCheckCorrectness):
 //   checkStage1      HIST_END=local: every sender's buckets after BuildBuckets
+//   checkStage1PerSender  HIST_END=local: every sender's valid records are the local aggregate of ITS
+//                    OWN partition (checkStage1 only checks their sum over the senders)
 //   checkSODAOutput  SODA's own output: every key that occurs is at its home node Hash(key) mod N,
 //                    exactly once, with its global count, and no other key appears
 //   checkGlobal      the global histogram of Step 1.5 equals the histogram of the input keys
 // =================================================================================================
 object SODACheckCorrectness {
+
+  // The histogram of every node's partition P. InputLayout gives the key at global index i (the order
+  // of the input file, which is also the order of inKeys) to node i mod numNodes.
+  def perNodeHistograms(inKeys: Array[Int], k: Int, numNodes: Int): Array[Array[Int]] = {
+    val h = Array.fill(numNodes)(new Array[Int](k))
+    var i = 0
+    while (i < inKeys.length) { h(i % numNodes)(inKeys(i)) += 1; i += 1 }
+    h
+  }
+
+  // HIST_END=local, per sender: senders 0 .. numNodes-1 each occur, and the counts of the valid
+  // records of sender s, summed per key over its N buckets, are the histogram of sender s's partition.
+  // (Bucket placement and "each key once per sender" are checked by checkStage1.)
+  def checkStage1PerSender(buckets: Array[(Int, Int, Array[Long])], decode: Long => Long, inKeys: Array[Int],
+                           k: Int, numNodes: Int): Boolean = {
+    val truth = perNodeHistograms(inKeys, k, numNodes)
+    var errors = 0
+    def err(msg: String): Unit = { if (errors < 10) println(Console.RED + "      [X] " + msg + Console.RESET); errors += 1 }
+    val senders = buckets.map(_._1).distinct.sorted
+    if (!senders.sameElements(0 until numNodes)) err(s"Senders ${senders.mkString(",")}, expected 0..${numNodes - 1}.")
+    for ((s, rows) <- buckets.groupBy(_._1) if s >= 0 && s < numNodes) {
+      val got = new Array[Long](k)
+      for ((_, _, b) <- rows; x <- b) {
+        val r = decode(x)
+        if (recValid(r) == 1L) got(recKey(r)) += recCount(r)
+      }
+      var key = 0
+      while (key < k) {
+        if (got(key) != truth(s)(key)) err(s"Sender $s, key $key: local count ${got(key)}, its partition holds ${truth(s)(key)}.")
+        key += 1
+      }
+    }
+    if (errors == 0) println(Console.GREEN + s"      [✓] Stage 1 per sender is CORRECT: each of the $numNodes senders holds the local aggregate of its own partition." + Console.RESET)
+    errors == 0
+  }
 
   def checkSODAOutput(outputs: Array[(Int, Array[Long])], inKeys: Array[Int], k: Int, numNodes: Int): Boolean = {
     val truth = new Array[Int](k)

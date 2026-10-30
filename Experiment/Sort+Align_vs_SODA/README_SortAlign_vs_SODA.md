@@ -43,6 +43,17 @@ The Makefile takes the jar the enclave runs as `JAR` (default: the harness's jar
 | `OCOMPACT_ALGO` | `orcompact` (Sort+Align's OCompact / ReverseOCompact, as Rya_Jobs) |
 
 
+## Correctness checks (`CHECK_CORRECTNESS`)
+`CHECK_CORRECTNESS="true"` checks every run on the client side, after the timer has stopped, against the input keys. It prints `[CheckCorrectness] PASSED` or `FAILED` for every run. A failed run stops: it writes no CSV row, and the batch scripts log it as a crash. The `TEST_*` scripts have it on, the `run_*` (server) scripts off.
+
+| | Sort+Align | SODA-Paper, SODA-Code |
+|---|---|---|
+| ComputeOnly (one node) | H = the histogram of the input keys | stage-1 bucket: every key once as a valid record, with its count (`checkStage1`, `checkStage1PerSender`); SODA's output R: every key once, with its count (`checkSODAOutput`); H = the histogram of the input keys (`checkGlobal`) |
+| Spark / Spark_Clusters, `HIST_END=local` | every node's local histogram has k counts and equals the histogram of **its own** partition (`checkLocal`, `checkLocalPerNode`) | every sender has N buckets of one length; every valid record is in the bucket of its home node, each key once per sender; every sender's valid counts are the histogram of **its own** partition (`checkStage1`, `checkStage1PerSender`) |
+| Spark / Spark_Clusters, `HIST_END=global` | H on the driver = the histogram of the input keys (`checkGlobal`) | R_j holds exactly the home keys of node j, each once, with its global count (`checkSODAOutput`); H on the driver = the histogram of the input keys (`checkGlobal`) |
+
+A node's partition comes from `InputLayout`: the key at global index i (the order of the input file) is on node i mod W. The per-node checks (`checkLocalPerNode`, `checkStage1PerSender`) reject results that are wrong on a node but still add up to the input histogram, for example counts moved between nodes.
+
 ## Output
 For every run, the console shows the following blocks, and `result_plot/result_spark.csv` has one row with the same columns for every method.
 * **[1] Rows.** Mean per node (shuffle-in / CPU / build-out / TOTAL), grouped by stage. The subtotal row is **`CPU-TOTAL`**.

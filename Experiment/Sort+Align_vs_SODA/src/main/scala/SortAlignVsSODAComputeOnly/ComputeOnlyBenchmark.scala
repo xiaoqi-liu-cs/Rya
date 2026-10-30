@@ -64,11 +64,20 @@ object ComputeOnlyBenchmark {
 
   final case class Run(method: String, osortImpl: String, repStr: String, totalSec: Double, rowSec: Seq[(String, Double)])
 
+  // What a SODA run produced besides H: its N = 1 stage-1 buckets, its own output R, and how to read a
+  // bucket slot. Filled after the timer, only when CHECK_CORRECTNESS is on.
+  final class Intermediates {
+    var buckets: Array[Array[Long]] = null
+    var R: Array[Long] = null
+    var decode: Long => Long = null
+  }
+
   // -----------------------------------------------------------------------------------------------
   // One timed run. `keys` is a fresh copy owned by this run (SODA sorts it in place).
-  // Returns (H, the step nanoseconds, the total nanoseconds).
+  // Returns (H, the step nanoseconds, the total nanoseconds). `keep` (checks only) receives the SODA
+  // intermediates after the timer has stopped.
   // -----------------------------------------------------------------------------------------------
-  def runMethod(method: String, keys: Array[Int], k: Int): (Array[Int], Array[Long], Long) = {
+  def runMethod(method: String, keys: Array[Int], k: Int, keep: Intermediates = null): (Array[Int], Array[Long], Long) = {
     if (method == Methods.SORT_ALIGN) {
       val ph = new Phases(SA_STEP_NAMES)
       val t0 = System.nanoTime()
@@ -95,8 +104,37 @@ object ComputeOnlyBenchmark {
       val H = SODAGlobalHistogram.assemble(Array(R), k)
       ph.stop(DENSE_H)
       val total = System.nanoTime() - t0
+      if (keep != null) {                     // after the timer, for the correctness checks only
+        keep.buckets = buckets
+        keep.R = R
+        keep.decode = if (code) (x: Long) => pk.pkvRec(x) else (x: Long) => x
+      }
       (H, ph.nanos, total)
     }
+  }
+
+  // -----------------------------------------------------------------------------------------------
+  // CHECK_CORRECTNESS, after the timer. One node (N = 1), so its partition is the whole input `input`:
+  //   Sort+Align  H is the histogram of the input (on one node its local histogram is the global one).
+  //   SODA-*      stage 1 (HIST_END=local of the Spark harness): the node's bucket holds the local
+  //               aggregate (SODACheckCorrectness.checkStage1, checkStage1PerSender);
+  //               SODA's own output R: every key once, with its count (checkSODAOutput);
+  //               H is the histogram of the input (checkGlobal).
+  // The same check functions as the Spark harness (SODACheckCorrectness.scala is a verbatim copy).
+  // -----------------------------------------------------------------------------------------------
+  def checkRun(method: String, h: Array[Int], keep: Intermediates, input: Array[Int], k: Int): Boolean = {
+    var ok = true
+    if (method != Methods.SORT_ALIGN) {
+      val tagged = keep.buckets.zipWithIndex.map { case (b, j) => (0, j, b) }
+      ok &= SODACheckCorrectness.checkStage1(tagged, keep.decode, input, k, 1)
+      ok &= SODACheckCorrectness.checkStage1PerSender(tagged, keep.decode, input, k, 1)
+      ok &= SODACheckCorrectness.checkSODAOutput(Array((0, keep.R)), input, k, 1)
+    }
+    if (h.length != k) {
+      println(Console.RED + s"      [X] H holds ${h.length} counts, expected k = $k." + Console.RESET)
+      ok = false
+    } else ok &= SODACheckCorrectness.checkGlobal(input, h)
+    ok
   }
 
   // -----------------------------------------------------------------------------------------------
@@ -248,15 +286,17 @@ object ComputeOnlyBenchmark {
           println(Console.CYAN + s"\n    --- OSORT_IMPL = $impl, repetition $rep / $repetitions${if (isWarmup) "  [WARM-UP, excluded from the median]" else ""} ---" + Console.RESET)
           for (method <- methods) {
             var keys = input.clone()                              // fresh copy, before the timer
-            val (h, nanos, total) = runMethod(method, keys, k)
+            val keep = if (checkCorrectness) new Intermediates else null
+            val (h, nanos, total) = runMethod(method, keys, k, keep)
             keys = null
             val r = Run(method, impl, repStr, total / 1e9, rows(method).map { case (name, steps) => (name, steps.map(nanos(_)).sum / 1e9) })
             printRun(r, s"rep $repStr")
             if (checkCorrectness) {
-              val ok = h.length == k && java.util.Arrays.equals(h, counts)
-              println(if (ok) Console.GREEN + "         [Correctness] PASSED (H equals the plain histogram)" + Console.RESET
-                      else Console.RED + "         [Correctness] FAILED" + Console.RESET)
-              require(ok, s"$method produced a wrong histogram")
+              val ok = checkRun(method, h, keep, input, k)
+              val what = s"$method, OSORT_IMPL=$impl, $fileName, repetition $repStr"
+              println(if (ok) Console.GREEN + s"         [CheckCorrectness] PASSED: $what" + Console.RESET
+                      else Console.RED + s"         [CheckCorrectness] FAILED: $what" + Console.RESET)
+              require(ok, s"CheckCorrectness FAILED: $what")
             }
             saveCsv(fileName, n, k, r)
             if (!isWarmup) measured(method) += r

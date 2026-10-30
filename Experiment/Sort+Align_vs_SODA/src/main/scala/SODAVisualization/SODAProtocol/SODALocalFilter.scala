@@ -5,7 +5,7 @@ import SODACommon._
 // =================================================================================================
 // SODA's oblivious local filter with SODA's output size |R| = cnt, the number of valid records:
 //   paper    Alg. 2 (OLocalFilter): line 7 allocates R of size |R| = cnt, chunks of size |R|;
-//   released flare obliv_filter.rs::obliv_local_filter: `len` = number of valid items, chunked branch
+//   released flare enclave/src/obliv_comp/obliv_filter.rs::obliv_local_filter: `len` = number of valid items, chunked branch
 //            iff 0 < len <= |data|/2 (chunk size len), sort branch iff len > |data|/2,
 //            then `data.truncate(len)`.
 //
@@ -150,7 +150,9 @@ object SODALocalFilter {
   // -----------------------------------------------------------------------------------------------
   def released(D: Array[Long], keyBound: Int, countBound: Int): Array[Long] = {
     val (pos, len) = annotate(D)
-    if (len > 0 && len <= D.length / 2) {
+    if (len == D.length) {
+      java.util.Arrays.copyOf(D, len)                 // public output size; valid-first sort is an identity
+    } else if (len > 0 && len <= D.length / 2) {
       // data padded to a multiple of len, chunks of len; chunk 0 is the output region `front`
       val numChunks = (D.length + len - 1) / len
       val sorter = new ChunkSorter(len, keyBound, countBound)

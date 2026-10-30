@@ -571,26 +571,37 @@ object SortAlignVsSODAJobs {
     // ===============================================================================================
     if (config.checkCorrectness && inKeys != null) {
       val t0 = System.nanoTime()
+      var ok = true   // every check runs; a failure stops the run below (no CSV row for a wrong result)
       if (method == Methods.SORT_ALIGN && local) {
         println(s"\n[Check Correctness] Sort+Align local histograms ...")
-        SortAlignCheckCorrectness.checkLocal(localHistRDD.collect(), inKeys, k)
+        val localHists = localHistRDD.collect()
+        ok &= SortAlignCheckCorrectness.checkLocal(localHists, inKeys, k)
+        ok &= SortAlignCheckCorrectness.checkLocalPerNode(localHists, inKeys, k, numWorkers)
       } else if (local) {
         println(s"\n[Check Correctness] SODA stage 1 ($method): every sender's buckets after ODistribute ...")
         val tagged = bucketsRDD.mapPartitionsWithIndex { (s, it) => it.map { case (j, b) => (s, j, b) } }.collect()
         val decode: Long => Long =
           if (method == Methods.SODA_CODE) { val pk = SODAStage1.packer(numWorkers, k, nGlobalTotal); x => pk.pkvRec(x) }
           else x => x
-        SODACheckCorrectness.checkStage1(tagged, decode, inKeys, k, numWorkers)
+        ok &= SODACheckCorrectness.checkStage1(tagged, decode, inKeys, k, numWorkers)
+        ok &= SODACheckCorrectness.checkStage1PerSender(tagged, decode, inKeys, k, numWorkers)
       } else {
         if (method != Methods.SORT_ALIGN) {
           println(s"\n[Check Correctness 1] SODA's own output ($method): every key at its home node ...")
-          SODACheckCorrectness.checkSODAOutput(sodaOutputRDD.collect(), inKeys, k, numWorkers)
+          ok &= SODACheckCorrectness.checkSODAOutput(sodaOutputRDD.collect(), inKeys, k, numWorkers)
         }
         println(s"\n[Check Correctness 2] The global histogram on the driver ...")
-        SODACheckCorrectness.checkGlobal(inKeys, globalHistogram)
+        ok &= SODACheckCorrectness.checkGlobal(inKeys, globalHistogram)
       }
       println(f"      Finish in ${(System.nanoTime() - t0) / 1e9}%.4f s.")
       inKeys = null
+      val what = s"$method, HIST_END=${config.histEnd}, W=$numWorkers, $currentFileName, repetition $repStr"
+      if (ok) println(Console.GREEN + s"      [CheckCorrectness] PASSED: $what" + Console.RESET)
+      else {
+        println(Console.RED + s"      [CheckCorrectness] FAILED: $what" + Console.RESET)
+        sc.stop()
+        throw new IllegalStateException(s"CheckCorrectness FAILED: $what")
+      }
     }
 
     // ===============================================================================================

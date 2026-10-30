@@ -89,7 +89,11 @@ export OCOMPACT_ALGO="orcompact"
 # --------------------------------------------------------
 
 # ------------------ [Other Configure] -------------------
-export CHECK_CORRECTNESS="false"   # Set to "true" to verify every histogram against the plain counts (after the timer).
+# CHECK_CORRECTNESS - "true" checks every run after the timer and stops on a wrong result:
+#   Sort+Align: H = the histogram of the input keys (one node: its local histogram is the global one);
+#   SODA-*: the stage-1 bucket holds the local aggregate (every key once, with its count), SODA's own
+#   output R holds every key once with its count, and H = the histogram of the input keys.
+export CHECK_CORRECTNESS="false"
 # REPETITIONS - TOTAL number of runs per experiment.
 # The FIRST repetition is a WARM-UP, run #1 is reliably slower.
 # So the median is taken over (REPETITIONS - 1) measured runs:
@@ -175,6 +179,7 @@ COPY_ERR=0
 for f in SortAlignProtocol/SortAlign.scala \
          SODAProtocol/SODACommon.scala SODAProtocol/SODAStage1.scala SODAProtocol/SODAStage2.scala \
          SODAProtocol/SODALocalFilter.scala SODAProtocol/SODAGlobalHistogram.scala \
+         SODAProtocol/SODACheckCorrectness.scala \
          Primitives/ObliviousDistribute/ODistribute.scala \
          Primitives/ObliviousSort/OSort.scala Primitives/ObliviousSort/BitonicSort.scala \
          Primitives/ObliviousSort/ObliviousSort_For_KeyCounterPair/BitonicSort_KeyCounterPair.scala \

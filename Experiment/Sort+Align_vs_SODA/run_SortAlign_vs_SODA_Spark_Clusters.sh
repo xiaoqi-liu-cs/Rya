@@ -111,7 +111,13 @@ export DEBUG_TASK_STEPS="false"
 # and it compresses a block BEFORE encrypting it, so the ciphertext LENGTH  is not oblivious and depends on key distribution.
 # We therefore keep compression OFF.
 export SPARK_COMPRESSION="false"   # "true" restores Spark default compression.
-export CHECK_CORRECTNESS="false"   # Set to "true" to verify the histograms (after the timer).
+# CHECK_CORRECTNESS - "true" checks every run after the timer and stops on a wrong result (no CSV row):
+#   HIST_END=local:  Sort+Align: every node's local histogram = the histogram of its own partition;
+#                    SODA-*: every sender's buckets hold the local aggregate of its own partition, each
+#                    key once, in the bucket of its home node.
+#   HIST_END=global: SODA-*: R_j holds exactly the home keys of node j with their global counts;
+#                    every method: H on the driver = the histogram of the input keys.
+export CHECK_CORRECTNESS="false"
 # REPETITIONS - TOTAL number of runs per experiment.
 # The FIRST repetition is a WARM-UP, run #1 is reliably slower.
 # So the median is taken over (REPETITIONS - 1) measured runs:
