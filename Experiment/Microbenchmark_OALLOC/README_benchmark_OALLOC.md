@@ -3,7 +3,7 @@
 ## 📌 Experiment Overview
 This module conducts a comprehensive performance comparison between the **Standard EnigMap Method (Baseline)** and the proposed **RYA OALLOC (Metadata Aligned Router)** algorithm.
 
-As discussed in the RYA paper, routing massive records to non-associative reducers obliviously is the most challenging phase. For massive datasets, the `EnigMap` method is severely bottlenecked by the ORAM search phase (a root-to-leaf traversal for every single record).RYA introduces a newly optimized architecture: **OALLOC**. This approach generates compressed metadata tuples (Reducer Assignment Array), safely aligns these distributed sparse tags to exact physical locations using Forward/Reverse Oblivious Compaction, and finally perfectly aligns the tags with the massive records via a key-based OSORT. This completely eliminates the expensive $O(N)$ ORAM accesses.
+As discussed in the RYA paper, routing massive records to non-associative reducers obliviously is the most challenging phase. For massive datasets, the `EnigMap` method is severely bottlenecked by the ORAM search phase (a root-to-leaf traversal for every single record).RYA introduces a newly optimized architecture: **OALLOC** (paper Alg. 5). It sorts only the weaver's real records by key, then places them into fixed-size reducer blocks with a reverse oblivious compaction driven by the per-reducer counts of Next-Fit. This completely eliminates the expensive $O(N)$ ORAM accesses.
 
 ## 📊 Benchmark Logic & Algorithms Evaluated
 * **Baseline (EnigMap Router)**:
@@ -13,17 +13,23 @@ As discussed in the RYA paper, routing massive records to non-associative reduce
   4. Used biased coin to pad dummies with their corresponding tags obtained from Best-Fit.
   4. `OSORT` based on the tags to physically route the records to Reducers.
 
-* **OALLOC (Metadata Aligned Router / Proposed)**:
-  1. Computes the Next-Fit assignments and aggregates local unique keys into metadata tuples (`R_Arr`).
-  2. Used unbiased coin to pad dummies with their corresponding first_key obtained from Next-Fit.
-  2. Uses `Forward OCompact` to safely move empty keys (count = 0) to the end, then uses `Reverse OCompact` to expand and precisely route keys to their target physical array slots.
-  3. `OSORT` the records based on the keys to perfectly align with the expanded tag array (completely bypassing ORAM searches).
+* **OALLOC (Rya, paper Alg. 5, `OALLOC.scala`)**:
+  1. Computes the Next-Fit assignments over the global histogram (capacity `n_r`): `LastKey`, and this weaver's real records per reducer, `RealCnt`.
+  2. `OSORT` only the `n_w` real records by key.
+  3. Computes every real record's expansion factor from `RealCnt` alone (the reals of reducer z move by the dummies of reducers 1..z-1) and places them with `Reverse OCompact` (`ReverseORCOMPACT_Record`) into r blocks of `quota` slots; the empty slots are the keyless dummies (completely bypassing ORAM searches).
+  4. Partition z = block z, by position: its reals in key order, then its dummies.
+
+  `OALLOC_SECURITY="lambda"` (default): `quota = C(lambda) = ceil(n_r/w + sqrt(4 * lambda * n_r/w) + 2 * lambda)` for every reducer (Thm. 5.4), with `LAMBDA` (default 20); `"off"`: the quotas split `n_r` exactly (`n_r/w`). Next-Fit packs up to `n_r` in both modes, as the EnigMap arm does. The benchmark plays one weaver whose global histogram is `NUM_WEAVERS` times its local one, so its share of every reducer is exactly `1/w` of it.
 
 * **Correctness Verification**:
   The benchmark includes an automatic verification module (enabled when `CHECK_CORRECTNESS=true`) ensuring:
   1. **Conservation**: Total allocated real records exactly match the original input records.
   2. **Content Match**: Original data and distributed data match perfectly in key frequencies (no corruption or loss).
   3. **Atomicity**: All records sharing the same key are strictly isolated to the **same** Reducer (no split keys).
+  4. **Dummy positioning**: within every partition the real records come first.
+  5. **Shape** (OALLOC): every partition holds exactly its quota.
+
+  `java -cp target/scala-2.12/Rya_Benchmark_OALLOC_Assembly.jar Rya.TestOALLOC [numCases]` additionally tests OALLOC against a direct reference on random small inputs (empty middle reducers, skewed keys, both security modes, both bitonic versions, the aborts).
 
 ## ⚙️ Configuration
 You can easily execute the protocol in different environments using our provided bash scripts. 
@@ -35,6 +41,8 @@ You can easily execute the protocol in different environments using our provided
    * **SGX Enclave Size (`sgx.enclave_size`)**: Configured in `java.manifest.template`. This is the physical boundary of the SGX enclave (EPC + Swap).
    * **⚠️ RULE:** `sgx.enclave_size` MUST be larger than `XMX_MEM` (usually by at least 2GB-4GB) to prevent immediate OOM kills by the OS.
 3. Other configurations such as **Algorithms(OSORT, OCompact), OALLOC-alpha** can be easily edited in `run_Benchmark_OALLOC.sh`.
+   * `BITONIC_VERSION` (only with the `bitonic` OSORT): `"recursive"` (default) sorts arbitrary sizes without padding to a power of two, `"padded"` pads every sort to the next power of two. Both arms sort with `OSORT_Record`, so it applies to both.
+   * `OALLOC_SECURITY` and `LAMBDA` (`[Configure Rya]`, the OALLOC arm only): see above.
 4. **Note**: When handling large-scale datasets, if the EnigMap baseline ORAM search takes too long, you can skip the baseline by setting `ALGOS_ENIGMAP=""` in the `.sh` script, focusing purely on evaluating the optimized OALLOC algorithm.
 
 ## 🚀 How to Run
@@ -57,6 +65,6 @@ You can easily execute the protocol in different environments using our provided
 
 ## 📝 Result Logging & Analysis
 The script automatically generates execution logs and flat CSV data files inside the `result_plot/` directory. All recorded times represent core algorithm execution time (excluding Disk I/O).
-* **Detailed Log**: `result_plot/benchmark_OALLOC_log.txt` records human-readable, fine-grained timing breakdowns (Best-Fit, EnigMap Init, ForwardOCompact, RevOCompact, OSORT-Key, etc.).
-* **CSV Tabular Data**: `result_plot/benchmark_EnigMap.csv` and `result_plot/benchmark_OALLOC.csv` contain parsed, flat-format test data seamlessly ready for automated Python plotting.
-*  You can use the provided `1Experiment_Result/Microbenchmark_OHIST/paper_plot_OALLOC.py` script to instantly parse the CSVs and generate comparison plots.
+* **Detailed Log**: `result_plot/benchmark_OALLOC_log.txt` records human-readable, fine-grained timing breakdowns (Best-Fit, EnigMap Init, EnigMap Search, OSORT-by-ReducerID; Next-Fit, OSORT-Key, RevCompact).
+* **CSV Tabular Data**: `result_plot/benchmark_EnigMap.csv` and `result_plot/benchmark_OALLOC.csv` contain parsed, flat-format test data seamlessly ready for automated Python plotting. `benchmark_OALLOC.csv`: `1.Next-Fit`, `2.OSORT-by-Key` (the `n_w` reals), `3.RevCompact`, `4.OALLOC-Rest`, then `BITONIC_VERSION`, `OALLOC_SECURITY`, `LAMBDA` of the run; `benchmark_EnigMap.csv` ends with `BITONIC_VERSION`. The plot scripts read the columns by name.
+*  You can use the provided `Experiment_Result/Microbenchmark/paper_plot_OALLOC.py` script to instantly parse the CSVs and generate comparison plots (copy the CSVs into `Experiment_Result/Microbenchmark/` first). `Experiment_Result/Microbenchmark/paper_plot_Microbenchmark_Combined.py` renders the OHIST and OALLOC results as the combined paper figure.

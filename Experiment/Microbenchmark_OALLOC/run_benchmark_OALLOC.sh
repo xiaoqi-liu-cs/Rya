@@ -16,6 +16,10 @@ export KEY_COLUMN_NAME="column0"
 # Can choose "bitonic,bucket,bucket_strict". Leave empty "" to skip that suite entirely.
 export ALGOS_ENIGMAP="bitonic"
 export ALGOS_OALLOC="bitonic"
+# BITONIC_VERSION (only with "bitonic"; BOTH arms sort with OSORT_Record, so it applies to both):
+#   "recursive"  (default) bitonic sort on arbitrary sizes, no padding to a power of two.
+#   "padded"     pad every sort to the next power of two.
+export BITONIC_VERSION="recursive"
 
 # Choose "orcompact" or "tight"   # orcompact was tested to be faster
 export OCOMPACT_ALGO="orcompact"
@@ -38,6 +42,15 @@ export BITONIC_BLOCK_KB="256"
 export NUM_REDUCERS="4"
 export NUM_WEAVERS="4"
 export ALPHA="1.5"
+# ------------------- [Configure Rya] --------------------
+# OALLOC_SECURITY (the OALLOC arm; the EnigMap arm keeps its coin-flip padding):
+#   "lambda"  (default) the paper's padding (Thm. 5.4): the weaver sends
+#             C(lambda) = ceil(n_r/w + sqrt(4*lambda*n_r/w) + 2*lambda) pairs to every reducer, real or dummy.
+#   "off"     the quotas split n_r exactly: n_r/w pairs to every reducer.
+export OALLOC_SECURITY="lambda"
+# LAMBDA: statistical security parameter of OALLOC_SECURITY="lambda" (Thm. 5.4).
+export LAMBDA="20"
+# --------------------------------------------------------
 # Configuration for EnigMap, PageSize = 8192 or 16384 B is the best option.
 export PAGE_SIZES="8192"
 
@@ -126,6 +139,7 @@ echo "3. Starting RYA OALLOC Benchmark"
 echo "Target Directory: $INPUT_DIR"
 echo "JVM Memory: Xmx (Max): $XMX_MEM, Xms (Initial): $XMS_MEM"
 echo "Command Runner: ${RUN_CMD:-"Native Java (no gramine)"}"
+echo "BITONIC_VERSION: $BITONIC_VERSION (both arms), OALLOC_SECURITY: $OALLOC_SECURITY (LAMBDA: $LAMBDA)"
 echo -e "====================================================================\n"
 
 # Run the jar. Notice we tell JVM to run our BenchmarkOALLOC class.
@@ -141,6 +155,9 @@ $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -DNUM_REDUCERS="$NUM_REDUCERS" \
     -DNUM_WEAVERS="$NUM_WEAVERS" \
     -DALPHA="$ALPHA" \
+    -DBITONIC_VERSION="$BITONIC_VERSION" \
+    -DOALLOC_SECURITY="$OALLOC_SECURITY" \
+    -DLAMBDA="$LAMBDA" \
     -DPAGE_SIZES="$PAGE_SIZES" \
     -DKEY_COLUMN_NAME="$KEY_COLUMN_NAME" \
     -DREPETITIONS="$REPETITIONS" \

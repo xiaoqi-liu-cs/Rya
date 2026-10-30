@@ -10,6 +10,7 @@ class AllocationMetrics {
   
   // OALLOC specific
   var osortByKeyTime: Long = 0L
+  var revCompactTime: Long = 0L   // ReverseORCOMPACT_Record (Alg. 5 L24)
   
   // EnigMap specific
   var enigMapInitTime: Long = 0L
@@ -296,12 +297,14 @@ object BenchmarkOALLOC {
     
     val enigCsvFile = new java.io.File("result_plot/benchmark_EnigMap.csv")
     val enigPw = new java.io.PrintWriter(enigCsvFile)
-    enigPw.println("Mode,FileName,Repetition,Total,1.Best-Fit,2.EnigMap-Init,3.EnigMap-SearchTotal,4.OSORT-by-ReducerID,5.EnigMap-Rest")
+    // BITONIC_VERSION: the bitonic sort both arms use (empty for bucket / bucket_strict).
+    enigPw.println("Mode,FileName,Repetition,Total,1.Best-Fit,2.EnigMap-Init,3.EnigMap-SearchTotal,4.OSORT-by-ReducerID,5.EnigMap-Rest,BITONIC_VERSION")
     enigPw.close()
     
     val oallocCsvFile = new java.io.File("result_plot/benchmark_OALLOC.csv")
     val oallocPw = new java.io.PrintWriter(oallocCsvFile)
-    oallocPw.println("Mode,FileName,Repetition,Total,1.Next-Fit,2.OSORT-by-Key,3.OALLOC-Rest")
+    // 2.OSORT-by-Key sorts the n_w reals, 3.RevCompact places them into the r * quota slots (Alg. 5 L15, L24).
+    oallocPw.println("Mode,FileName,Repetition,Total,1.Next-Fit,2.OSORT-by-Key,3.RevCompact,4.OALLOC-Rest,BITONIC_VERSION,OALLOC_SECURITY,LAMBDA")
     oallocPw.close()
   
     // ====================================================================================
@@ -348,10 +351,16 @@ object BenchmarkOALLOC {
       println(Console.YELLOW + s">>> Repetition 1 of $repetitions is a WARM-UP: it is printed and saved " +
               s"as '1(warmup)' but excluded from the median, which is taken over the remaining $measuredReps run(s)." + Console.RESET)
     val checkCorrectness = sys.props.getOrElse("CHECK_CORRECTNESS", sys.env.getOrElse("CHECK_CORRECTNESS", "true")).toBoolean
+    // BITONIC_VERSION applies to both arms (OSORT_Record); OALLOC_SECURITY and LAMBDA to the OALLOC arm.
+    OALLOC.requireValidOptions()
+    val bitonicVersion = if (RecursiveBitonicSort.enabled) "recursive" else "padded"
+    def bitonicFor(algo: String): String = if (algo == "bitonic") bitonicVersion else ""
 
     println("====================================================================")
     println("      Starting RYA OALLOC Benchmark Experiment            ")
     println("====================================================================")
+    println(s"      BITONIC_VERSION = $bitonicVersion (both arms) | OALLOC_SECURITY = ${OALLOC.security}" +
+            (if (OALLOC.lambdaOn) s" (LAMBDA = ${OALLOC.lambdaLabel})" else "") + " (OALLOC arm)")
 
     // ====================================================================================
     // [STAGE 3] JIT Compiler Warmup
@@ -483,7 +492,7 @@ object BenchmarkOALLOC {
               // Append THIS repetition to the CSV (warm-up included, tagged "N(warmup)").
               val repStr = if (r < warmupReps) s"${r + 1}(warmup)" else (r + 1).toString
               val fwRep = new FileWriter(enigCsvFile, true)
-              fwRep.write(s"$algoEnig,$fileName,$repStr,${enigTotalTimes(r)},${enigNextFitTimes(r)},${enigInitTimes(r)},${enigSearchTimes(r)},${enigOsortTimes(r)},${enigRestTimes(r)}\n")
+              fwRep.write(s"$algoEnig,$fileName,$repStr,${enigTotalTimes(r)},${enigNextFitTimes(r)},${enigInitTimes(r)},${enigSearchTimes(r)},${enigOsortTimes(r)},${enigRestTimes(r)},${bitonicFor(algoEnig)}\n")
               fwRep.close()
               
               // release memory
@@ -517,7 +526,7 @@ object BenchmarkOALLOC {
           
             val fw = new FileWriter(logFile, true)
             fw.write("\n=====================================================================\n")
-            fw.write(s"SortAlgo: $algoEnig, Mode: EnigMap, Input: $fileName ($repetitions runs: $warmupReps warm-up + $measuredReps measured)\n")
+            fw.write(s"SortAlgo: $algoEnig, BITONIC_VERSION: ${bitonicFor(algoEnig)}, Mode: EnigMap, Input: $fileName ($repetitions runs: $warmupReps warm-up + $measuredReps measured)\n")
             fw.write(s"Median-Run Total    :  ${formatTime(medEnigTotalTimes)}\n")
             fw.write(s"  - 1.Next-Fit      :  ${formatTime(medEnigNextFitTimes)}\n")
             fw.write(s"  - 2.EnigMap-Init  :  ${formatTime(medEnigInitTimes)}\n")
@@ -527,7 +536,7 @@ object BenchmarkOALLOC {
             fw.close()
             
             val fwCsv = new FileWriter(enigCsvFile, true)
-            fwCsv.write(s"$algoEnig,$fileName,Median,$medEnigTotalTimes,$medEnigNextFitTimes,$medEnigInitTimes,$medEnigSearchTimes,$medEnigOsortTimes,$medEnigRestTimes\n")
+            fwCsv.write(s"$algoEnig,$fileName,Median,$medEnigTotalTimes,$medEnigNextFitTimes,$medEnigInitTimes,$medEnigSearchTimes,$medEnigOsortTimes,$medEnigRestTimes,${bitonicFor(algoEnig)}\n")
             fwCsv.close()
           }
           
@@ -611,6 +620,8 @@ object BenchmarkOALLOC {
             val oallocTotalTimes = new Array[Double](repetitions)
             val oaNextFitTimes = new Array[Double](repetitions)
             val oaOsortKeyTimes = new Array[Double](repetitions)
+            val oaRevCompactTimes = new Array[Double](repetitions)
+            val oallocTags = s"${bitonicFor(algoOalloc)},${OALLOC.security},${OALLOC.lambdaLabel}"
             val oaRestTimes = new Array[Double](repetitions)
                       
             // [STAGE 5.3] Repetition Loop for Stable Benchmarking
@@ -625,22 +636,24 @@ object BenchmarkOALLOC {
               if (r == 0 && checkCorrectness) {
                   print(Console.CYAN + s"         [Correctness Check] Verifying OALLOC (Atomicity & Conservation)...\n" + Console.RESET)
                   OALLOC.checkCorrectness(pOalloc, inKeys)
+                  OALLOC.checkQuotas(pOalloc, globalHistogramArr, numReducers, numWeavers, alpha)
               }
 
               oallocTotalTimes(r) = (endOalloc - startOalloc) / 1000.0
               oaNextFitTimes(r) = metrics.nextFitTime / 1e9
               oaOsortKeyTimes(r) = metrics.osortByKeyTime / 1e9
+              oaRevCompactTimes(r) = metrics.revCompactTime / 1e9
 
-              val sumDetailed = oaNextFitTimes(r) + oaOsortKeyTimes(r)
+              val sumDetailed = oaNextFitTimes(r) + oaOsortKeyTimes(r) + oaRevCompactTimes(r)
               oaRestTimes(r) = oallocTotalTimes(r) - sumDetailed
 
               println(s"       -> Run (${r+1}/$repetitions)${if (r < warmupReps) " [WARM-UP]" else ""}... [Total: ${formatTime(oallocTotalTimes(r))}]")
-              println(s"          (1.NextFit: ${formatTime(oaNextFitTimes(r))} | 2.OSORT-Key: ${formatTime(oaOsortKeyTimes(r))} | 3.Rest: ${formatTime(oaRestTimes(r))})")
+              println(s"          (1.NextFit: ${formatTime(oaNextFitTimes(r))} | 2.OSORT-Key: ${formatTime(oaOsortKeyTimes(r))} | 3.RevCompact: ${formatTime(oaRevCompactTimes(r))} | 4.Rest: ${formatTime(oaRestTimes(r))})")
 
               // Append THIS repetition to the CSV (warm-up included, tagged "N(warmup)").
               val repStr = if (r < warmupReps) s"${r + 1}(warmup)" else (r + 1).toString
               val fwRep = new FileWriter(oallocCsvFile, true)
-              fwRep.write(s"$algoOalloc,$fileName,$repStr,${oallocTotalTimes(r)},${oaNextFitTimes(r)},${oaOsortKeyTimes(r)},${oaRestTimes(r)}\n")
+              fwRep.write(s"$algoOalloc,$fileName,$repStr,${oallocTotalTimes(r)},${oaNextFitTimes(r)},${oaOsortKeyTimes(r)},${oaRevCompactTimes(r)},${oaRestTimes(r)},$oallocTags\n")
               fwRep.close()
               
               // release memory
@@ -656,6 +669,7 @@ object BenchmarkOALLOC {
             val m_oallocTotalTimes = oallocTotalTimes.drop(warmupReps)
             val m_oaNextFitTimes = oaNextFitTimes.drop(warmupReps)
             val m_oaOsortKeyTimes = oaOsortKeyTimes.drop(warmupReps)
+            val m_oaRevCompactTimes = oaRevCompactTimes.drop(warmupReps)
             val m_oaRestTimes = oaRestTimes.drop(warmupReps)
             // Every metric below comes from the SAME run: the one whose total
             // time is the median of the measured runs.
@@ -663,21 +677,25 @@ object BenchmarkOALLOC {
             val medOallocTotalTimes = m_oallocTotalTimes(medianIdx)
             val medOaNextFitTimes = m_oaNextFitTimes(medianIdx)
             val medOaOsortKeyTimes = m_oaOsortKeyTimes(medianIdx)
+            val medOaRevCompactTimes = m_oaRevCompactTimes(medianIdx)
             val medOaRestTimes = m_oaRestTimes(medianIdx)
 
             println(s"       [OALLOC Median run of $measuredReps measured]: Total: ${formatTime(medOallocTotalTimes)}")
             
             val fwRya = new FileWriter(logFile, true)
             fwRya.write("\n=====================================================================\n")
-            fwRya.write(s"SortAlgo: $algoOalloc, Mode: OALLOC, Input: $fileName ($repetitions runs: $warmupReps warm-up + $measuredReps measured)\n")
+            fwRya.write(s"SortAlgo: $algoOalloc, BITONIC_VERSION: ${bitonicFor(algoOalloc)}, OALLOC_SECURITY: ${OALLOC.security}" +
+                        (if (OALLOC.lambdaOn) s" (LAMBDA = ${OALLOC.lambdaLabel})" else "") +
+                        s", Mode: OALLOC, Input: $fileName ($repetitions runs: $warmupReps warm-up + $measuredReps measured)\n")
             fwRya.write(s"Median-Run Total     : ${formatTime(medOallocTotalTimes)}\n")
             fwRya.write(s"  - 1.Next-Fit       : ${formatTime(medOaNextFitTimes)}\n")
             fwRya.write(s"  - 2.OSORT-Key      : ${formatTime(medOaOsortKeyTimes)}\n")
-            fwRya.write(s"  - 3.OALLOC-Rest    : ${formatTime(medOaRestTimes)}\n")
+            fwRya.write(s"  - 3.RevCompact     : ${formatTime(medOaRevCompactTimes)}\n")
+            fwRya.write(s"  - 4.OALLOC-Rest    : ${formatTime(medOaRestTimes)}\n")
             fwRya.close()
             
             val fwCsv = new FileWriter(oallocCsvFile, true)
-            fwCsv.write(s"$algoOalloc,$fileName,Median,$medOallocTotalTimes,$medOaNextFitTimes,$medOaOsortKeyTimes,$medOaRestTimes\n")
+            fwCsv.write(s"$algoOalloc,$fileName,Median,$medOallocTotalTimes,$medOaNextFitTimes,$medOaOsortKeyTimes,$medOaRevCompactTimes,$medOaRestTimes,$oallocTags\n")
             fwCsv.close()
           } 
           
