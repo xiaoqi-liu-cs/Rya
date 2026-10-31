@@ -27,16 +27,17 @@ object DataLoader {
     result += cur.toString(); result.toArray
   }
 
-  // Extracts keys from CSV. The first row serves as the header for index mapping.
-  def loadCsvData(fileName: String, keyColName: String): (Array[Int], Array[Int], Int) = {
+  // Extract only the input column. Use this when the public key domain is supplied
+  // independently and deriving distinct keys from private records would leak data.
+  def loadCsvInputKeys(fileName: String, keyColName: String): Array[Int] = {
     val file = new File(fileName)
     if (!file.exists()) {
       println(s"[DataLoader] Error: File '$fileName' not found.")
-      return (Array.empty[Int], Array.empty[Int], 0)
+      return Array.empty[Int]
     }
     val fileSource = Source.fromFile(file)
     val lines = fileSource.getLines()
-    if (!lines.hasNext) { fileSource.close(); return (Array.empty[Int], Array.empty[Int], 0) }
+    if (!lines.hasNext) { fileSource.close(); return Array.empty[Int] }
     
     // Get header
     val header = splitCsv(lines.next())
@@ -58,6 +59,13 @@ object DataLoader {
     fileSource.close()
     
     val inputDataInts = keysBuffer.toArray
+    inputDataInts
+  }
+
+  // This convenience method is retained for the existing benchmark arms that
+  // intentionally derive the observed key set from the input.
+  def loadCsvData(fileName: String, keyColName: String): (Array[Int], Array[Int], Int) = {
+    val inputDataInts = loadCsvInputKeys(fileName, keyColName)
     val globalKeys = inputDataInts.distinct.sorted
     (inputDataInts, globalKeys, globalKeys.length)
   }

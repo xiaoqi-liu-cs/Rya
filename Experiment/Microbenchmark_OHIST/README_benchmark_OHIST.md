@@ -18,6 +18,13 @@ In our earlier iterations, we relied on a global Oblivious Bin Packing (`OBIN`) 
   3. Replaces the legacy `OBIN` with `OALIGN` (`OSORT` + `Reverse OCompact`), tracking keys and counts, sorting them, and using reverse compaction to safely align the sparse distributed counts into a unified local histogram.
   4. Linearly aggregates local histograms into a histogram.
 
+* **EnigMap-HIST (optional)**:
+  1. Initializes one EnigMap entry for each key in the CSV's complete key universe, with its count set to zero.
+  2. Processes each input record with one `SearchAndIncrement` traversal; the matched node's counter is incremented inside that traversal.
+  3. Reads every key's final count back in key order. Initialization, record updates, and readback are reported separately, and the total is comparable to OHIST on the same records and key universe.
+
+The EnigMap paper defines bulk initialization and map operations such as search and insert; the one-pass counter increment is a small extension to this repository's `SearchOrUpdate` implementation. Since the benchmark files provide the key universe in advance, preinitializing the `k` counters avoids dynamic insertion and gives a fixed map size. If the key universe is not known, a separate dynamic-key experiment should be measured because its insertion work changes the cost being compared.
+
 
 ## ⚙️ Configuration
 You can easily execute the protocol in different environments using our provided bash scripts. 
@@ -29,6 +36,20 @@ You can easily execute the protocol in different environments using our provided
    * **SGX Enclave Size (`sgx.enclave_size`)**: Configured in `java.manifest.template`. This is the physical boundary of the SGX enclave (EPC + Swap).
    * **⚠️ RULE:** `sgx.enclave_size` MUST be larger than `XMX_MEM` (usually by at least 2GB-4GB) to prevent immediate OOM kills by the OS.
 3. Other configurations such as **Algorithms(OSORT, OCompact), OHIST-k** can be easily edited in `run_Benchmark_OHIST.sh`.
+
+For the EnigMap histogram arm, set `ENIGMAP_HIST_FILES` to one or more CSV basenames also listed in `OHIST_FILES`. `ENIGMAP_HIST_PAGE_SIZE` defaults to 8192. `ENIGMAP_HIST_CHECK_CORRECTNESS` controls EnigMap's plaintext check independently of `CHECK_CORRECTNESS`; when unset by a caller, it inherits `CHECK_CORRECTNESS`. `BENCHMARK_RECORD_LIMIT=0` uses the whole CSV; setting it to a positive value benchmarks the same leading-record prefix for Baseline, OHIST, and EnigMap while retaining the complete CSV key universe.
+
+Use `run_benchmark_EnigMap_HIST.sh` to run only EnigMap-HIST. It defaults to `REPETITIONS=4`, correctness enabled, the three k=2^20 files with n=2^20, 2^22, and 2^24, and recursive bitonic. If `ENIGMAP_HIST_KEY_COUNT` is unset, the script infers the public key-domain size from a common `2^NKeys` filename component (for example, `2^14Keys` means 16,384 keys). If that metadata is unavailable or differs across files, it passes `0` and the benchmark derives observed distinct keys from the CSV. Set `ENIGMAP_HIST_KEY_COUNT=0` to explicitly request that fallback. Set `BITONIC_VERSION=padded` to select the existing next-power-of-two sorter. Both versions cover every EnigMap OBIN sort call. Set `EXEC_MODE=native` for a local run, or override `INPUT_DIR`, `ENIGMAP_HIST_FILES`, `ENIGMAP_HIST_KEY_COUNT`, `ENIGMAP_HIST_KEY_BASE`, `XMX_MEM`, and `XMS_MEM` as needed. Results are version-specific: `result_plot/benchmark_EnigMap_HIST_padded.csv` or `result_plot/benchmark_EnigMap_HIST_recursive.csv`, with matching logs.
+
+The current Scala EnigMap is a benchmark implementation, not a strong-obliviousness implementation. `SearchAndIncrement` uses fixed logical steps, masked value/route selection, and CSPRNG remapping, but `PathORAM` still has stash-length-dependent loops and data-dependent branches. Initialization's sort/bin-placement code also has conditional swaps and data-dependent branches. The plaintext correctness oracle is intentionally data-dependent and must be treated as validation instrumentation. Do not claim the full SGX execution trace is strongly oblivious until these components are replaced and the generated JVM/native traces are reviewed.
+
+Run the WSL EnigMap-HIST correctness test with:
+
+```bash
+bash TEST_benchmark_EnigMap_HIST.sh
+```
+
+The script defaults to `random_2^20Rows_2^14Keys_2Cols.csv`, all records, correctness enabled, native Java mode, one repetition, and recursive bitonic. Like the main runner, it infers the public key domain from the `2^NKeys` filename component. Set `ENIGMAP_HIST_KEY_COUNT=0` to derive the actual distinct key set from the CSV, or provide an explicit public domain size and `ENIGMAP_HIST_KEY_BASE`. For an SGX run where the key universe must remain public, use the filename metadata or an explicit key count instead of deriving it from record values. Results use `benchmark_EnigMap_HIST_padded.csv` or `benchmark_EnigMap_HIST_recursive.csv`.
 
 
 ## 🚀 How to Run the
@@ -52,5 +73,5 @@ You can easily execute the protocol in different environments using our provided
 ## 📝 Result Logging & Analysis
 The script automatically generates execution logs and flat CSV data files inside the `result_plot/` directory. All recorded times represent core algorithm execution time (excluding Disk I/O).
 * **Detailed Log**: `result_plot/benchmark_OHIST_log.txt` records human-readable, fine-grained timing breakdowns.
-* **CSV Tabular Data**: `result_plot/benchmark_Baseline.csv` and `result_plot/benchmark_OHIST.csv` contain parsed, flat-format test data seamlessly ready for automated Python plotting.
-*  You can use the provided `1Experiment_Result/Microbenchmark_OHIST/paper_plot_OHIST.py` script to instantly parse the CSVs and generate comparison plots.
+* **CSV Tabular Data**: `result_plot/benchmark_Baseline.csv`, `result_plot/benchmark_OHIST.csv`, and the versioned EnigMap files `result_plot/benchmark_EnigMap_HIST_padded.csv` / `result_plot/benchmark_EnigMap_HIST_recursive.csv` contain flat-format benchmark data ready for automated plotting.
+*  You can use the provided `Experiment_Result/Microbenchmark/paper_plot_OHIST.py` script to instantly parse the CSVs and generate comparison plots (copy the CSVs into `Experiment_Result/Microbenchmark/` first). `Experiment_Result/Microbenchmark/paper_plot_Microbenchmark_Combined.py` renders the OHIST and OALLOC results as the combined paper figure.

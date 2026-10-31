@@ -19,6 +19,12 @@ export ALGOS_OHIST="bitonic,bucket,bucket_strict"
 # BATCH_SIZES configures how the OHIST algorithm groups the input records.
 export BATCH_SIZES="numUniqueKeys" 
 
+# Optional EnigMap histogram arm. Comma-separated basenames must also be in OHIST_FILES.
+export ENIGMAP_HIST_FILES=""
+export ENIGMAP_HIST_PAGE_SIZE="8192"
+# 0 processes the full input; a positive number uses that many leading rows for every selected arm.
+export BENCHMARK_RECORD_LIMIT="0"
+
 # Choose "orcompact" or "tight" # orcompact was tested to be faster
 export OCOMPACT_ALGO="orcompact"
 
@@ -39,6 +45,7 @@ export BITONIC_BLOCK_KB="256"
 
 # ===================================================================
 export CHECK_CORRECTNESS="false"  # Set to "true" to verify baseline and OHIST against plaintext count result
+export ENIGMAP_HIST_CHECK_CORRECTNESS="${ENIGMAP_HIST_CHECK_CORRECTNESS:-$CHECK_CORRECTNESS}" # Independent override; defaults to CHECK_CORRECTNESS
 # REPETITIONS - TOTAL number of runs per experiment.
 # The FIRST repetition is a WARM-UP, run #1 is reliably slower.
 # So the median is taken over (REPETITIONS - 1) measured runs:
@@ -136,6 +143,10 @@ $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -DOCOMPACT_ALGO="$OCOMPACT_ALGO" \
     -DBITONIC_BLOCK_KB="$BITONIC_BLOCK_KB" \
     -DBATCH_SIZES="$BATCH_SIZES" \
+    -DENIGMAP_HIST_FILES="$ENIGMAP_HIST_FILES" \
+    -DENIGMAP_HIST_PAGE_SIZE="$ENIGMAP_HIST_PAGE_SIZE" \
+    -DENIGMAP_HIST_CHECK_CORRECTNESS="$ENIGMAP_HIST_CHECK_CORRECTNESS" \
+    -DBENCHMARK_RECORD_LIMIT="$BENCHMARK_RECORD_LIMIT" \
     -DKEY_COLUMN_NAME="$KEY_COLUMN_NAME" \
     -DREPETITIONS="$REPETITIONS" \
     -DCHECK_CORRECTNESS="$CHECK_CORRECTNESS" \

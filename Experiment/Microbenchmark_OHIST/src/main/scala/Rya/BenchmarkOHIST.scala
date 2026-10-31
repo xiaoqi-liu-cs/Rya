@@ -61,6 +61,10 @@ object BenchmarkOHIST {
     }
   }
 
+  def limitInputRecords(input: Array[Int], maxRecords: Int): Array[Int] = {
+    if (maxRecords > 0 && maxRecords < input.length) input.take(maxRecords) else input
+  }
+
   // ====================================================================================
   // Baseline Implementation
   // ====================================================================================
@@ -191,6 +195,11 @@ object BenchmarkOHIST {
   // Main Execution
   // ====================================================================================
   def main(args: Array[String]): Unit = {
+    val bitonicVersion = sys.props.getOrElse("BITONIC_VERSION", sys.env.getOrElse("BITONIC_VERSION", "default")).trim.toLowerCase
+    require(Set("default", "padded", "recursive").contains(bitonicVersion),
+      "BITONIC_VERSION must be default, padded, or recursive")
+    if (bitonicVersion != "default") sys.props.put("BITONIC_VERSION", bitonicVersion)
+
     val resultDir = new java.io.File("result_plot")
     if (!resultDir.exists()) {
       resultDir.mkdirs() // equivalent to mkdir -p result_plot
@@ -212,6 +221,11 @@ object BenchmarkOHIST {
     val ohistPw = new java.io.PrintWriter(ohistCsvFile)
     ohistPw.println("Mode,BatchSize,FileName,Repetition,Total,1-1.OLABEL-OSORT,1-2.OLABEL-Rest,2.OBINSUM(OCNT),3-1.OALIGN-OSORT,3-2.OALIGN-RevCompact,3-3.OALIGN-Rest")
     ohistPw.close()
+
+    val enigMapHistCsvFile = new java.io.File(s"result_plot/benchmark_EnigMap_HIST_${bitonicVersion}.csv")
+    val enigMapHistPw = new java.io.PrintWriter(enigMapHistCsvFile)
+    enigMapHistPw.println("Mode,FileName,Repetition,Total,InputPreparation,EnigMapConstruction,EnigMapInitialize,RecordUpdates,HistogramReadback,BitonicVersion")
+    enigMapHistPw.close()
   
     val inputDirStr = sys.props.getOrElse("INPUT_DIR", sys.env.getOrElse("INPUT_DIR", "../../../Python_Generate_Data/data_benchmark"))
     val dir = new File(inputDirStr)
@@ -223,10 +237,12 @@ object BenchmarkOHIST {
     // Read separated files from Sys Props and point to result_plot
     val baselineFilesStr = sys.props.getOrElse("BASELINE_FILES", "")
     val ohistFilesStr = sys.props.getOrElse("OHIST_FILES", "")
+    val enigMapHistFilesStr = sys.props.getOrElse("ENIGMAP_HIST_FILES", "")
     
     // Map a comma-separated string passed from Bash into an array of File objects.
     val baselineFiles = if (baselineFilesStr.trim.isEmpty) Array.empty[File] else baselineFilesStr.split(",").map(f => new File(dir, f.trim))
     val ohistFiles = if (ohistFilesStr.trim.isEmpty) Array.empty[File] else ohistFilesStr.split(",").map(f => new File(dir, f.trim))
+    val enigMapHistFiles = if (enigMapHistFilesStr.trim.isEmpty) Set.empty[String] else enigMapHistFilesStr.split(",").map(_.trim).toSet
     
     // Receive separate algos strings for Baseline and OHIST
     val algosBaseStr = sys.props.getOrElse("ALGOS_BASELINE", sys.env.getOrElse("ALGOS_BASELINE", "bitonic,bucket"))
@@ -239,6 +255,8 @@ object BenchmarkOHIST {
     val batchSizesStr = sys.props.getOrElse("BATCH_SIZES", sys.env.getOrElse("BATCH_SIZES", "numUniqueKeys"))
     val keyColumnName = sys.props.getOrElse("KEY_COLUMN_NAME", sys.env.getOrElse("KEY_COLUMN_NAME", "column0"))
     val repetitions = sys.props.getOrElse("REPETITIONS", sys.env.getOrElse("REPETITIONS", "3")).toInt
+    val enigMapHistPageSize = sys.props.getOrElse("ENIGMAP_HIST_PAGE_SIZE", sys.env.getOrElse("ENIGMAP_HIST_PAGE_SIZE", "8192")).toInt
+    val benchmarkRecordLimit = sys.props.getOrElse("BENCHMARK_RECORD_LIMIT", sys.env.getOrElse("BENCHMARK_RECORD_LIMIT", "0")).toInt
 
     // ===============================================================================================
     // WARM-UP REPETITION
@@ -252,6 +270,10 @@ object BenchmarkOHIST {
       println(Console.YELLOW + s">>> Repetition 1 of $repetitions is a WARM-UP: it is printed and saved " +
               s"as '1(warmup)' but excluded from the median, which is taken over the remaining $measuredReps run(s)." + Console.RESET)
     val checkCorrectness = sys.props.getOrElse("CHECK_CORRECTNESS", sys.env.getOrElse("CHECK_CORRECTNESS", "true")).toBoolean
+    val enigMapHistCheckCorrectness = sys.props.getOrElse(
+      "ENIGMAP_HIST_CHECK_CORRECTNESS",
+      sys.env.getOrElse("ENIGMAP_HIST_CHECK_CORRECTNESS", checkCorrectness.toString)
+    ).toBoolean
 
     // Safely split strings into arrays, handle empty strings correctly to allow skipping
     val algosBaseline = if (algosBaseStr.trim.isEmpty) Array.empty[String] else algosBaseStr.split(",").map(_.trim.toLowerCase)
@@ -289,8 +311,10 @@ object BenchmarkOHIST {
       
       var (inputDataInts, globalKeys, numUniqueKeys) = DataLoader.loadCsvData(file.getAbsolutePath, keyColumnName)
       if (inputDataInts.nonEmpty) {
+        val sourceRecordCount = inputDataInts.length
+        inputDataInts = limitInputRecords(inputDataInts, benchmarkRecordLimit)
         val totalRecords = inputDataInts.length
-        println(s"     [Info] Total Records: $totalRecords | Unique Keys: $numUniqueKeys")
+        println(s"     [Info] Total Records: $totalRecords${if (totalRecords != sourceRecordCount) s" (prefix of $sourceRecordCount)" else ""} | Unique Keys: $numUniqueKeys")
 
         // Plaintext Ground Truth Calculation (Non-Oblivious)
         // First, group the input elements and compute frequencies in a local map.
@@ -425,8 +449,10 @@ object BenchmarkOHIST {
       
       var (inputDataInts, globalKeys, numUniqueKeys) = DataLoader.loadCsvData(file.getAbsolutePath, keyColumnName)
       if (inputDataInts.nonEmpty) {
+        val sourceRecordCount = inputDataInts.length
+        inputDataInts = limitInputRecords(inputDataInts, benchmarkRecordLimit)
         val totalRecords = inputDataInts.length
-        println(s"     [Info] Total Records: $totalRecords | Unique Keys: $numUniqueKeys")
+        println(s"     [Info] Total Records: $totalRecords${if (totalRecords != sourceRecordCount) s" (prefix of $sourceRecordCount)" else ""} | Unique Keys: $numUniqueKeys")
         
         // Plaintext Ground Truth Calculation (Non-Oblivious)
         // First, group the input elements and compute frequencies in a local map.
@@ -479,11 +505,11 @@ object BenchmarkOHIST {
               var ohistData = inputDataInts.clone()
               val metrics = new RyaMetrics()
 
-              val startOHIST = System.currentTimeMillis()
+              val startOHIST = System.nanoTime()
               OHIST.runOHIST(ohistData, batchSize, globalKeys, metrics)
-              val endOHIST = System.currentTimeMillis()
+              val endOHIST = System.nanoTime()
             
-              ohistTotalTimes(r) = (endOHIST - startOHIST) / 1000.0
+              ohistTotalTimes(r) = (endOHIST - startOHIST) / 1e9
               ohistOlabelOsortTimes(r) = metrics.olabelOsortTime / 1e9
               ohistOlabelRestTimes(r) = metrics.olabelRestTime / 1e9
               ohistObinsumTimes(r) = metrics.obinsumTime / 1e9
@@ -550,6 +576,67 @@ object BenchmarkOHIST {
           }
         } 
         
+        if (enigMapHistFiles.contains(fileName)) {
+          println(s"\n       Running [EnigMap Histogram, bitonic=$bitonicVersion] with pageSize=$enigMapHistPageSize ($repetitions repetitions)...")
+          val enigMapHistTotalTimes = new Array[Double](repetitions)
+          val enigMapHistPrepTimes = new Array[Double](repetitions)
+          val enigMapHistConstructionTimes = new Array[Double](repetitions)
+          val enigMapHistInitTimes = new Array[Double](repetitions)
+          val enigMapHistUpdateTimes = new Array[Double](repetitions)
+          val enigMapHistReadbackTimes = new Array[Double](repetitions)
+
+          for (r <- 0 until repetitions) {
+            val metrics = new EnigMapHistogramMetrics()
+            val startEnigMapHist = System.nanoTime()
+            val enigMapHistogram = EnigMapHistogram.run(inputDataInts, globalKeys, enigMapHistPageSize, metrics)
+            enigMapHistTotalTimes(r) = (System.nanoTime() - startEnigMapHist) / 1e9
+            enigMapHistPrepTimes(r) = metrics.inputPreparationNs / 1e9
+            enigMapHistConstructionTimes(r) = metrics.mapConstructionNs / 1e9
+            enigMapHistInitTimes(r) = metrics.initializationNs / 1e9
+            enigMapHistUpdateTimes(r) = metrics.updateNs / 1e9
+            enigMapHistReadbackTimes(r) = metrics.readbackNs / 1e9
+
+            if (enigMapHistCheckCorrectness) {
+              require(groundTruthArr.sameElements(enigMapHistogram), s"EnigMap histogram correctness failed for $fileName")
+              println(Console.GREEN + s"         [Correctness Check] EnigMap histogram passed for $totalRecords records." + Console.RESET)
+            }
+
+            println(s"       -> Run (${r + 1}/$repetitions)${if (r < warmupReps) " [WARM-UP]" else ""}... [Total: ${formatTime(enigMapHistTotalTimes(r))}]")
+            println(s"          (Prepare: ${formatTime(enigMapHistPrepTimes(r))} | Map construction: ${formatTime(enigMapHistConstructionTimes(r))} | Initialize: ${formatTime(enigMapHistInitTimes(r))} | Updates: ${formatTime(enigMapHistUpdateTimes(r))} | Readback: ${formatTime(enigMapHistReadbackTimes(r))})")
+
+            val repStr = if (r < warmupReps) s"${r + 1}(warmup)" else (r + 1).toString
+            val fwRep = new FileWriter(enigMapHistCsvFile, true)
+            fwRep.write(s"EnigMap-HIST,$fileName,$repStr,${enigMapHistTotalTimes(r)},${enigMapHistPrepTimes(r)},${enigMapHistConstructionTimes(r)},${enigMapHistInitTimes(r)},${enigMapHistUpdateTimes(r)},${enigMapHistReadbackTimes(r)},$bitonicVersion\n")
+            fwRep.close()
+            forceGcAndCooldown()
+          }
+
+          val measuredTotals = enigMapHistTotalTimes.drop(warmupReps)
+          val medianIdx = medianIndex(measuredTotals)
+          val medTotal = measuredTotals(medianIdx)
+          val medPrep = enigMapHistPrepTimes.drop(warmupReps)(medianIdx)
+          val medConstruction = enigMapHistConstructionTimes.drop(warmupReps)(medianIdx)
+          val medInit = enigMapHistInitTimes.drop(warmupReps)(medianIdx)
+          val medUpdate = enigMapHistUpdateTimes.drop(warmupReps)(medianIdx)
+          val medReadback = enigMapHistReadbackTimes.drop(warmupReps)(medianIdx)
+
+          println(s"       [EnigMap-HIST Median of $measuredReps measured]: Total: ${formatTime(medTotal)}")
+          val fwLog = new FileWriter(logFile, true)
+          fwLog.write("\n=====================================================================\n")
+          fwLog.write(s"Mode: EnigMap-HIST, Bitonic version: $bitonicVersion, Input: $fileName, Records: $totalRecords, Keys: $numUniqueKeys, PageSize: $enigMapHistPageSize ($repetitions runs: $warmupReps warm-up + $measuredReps measured)\n")
+          fwLog.write(s"Median-Run Total       : ${formatTime(medTotal)}\n")
+          fwLog.write(s"  - Input Preparation  : ${formatTime(medPrep)}\n")
+          fwLog.write(s"  - EnigMap Construction: ${formatTime(medConstruction)}\n")
+          fwLog.write(s"  - EnigMap Initialize : ${formatTime(medInit)}\n")
+          fwLog.write(s"  - Record Updates     : ${formatTime(medUpdate)}\n")
+          fwLog.write(s"  - Histogram Readback : ${formatTime(medReadback)}\n")
+          fwLog.close()
+
+          val fwMedian = new FileWriter(enigMapHistCsvFile, true)
+          fwMedian.write(s"EnigMap-HIST,$fileName,Median,$medTotal,$medPrep,$medConstruction,$medInit,$medUpdate,$medReadback,$bitonicVersion\n")
+          fwMedian.close()
+        }
+
         // Memory cleanup moved completely out of the inner loops to prevent NullPointerException
         inputDataInts = null
         globalKeys = null
@@ -561,7 +648,7 @@ object BenchmarkOHIST {
     
     println("\n====================================================================")
     println("All experiments completed! Log saved to: result_plot/benchmark_OHIST_log.txt")
-    println("Raw result saved to: result_plot/benchmark_OHIST.csv & result_plot/benchmark_Baseline.csv")
+    println(s"Raw result saved to: result_plot/benchmark_OHIST.csv, benchmark_Baseline.csv, and ${enigMapHistCsvFile.getName}")
     println("====================================================================")
   }
 }
