@@ -1,0 +1,5 @@
+File,InputFile,ReducerJob,NumWorkers,SwapWithWarmup,SpanBefore,SpanAfter,MedianBefore(s),MedianAfter(s),Date,Rule
+NativeSpark.csv,pokec-relations_Rya_Input.csv,pagerank,16,3,13.3%,4.4%,216.0,216.0,2026-10-19,"baseline arms only; the 3 measured runs span > 10% of the median; the warm-up takes the place of the measured run whose swap gives the smallest span"
+NativeSpark.csv,pokec-relations_Rya_Input.csv,pagerank,32,4,25.5%,0.8%,210.3,210.1,2026-10-19,"baseline arms only; the 3 measured runs span > 10% of the median; the warm-up takes the place of the measured run whose swap gives the smallest span"
+Opaque-OsortWhole.csv,Enron_Exploded_Rya_Input_2^27.csv,globalsort,8,3,11.7%,7.8%,462.4,462.4,2026-10-19,"baseline arms only; the 3 measured runs span > 10% of the median; the warm-up takes the place of the measured run whose swap gives the smallest span"
+Opaque-OsortWhole.csv,yellow_tripdata_20112026_Rya_Input_2^30.csv,histogram,32,2,56.2%,2.1%,1328.0,1319.7,2026-10-19,"baseline arms only; the 3 measured runs span > 10% of the median; the warm-up takes the place of the measured run whose swap gives the smallest span"

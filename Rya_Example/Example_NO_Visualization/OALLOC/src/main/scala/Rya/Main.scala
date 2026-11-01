@@ -333,6 +333,11 @@ object Main {
     println(f"[Config] SHUFFLE_ALGO  : $shuffleAlgo")
     println(f"[Config] OCOMPACT_ALGO : $ocompactAlgo")
     println(f"[Config] SKIP_ENIGMAP  : $skipEnigMap" + Console.RESET)
+    // OALLOC_SECURITY / LAMBDA (OALLOC only; the EnigMap baseline keeps its coin-flip padding)
+    OALLOC.requireValidOptions()
+    println(Console.YELLOW + f"[Config] OALLOC_SECURITY : ${OALLOC.security}" +
+            (if (OALLOC.lambdaOn) s" (LAMBDA = ${OALLOC.lambdaLabel}: C(lambda) pairs from every weaver to every reducer)"
+             else " (coin-flip padding)") + Console.RESET)
 
     // 2. Load Data using
     println(s"\n[Step 0] Loading Weaver records from $inputFile...")
@@ -398,6 +403,7 @@ object Main {
     // Optional Correctness Check
     if (CheckCorrectness) {
       OALLOC.checkCorrectness(pOAlloc, inKeys)
+      OALLOC.checkQuotas(pOAlloc, globalHistogramArr, numReducers, numWeavers, alpha)
     }
     
     // Save OALLOC Result

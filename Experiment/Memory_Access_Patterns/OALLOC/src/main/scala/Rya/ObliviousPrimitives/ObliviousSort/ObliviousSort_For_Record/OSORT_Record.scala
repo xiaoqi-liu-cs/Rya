@@ -11,6 +11,8 @@ object OSORT_Record {
   
     if (algo == "bitonic") {
       // Bitonic Sort
+      // BITONIC_VERSION option - recursive bitonic sort on arbitrary sizes (both arms of the benchmark sort here)
+      if (RecursiveBitonicSort.enabled) RecursiveBitonicSort.sort(meta, records) else
       BitonicSort_Record.sort(meta, records)
     } else if (algo == "bucket") {
       // Bucket Oblivious Sort where the final step Butterfly Network are assumed to be done locally

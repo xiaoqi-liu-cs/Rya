@@ -15,6 +15,10 @@ export KEY_COLUMN_NAME="column0"
 export OSORT_ALGO="bitonic"         # Choose from "bitonic", "bucket", "bucket_strict"
 export SHUFFLE_ALGO="orshuffle"    # Used only when OSORT_ALGO=bucket_strict
 export OCOMPACT_ALGO="orcompact"   # Choose from "orcompact", "tight"
+# BITONIC_VERSION (only with "bitonic"; OALLOC and EnigMap both sort with OSORT_Record, so it applies to both):
+#   "recursive"  (default) bitonic sort on arbitrary sizes, no padding to a power of two.
+#   "padded"     pad every sort to the next power of two.
+export BITONIC_VERSION="recursive"
 
 # Cache-blocking budget for ONE bitonic block, in KB (0 disables).
 # Using a stride to reduece cache pressure for all bitonic sorts.
@@ -35,6 +39,16 @@ export PAGE_SIZES="8192"
 export ALPHA="2"
 export NUM_REDUCERS="4"
 export NUM_WEAVERS="4"
+# ------------------- [Configure Rya] --------------------
+# OALLOC_SECURITY (the OALLOC arm; the EnigMap arm keeps its coin-flip padding):
+#   "lambda"  (default) the paper's padding (Thm. 5.4, Alg. 5): the weaver sends
+#             C(lambda) = ceil(n_r/w + sqrt(4*lambda*n_r/w) + 2*lambda) pairs to every reducer, real or dummy.
+#   "off"     the previous padding: n_r - C_j coin flips per reducer j, each adding a dummy with
+#             probability 1/w (as the EnigMap arm).
+export OALLOC_SECURITY="lambda"
+# LAMBDA: statistical security parameter of OALLOC_SECURITY="lambda" (Thm. 5.4).
+export LAMBDA="20"
+# --------------------------------------------------------
 
 export CHECK_CORRECTNESS="true"
 export SKIP_ENIGMAP="true"         # Set to true to skip the extremely slow Baseline (EnigMap) ORAM searches.
@@ -60,6 +74,7 @@ echo "2. Starting RYA OALLOC Standard Run (Native Java Environment)"
 echo "Input File: $INPUT_FILE"
 echo "Algorithm : $OSORT_ALGO (Sort) | $OCOMPACT_ALGO (OCompact)"
 echo "Reducers  : $NUM_REDUCERS | Weavers: $NUM_WEAVERS | Alpha: $ALPHA"
+echo "BITONIC_VERSION: $BITONIC_VERSION | OALLOC_SECURITY: $OALLOC_SECURITY (LAMBDA: $LAMBDA)"
 echo "JVM Memory: Xmx: $XMX_MEM, Xms: $XMS_MEM"
 echo -e "====================================================================\n"
 
@@ -71,6 +86,9 @@ java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -DSHUFFLE_ALGO="$SHUFFLE_ALGO" \
     -DOCOMPACT_ALGO="$OCOMPACT_ALGO" \
     -DBITONIC_BLOCK_KB="$BITONIC_BLOCK_KB" \
+    -DBITONIC_VERSION="$BITONIC_VERSION" \
+    -DOALLOC_SECURITY="$OALLOC_SECURITY" \
+    -DLAMBDA="$LAMBDA" \
     -DPAGE_SIZES="$PAGE_SIZES" \
     -DALPHA="$ALPHA" \
     -DNUM_REDUCERS="$NUM_REDUCERS" \

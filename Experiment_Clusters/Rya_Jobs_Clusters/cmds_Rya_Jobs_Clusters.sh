@@ -255,6 +255,9 @@ run_rya() {
     # well as the driver. RyaJobs checks that every executor sees the same values as the driver.
     algo_props=(
         -DOSORT_ALGO="$OSORT_ALGO"
+        -DBITONIC_VERSION="${BITONIC_VERSION:-recursive}"
+        -DOALLOC_SECURITY="${OALLOC_SECURITY:-lambda}"
+        -DLAMBDA="${LAMBDA:-20}"
         -DBITONIC_BLOCK_KB="$BITONIC_BLOCK_KB"
         -DOCOMPACT_ALGO="$OCOMPACT_ALGO"
         -DOSHUFFLE_ALGO="$OSHUFFLE_ALGO"
@@ -290,6 +293,12 @@ run_rya() {
         -DNUM_WORKERS="$4"
         -DBATCH_SIZE="$BATCH_SIZE"
         -DNUM_UNIQUE_KEYS="$NUM_UNIQUE_KEYS"
+        -DSAMPLING="${SAMPLING:-false}"
+        -DHIST_PADDING="${HIST_PADDING:-false}"
+        # Empty when SAMPLING="false" (not used); unset -> the default, as in RyaConfig.
+        -DSAMPLING_METHOD="${SAMPLING_METHOD-ohist_without_oalign}"
+        -DBETA="${BETA:-0.01}"
+        -DGLOBAL_SEED="${GLOBAL_SEED:-42}"
         -DALPHA="$ALPHA"
         -DSPARK_COMPRESSION="$SPARK_COMPRESSION"
         -DSTORE_IN_CACHE="$STORE_IN_CACHE"

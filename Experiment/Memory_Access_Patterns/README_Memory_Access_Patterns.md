@@ -38,7 +38,10 @@ Finally, evaluate the RYA protocol, which utilizes doubly oblivious algorithms t
 ```bash
 ./run_DAMON_OALLOC.sh
 ```
-* Result:
+* **Configuration** (top of each script; the same options as `Rya_Jobs`):
+  - `BITONIC_VERSION` (all four Rya scripts, only with `OSORT_ALGO="bitonic"`): `"recursive"` (default) sorts arbitrary sizes without padding; `"padded"` pads every sort to the next power of two.
+  - `OALLOC_SECURITY` and `LAMBDA` (`run_OALLOC.sh`, `run_DAMON_OALLOC.sh`): `"lambda"` (default, paper Alg. 5 and Thm. 5.4) makes the weaver send exactly `C(lambda) = ceil(n_r/w + sqrt(4*lambda*n_r/w) + 2*lambda)` pairs to every reducer, `C(lambda) - RealCnt` of them dummies (a weaver with more real pairs for a reducer aborts); `"off"` keeps the previous coin-flip padding. `LAMBDA` defaults to 20.
+* Result (recorded before these options existed, i.e. with padded bitonic sorts and coin-flip padding; re-run the scripts to regenerate the heatmaps):
  - OHIST: (identical: 26.7s, random: 26.9s)
  - OALLOC: (identical: 176.8s, random: 178.3s)
 * **Note**: To integrate with Apache Spark, the Rya protocol is implemented in Scala and runs on the Java Virtual Machine (JVM). Because the JVM lacks direct access to hardware instructions (CMOV in C/C++), you may observe minor execution time variations between different data distributions. These discrepancies are probably driven by JVM GC pauses and JIT compilation—rather than algorithmic leakage, and are considered acceptable within this execution environment.

@@ -38,17 +38,21 @@ export MAX_RETRIES="3"
 # --- Group 1 Configuration ---
 export INPUT_FILES1="Enron_Exploded_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES1="Word"
-export REDUCER_JOBS1=",histogram,globalsort,median,invertedindex"
+export REDUCER_JOBS1=",histogram,globalsort,globalmedian,invertedindex"
 export VALUE_COLUMN_INDEX1="1"	    # Only for REDUCER_JOB="perkeymedian", Enron: 1 -> Message-ID
 export VALUE_STRING1="true"         # Only for REDUCER_JOB="perkeymedian", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
+export SAMPLING1="true"		# k unknown (k = n): sampled histogram; see SAMPLING below
+export HIST_PADDING1="true"	# Only with SAMPLING1="true"; see HIST_PADDING below
 export NUM_WORKERS1="8,16,32"
 
 # --- Group 2 Configuration ---
 export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES2="pulocationid"
-export REDUCER_JOBS2=",histogram,globalsort,median,invertedindex"
+export REDUCER_JOBS2=",histogram,globalsort,perkeymedian,invertedindex"
 export VALUE_COLUMN_INDEX2="16"	    # Only for REDUCER_JOB="perkeymedian", NY Taxi: 16 -> total_amount
 export VALUE_STRING2="false"        # [Fallback to prevent NullPointer/Parse errors]
+export SAMPLING2="false"		# k known and small: exact histogram; see SAMPLING below
+export HIST_PADDING2="false"	# Only with SAMPLING2="true"; see HIST_PADDING below
 export NUM_WORKERS2="8,16,32"
 
 # --- Group 3 Configuration ---
@@ -57,6 +61,8 @@ export KEY_COLUMN_NAMES3="source_node"
 export REDUCER_JOBS3="pagerank"
 export VALUE_COLUMN_INDEX3="1"      # [Fallback to prevent NullPointer/Parse errors]
 export VALUE_STRING3="false"        # [Fallback to prevent NullPointer/Parse errors]
+export SAMPLING3="true"		# k unknown (k = n): sampled histogram; see SAMPLING below
+export HIST_PADDING3="true"	# Only with SAMPLING3="true"; see HIST_PADDING below
 export NUM_WORKERS3="8,16,32"
 # ----------------------------------------------------------------------
 
@@ -65,9 +71,20 @@ export NUM_WORKERS3="8,16,32"
 # ------------------ [Configure Weave] -------------------
 # Weave Specific Parameters (Matching Paper Definitions)
 export ALPHA="2"        # Capacity threshold (e.g., 2x)
-# Must be BETA="1" when running REDUCER_JOBS="perkeymedian"/"globalmedian"/"globalsort"
-export BETA="1"         # Histogram sampling rate (e.g., 1% = 0.01, 100% = 1 => exact global histogram)
-export DELTA="0"        # Noise compensation for estimation variance (e.g., 5% = 0.05)
+# --------------------------------------------------------
+
+# --------------- [Configure k is unknown] ---------------
+# SAMPLING and HIST_PADDING are selected per group above (SAMPLING<g>, HIST_PADDING<g>).
+# SAMPLING and HIST_PADDING are ONLY for inputs whose number of keys k is NOT known, i.e. the runs
+# that set k = n (Rya: NUM_UNIQUE_KEYS="=n"), here Enron and Pokec. With a small k that is known
+# (NY Taxi: 265 keys) keep both "false": the histogram is already small and exact.
+# SAMPLING="true": the sampled histogram of the Weave paper (Sec. 3.4) with BETA below.
+# SAMPLING="false": the exact histogram (the version used so far); BETA is then not used
+#                   (BETA = 1). REDUCER_JOBS="histogram" always runs with BETA = 1.
+# HIST_PADDING="true": every weaver pads its local histogram to ceil(BETA * n/w) entries (n/w without
+#                   sampling) before sending it, and the global histogram sent back is padded to
+#                   w times that. "false": both travel unpadded (the version used so far).
+export BETA="0.01"      # Histogram sampling rate, used only when SAMPLING<g>="true" (paper: 1% = 0.01)
 export GLOBAL_SEED="42" # Random Seed
 # --------------------------------------------------------
 
@@ -173,12 +190,16 @@ for g in $GROUP_IDS; do
     export VALUE_COLUMN_INDEX="${!var_validx}"
     var_vstr="VALUE_STRING$g"
     export VALUE_STRING="${!var_vstr}"
+    var_sampling="SAMPLING$g"
+    export SAMPLING="${!var_sampling}"
+    var_hpad="HIST_PADDING$g"
+    export HIST_PADDING="${!var_hpad}"
 
     echo -e "\n===================================================================="
     echo ">>> Starting Complete Group Run $g"
     echo ">>> Passing Complete Files: $CURRENT_GROUP_FILES"
     echo ">>> Passing Complete Jobs: ${CURRENT_GROUP_JOBS:-"Shuffle-Only"}"
-    echo ">>> Current VALUE_COLUMN_INDEX: $VALUE_COLUMN_INDEX | Weave Beta: $BETA"
+    echo ">>> Current VALUE_COLUMN_INDEX: $VALUE_COLUMN_INDEX | SAMPLING: $SAMPLING (beta: $BETA) | HIST_PADDING: $HIST_PADDING"
     echo ">>> Workers: $CURRENT_GROUP_WORKERS"
     echo "===================================================================="
 

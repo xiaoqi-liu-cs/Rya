@@ -16,7 +16,7 @@ case class RyaConfig(
     numBatches: Int,
     alpha: Double,         // used for OALLOC
     sampling: Boolean,     // true: sampled histogram (RyaProtocolSampling); false: OHIST / Sort+Align over k slots
-    histPadding: Boolean,  // SAMPLING only: local histograms padded to ceil(beta * n/w) entries
+    histPadding: Boolean,  // SAMPLING only: local histograms sent with one entry per sampled pair (|L~_y| entries)
     beta: Double,          // sampling rate (1 when SAMPLING=false)
     globalSeed: Long,      // PRG seed of the sampling, GLOBAL_SEED ^ weaver, as in Weave
     bitonicVersion: String, // "padded" or "recursive" bitonic sort (OSORT_ALGO=bitonic)
@@ -57,7 +57,7 @@ object RyaConfig {
 
   /** OHIST_METHOD and SAMPLING_METHOD as set, "" when set empty. Unlike prop(), an EMPTY value is kept: it means
     * the method is not used. A property not passed at all takes its default: OHIST_METHOD "ohist" (as before
-    * SAMPLING_METHOD existed), SAMPLING_METHOD "ohist_without_oalign" (paper Sec. 5.5). */
+    * SAMPLING_METHOD existed), SAMPLING_METHOD "ohist_without_oalign" (paper Sec. 5.4). */
   def ohistMethodSet: String = sys.props.getOrElse("OHIST_METHOD", "ohist").trim.toLowerCase
   def samplingMethodSet: String =
     SampledHistogram.canonicalMethod(sys.props.getOrElse("SAMPLING_METHOD", SampledHistogram.OHIST_WITHOUT_OALIGN))
@@ -101,7 +101,7 @@ object RyaConfig {
     // SAMPLING="true": the sampled histogram (RyaProtocolSampling), for k not public and declared k = n.
     // SAMPLING="false" (default, the version used so far): OHIST / Sort+Align over the k slots; BETA = 1.
     // The histogram job always takes BETA = 1: its result IS the histogram of the k slots.
-    // No DELTA: every reducer receives n_r pairs either way (SampledHistogram.sampledCapacity).
+    // The pairs every reducer receives follow OALLOC_SECURITY with and without sampling (OALLOC, RyaProtocolSampling).
     // The histogram-k=n job always samples (it is the histogram for an unknown k).
     val samplingSet = prop("SAMPLING", "false").toBoolean
     val jobForSampling = prop("CURRENT_JOB", "").toLowerCase

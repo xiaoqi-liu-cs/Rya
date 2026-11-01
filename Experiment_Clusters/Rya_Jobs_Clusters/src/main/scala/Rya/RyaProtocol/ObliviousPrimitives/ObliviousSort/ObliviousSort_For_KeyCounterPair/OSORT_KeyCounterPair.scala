@@ -13,6 +13,8 @@ object OSORT_KeyCounterPair {
   
     if (algo == "bitonic") {
       // Bitonic Sort
+      if (RecursiveBitonicSort.enabled) RecursiveBitonicSort.sort(Data)
+      else
       BitonicSort_KeyCounterPair.sort(Data)
     } else if (algo == "bucket") {
       // Bucket Oblivious Sort where the final step Butterfly Network are assumed to be done locally

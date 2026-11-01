@@ -128,8 +128,9 @@ export OSORT_ALGO="bitonic"
 # BITONIC_VERSION is selected per group above (BITONIC_VERSION<g>; Rya only, only with OSORT_ALGO="bitonic"):
 #   "recursive"  (default) bitonic sort on arbitrary sizes, no padding to a power of two.
 #   "padded"     pad every sort to the next power of two
-# With SAMPLING="true" the two sorts of the sampled histogram (the sample, s keys, and the merged w * P
-# entries; their sizes are not powers of two) always use "recursive"; BITONIC_VERSION sets every other sort.
+# With SAMPLING="true" the two sorts of the sampled histogram (the sample, |L~_y| keys, and the merged
+# sum_y |L~_y| entries; their sizes are not powers of two) always use "recursive"; BITONIC_VERSION sets every
+# other sort.
 # Cache-blocking budget for ONE bitonic block, in KB (0 disables).
 # The three bitonic sorts carry different payload sizes and strides:
 #   BitonicSort 4 B/element; KeyCounterPair 8 B; Record about 12 B.
@@ -163,7 +164,7 @@ export OSHUFFLE_ALGO="orshuffle"
 # SAMPLING and HIST_PADDING are ONLY for inputs whose number of keys k is NOT known, i.e. the runs
 # that set k = n (Rya: NUM_UNIQUE_KEYS="=n"), here Enron and Pokec. With a small k that is known
 # (NY Taxi: 265 keys) keep both "false": the histogram is already small and exact.
-# SAMPLING="true": each weaver samples ceil(BETA * n/w) of its keys and builds a small local histogram
+# SAMPLING="true": each weaver keeps each of its pairs with probability BETA and builds a small local histogram
 #                  by SAMPLING_METHOD (below); the weavers exchange these, OSORT + count them into one
 #                  global sampled histogram, run Next-Fit on it (a key between two sampled keys stays
 #                  on the current reducer, so the key order holds for globalsort); every reducer still
@@ -171,19 +172,21 @@ export OSHUFFLE_ALGO="orshuffle"
 # SAMPLING="false": OHIST / Sort+Align over the k slots (the version used so far); BETA unused.
 # REDUCER_JOBS="histogram" always runs with BETA = 1 (SAMPLING is ignored for it).
 # SAMPLING_METHOD (only with SAMPLING="true"): how each weaver builds its local sampled histogram.
-#   "ohist_without_oalign"  (default) OHIST's steps 1-8 on the sample (OLABEL + OBINSUM) without OALIGN (paper Sec. 5.5).
+#   "ohist_without_oalign"  (default) OHIST's steps 1-8 on the sample (OLABEL + OBINSUM) without OALIGN (paper Sec. 5.4).
 #   "sort+count"            OSORT the sample, then one scan counts every run of equal keys (faster on its own, the
 #                           same E2E: the global OSORT that follows costs ~10x the local step).
-# Both sort the sample with the recursive bitonic sort and give the same P entries, so the global histogram
+# Both sort the sample with the recursive bitonic sort and give the same |L~_y| entries, so the global histogram
 # (OSORT + count of all weavers' entries) and everything after it are the same for both.
 # Only the method a group uses is set: SAMPLING<g>="true" -> OHIST_METHOD<g>="" (unless the group runs the
 # "histogram" job, which always builds the exact k-slot histogram with OHIST_METHOD<g>), SAMPLING<g>="false" ->
 # SAMPLING_METHOD<g>="". At least one of the two must be set (checked below; RyaJobs checks every job).
-# HIST_PADDING="true": every local sampled histogram is padded to ceil(BETA * n/w) entries before it
-#                  is sent; "false": only its real entries are sent. Used only with SAMPLING="true".
+# HIST_PADDING="true": every local sampled histogram is sent with one entry per sampled pair (|L~_y|
+#                  entries); "false": only its real entries are sent. Used only with SAMPLING="true".
 # Rya and Weave read SAMPLING, HIST_PADDING, BETA and GLOBAL_SEED (the same values for both arms);
-# Opaque and NativeSpark do not. One difference: with SAMPLING="false" and HIST_PADDING="true" Weave pads
-# its exact local histogram to n/w entries, while Rya ignores HIST_PADDING; keep both "false" or both "true".
+# Opaque and NativeSpark do not. Rya keeps each pair with probability BETA (Rya paper Sec. 5.4), Weave keeps
+# exactly ceil(BETA * n_w) pairs (Weave paper Sec. 3.4). Also: with SAMPLING="false" and HIST_PADDING="true"
+# Weave pads its exact local histogram to n/w entries, while Rya ignores HIST_PADDING; keep both "false" or
+# both "true".
 export BETA="0.01"        # sampling rate, used only when SAMPLING<g>="true" (Weave paper: 1%)
 export GLOBAL_SEED="42"   # PRG seed of the sampling, GLOBAL_SEED ^ weaver (Rya and Weave)
 # --------------------------------------------------------
@@ -196,7 +199,8 @@ export ALPHA="2"                           # Dummy factor for OALLOC
 # OALLOC_SECURITY (Step 3, OALLOC):
 #   "lambda"  (default) the paper's padding (Thm. 5.4): Next-Fit fills up to n_r, every weaver sends
 #             C(lambda) = ceil(n_r/w + sqrt(4*lambda*n_r/w) + 2*lambda) pairs to every reducer. With SAMPLING="true"
-#             n_r is replaced by n_r~ = n_r + 2*eps (Thm. 5.6; eps from a Chernoff bound over all key ranges).
+#             (Thm. 5.6; eps from a Chernoff bound over all key ranges) the next-fit capacity becomes n_r + eps, so
+#             that each reducer receives at most n_r~ = n_r + 2*eps real pairs, and C(lambda) is computed with n_r~.
 #   "off"     the per-pair quotas split n_r exactly; Next-Fit keeps a 6-sigma reserve inside n_r.
 # LAMBDA: statistical security parameter of OALLOC_SECURITY="lambda" (failure probability 2^-LAMBDA).
 #   n = 2^30, r = w = 32, alpha = 2: 20 -> +0.62% pairs over alpha*n, 40 -> +0.88%.

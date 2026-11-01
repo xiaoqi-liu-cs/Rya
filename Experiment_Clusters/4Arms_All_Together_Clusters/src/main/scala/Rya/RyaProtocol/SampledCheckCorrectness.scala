@@ -19,18 +19,26 @@ object SampledCheckCorrectness {
   def checkHistogram(inKeys: Array[Int], d: SampledDiag): Unit = {
     import SampledHistogram._
     val w = d.numWeavers
-    // Every weaver samples min(P, n_w) keys (RyaProtocolSampling 3.1; n_w from the random distribution of Step 1).
-    val expectSamples = d.weaverSizes.map(nw => math.min(d.padLocal, nw).toLong).sum
+    // Every weaver keeps each of its n_w pairs with probability beta (RyaProtocolSampling 3.1): |L~_y| ~ Bin(n_w, beta).
+    val expectSamples = d.sampleSizes.map(_.toLong).sum
     val real = d.concat.filter(_ != DUMMY)
 
-    // S1: the local histograms hold exactly the min(P, n_w) samples of every weaver, and have the public length
-    //     w * P when padded.
+    // S1: the local histograms count exactly the sum_y |L~_y| sampled pairs, and have that many entries when padded
+    //     (one entry per sampled pair); every |L~_y| lies within 6 standard deviations of beta * n_w.
     val total = real.map(e => countOf(e).toLong).sum
-    val lenOk = !d.histPadding || d.concat.length == w * d.padLocal
-    if (total == expectSamples && lenOk)
-      ok(s"Sampled Check 1 Passed: the local histograms count sum_w s_w = $total samples" +
-         (if (d.histPadding) s", padded to w * P = ${w * d.padLocal} entries." else s" in ${d.concat.length} unpadded entries."))
-    else bad(s"Sampled Check 1 Failed: $total samples (expected $expectSamples), ${d.concat.length} entries (padded: ${d.histPadding}, P = ${d.padLocal}).")
+    val lenOk = !d.histPadding || d.concat.length.toLong == expectSamples
+    val zs = (0 until w).map { y =>
+      val mean = d.beta * d.weaverSizes(y)
+      val sd = math.sqrt(d.weaverSizes(y) * d.beta * (1.0 - d.beta))
+      if (sd == 0.0) (if (d.sampleSizes(y) == mean) 0.0 else Double.PositiveInfinity) else (d.sampleSizes(y) - mean) / sd
+    }
+    val sizesOk = zs.forall(z => math.abs(z) <= 6.0)
+    if (total == expectSamples && lenOk && sizesOk)
+      ok(s"Sampled Check 1 Passed: the local histograms count sum_y |L~_y| = $total sampled pairs" +
+         (if (d.histPadding) " in as many entries" else s" in ${d.concat.length} unpadded entries") +
+         f"; |L~_y| = ${d.sampleSizes.mkString("[", ", ", "]")}, max |z| vs beta * n_w = ${zs.map(math.abs).max}%.2f.")
+    else bad(s"Sampled Check 1 Failed: $total sampled pairs (expected $expectSamples), ${d.concat.length} entries " +
+             s"(padded: ${d.histPadding}), |L~_y| = ${d.sampleSizes.mkString(",")} for n_w = ${d.weaverSizes.mkString(",")}.")
 
     // S2: h-hat (OSORT + count) equals a plain merge of the local histograms: its real entries, in array order,
     //     are the distinct sampled keys in increasing key order with their summed counts; every other entry is

@@ -27,14 +27,16 @@ object WeaveSaveResultClusters {
     val all = phases :+ reducer
     if (needsHeader) {
       val phaseCols = all.map(p => s"${p.name}_IN(s),${p.name}_CPU(s),${p.name}_OUT(s),${p.name}_TOTAL(s)").mkString(",")
-      fwCsv.write("Baseline,SortMode,InputFile,ReducerJob,NumWorkers,Param,Repetition," + phaseCols +
+      // SAMPLING,HIST_PADDING,BETA,GLOBAL_SEED after SortMode - archive an older result.csv first.
+      fwCsv.write("Baseline,SortMode,SAMPLING,HIST_PADDING,BETA,GLOBAL_SEED,InputFile,ReducerJob,NumWorkers,Param,Repetition," + phaseCols +
                   ",PROTOCOL_CPU(s),ALL_PHASE_CPU(s),TOTAL_TIME(s),JVM_GC_TIME(s),SHUFFLE_READ_WAIT(s),SHUFFLE_WRITE_DISK(s),SHUFFLE_READ(MB),SHUFFLE_WRITE(MB),MEM_SPILL(MB),DISK_SPILL(MB),SERIALIZATION(s)\n")
     }
 
     val phaseVals = all.map(p => s"${p.in},${p.cpu},${p.out},${p.total}").mkString(",")
     val protocolCpu = phases.map(_.cpu).sum
     val allCpu = protocolCpu + reducer.cpu
-    fwCsv.write(s"Weave,-,$currentFileName,${config.jobType},${config.numWeavers},${config.alpha},$repStr," +
+    // The effective SAMPLING, HIST_PADDING, BETA (1 when SAMPLING=false), GLOBAL_SEED.
+    fwCsv.write(s"Weave,-,${config.sampling},${config.histPadding},${config.beta},${config.globalSeed},$currentFileName,${config.jobType},${config.numWeavers},${config.alpha},$repStr," +
                 s"$phaseVals,$protocolCpu,$allCpu,$totalWallClock,$jvmGCTime,$fetchWaitTime,$writeTime,$shuffleReadMB,$shuffleWriteMB,$memSpillMB,$diskSpillMB,$serTimeSec\n")
     fwCsv.close()
   }
@@ -64,6 +66,9 @@ object WeaveSaveResultClusters {
       case "histogram" =>
         if (finalCollectedData.nonEmpty) saveHistogram(finalCollectedData)
         else saveHistogram(NonObliviousJobsFunctions.mergeHistogram(jobResultRDD.filter(_._1 != Int.MaxValue).collect()))
+      // histogram-k=n - the reducers' rows, merged on the master.
+      case WeaveConfig.HISTOGRAM_K_N =>
+        saveHistogram(NonObliviousJobsFunctions.mergeHistogram(jobResultRDD.filter(_._1 != Int.MaxValue).collect()))
       case "globalsort" | "" | "none" => saveRecords(jobResultRDD, originalHeader, numFields)
       case "median" | "perkeymedian" => savePerKeyMedian(jobResultRDD, originalHeader)
       case "globalmedian" => saveGlobalMedian(finalCollectedData, originalHeader)

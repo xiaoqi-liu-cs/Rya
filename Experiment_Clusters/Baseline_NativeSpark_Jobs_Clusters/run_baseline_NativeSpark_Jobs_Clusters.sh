@@ -48,7 +48,7 @@ export NUM_WORKERS="32"
 #          midpoint of the globally sorted data. "median" is still accepted as the old spelling
 #          of "perkeymedian".
 # Set REDUCER_JOB="" to skip the Reducer-Side Job, only do the NativeSpark shuffle
-export REDUCER_JOBS=",histogram,globalsort,median,invertedindex,pagerank" # Can choose multiple REDUCER_JOB to run step by step.
+export REDUCER_JOBS=",histogram,globalsort,perkeymedian,invertedindex,pagerank" # Can choose multiple REDUCER_JOB to run step by step.
 
 # Word is automatically set to Key!
 # Specify which column do you want to consider as docID when processing invertedIndex Job.

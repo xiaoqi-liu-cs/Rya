@@ -4,7 +4,7 @@ set -euo pipefail
 # Standalone EnigMap histogram benchmark. Defaults target the three requested
 # k=2^20 datasets; override INPUT_DIR or EXEC_MODE when running elsewhere.
 EXEC_MODE="${EXEC_MODE:-sgx}" # sgx, direct, or native
-INPUT_DIR="${INPUT_DIR:-/mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Python_Generate_Data/data_benchmark}"
+INPUT_DIR="${INPUT_DIR:-/home/cc/Rya/Python_Generate_Data/data_benchmark}"
 ENIGMAP_HIST_FILES="${ENIGMAP_HIST_FILES:-random_2^20Rows_2^20Keys_2Cols.csv,random_2^22Rows_2^20Keys_2Cols.csv,random_2^24Rows_2^20Keys_2Cols.csv}"
 KEY_COLUMN_NAME="${KEY_COLUMN_NAME:-column0}"
 

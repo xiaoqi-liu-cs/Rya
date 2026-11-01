@@ -344,7 +344,7 @@ object WeaveJobs {
 
     // Parse comma-separated strings for REDUCER_JOBS
     val reducerJobsStr = sys.props.getOrElse("REDUCER_JOBS", "")
-    val reducerJobsList = reducerJobsStr.split(",").map(_.trim.toLowerCase)
+    val reducerJobsList = reducerJobsStr.split(",").map(j => WeaveConfig.canonicalJob(j.trim.toLowerCase))
     
     // Parse comma-separated strings for NUM_WORKERS
     val numWorkersStr = sys.props.getOrElse("NUM_WORKERS", "3")
@@ -456,7 +456,14 @@ object WeaveJobs {
 			val config = WeaveConfig.load(isPrint = true)
             // PUBLIC wire size of every weaver -> reducer pair: the largest encoded record, or ALLOC's dummy.
             // Same record format and wire shape as Opaque and the official Weave prototype.
-            val recordBytes = math.max(recordsRDD.map(r => FixedLengthText.width(r._2)).max(),
+            // The pair shipped is the 1-field record "1" (HistogramCount's map), as in Rya, so no record payload
+            // crosses the network; shipFields = 1 is what the protocol's fakes are built with.
+            val keyOnly = config.jobType == WeaveConfig.HISTOGRAM_K_N
+            val shipFields = if (keyOnly) 1 else numFields
+            val recordBytes =
+              if (keyOnly) math.max(FixedLengthText.width(Array("1")), FixedLengthText.width(Array("DUMMY")))
+              else
+                         math.max(recordsRDD.map(r => FixedLengthText.width(r._2)).max(),
                                        FixedLengthText.width(Array.fill(numFields)("DUMMY")))
             println(s"[Config] RECORD_BYTES         : $recordBytes   (FixedLengthText; every weaver -> reducer pair is padded to this width)\n")
 
@@ -505,7 +512,9 @@ object WeaveJobs {
                   while (iter.hasNext && bufferSize < chunkSize) {
                     val (key, record) = iter.next()
                     // Same record format and wire shape as Opaque and the official Weave prototype.
-                    buffer(bufferSize) = (key, FixedLengthText.encode(record, recordBytes))
+                    // histogram-k=n: (key, "1"), a FRESH array per record - one shared
+                    // reference would serialize shorter than the separate fake objects and leak the reals.
+                    buffer(bufferSize) = (key, FixedLengthText.encode(if (keyOnly) Array("1") else record, recordBytes))
                     bufferSize += 1
                   }
                   val elapsed = System.nanoTime() - started
@@ -557,7 +566,15 @@ object WeaveJobs {
             println(s"\n[Step 1] Executing WEAVE Protocol ...")
             
             // finalReducerRDD: (Key, FixedLengthText bytes), already partitioned by reducer
-            var (finalReducerRDD, globalHistogram) = WeaveProtocol.runWeave(recordsBytesRDD, config, numFields, nGlobalTotal, metrics, recordBytes)
+            // Both off: WeaveProtocol, the version used so far (unchanged). Either on: WeaveProtocolSampling.
+            // weaverRealCounts: the real pairs per reducer the weavers report (Global Median with BETA < 1), else null.
+            var (finalReducerRDD, globalHistogram, weaverRealCounts) =
+              if (config.sampling || config.histPadding)
+                WeaveProtocolSampling.runWeave(recordsBytesRDD, config, shipFields, nGlobalTotal, metrics, recordBytes)
+              else {
+                val (rdd, hist) = WeaveProtocol.runWeave(recordsBytesRDD, config, numFields, nGlobalTotal, metrics, recordBytes)
+                (rdd, hist, null: Array[Int])
+              }
             
             // In industry, DO NOT persist an RDD unless it is strictly consumed by MULTIPLE downstream actions.
             // finalReducerRDD will be used in checkCorrectness, thus we persist it to prevent recomputations of Weave Protocol.
@@ -578,7 +595,8 @@ object WeaveJobs {
             val resTuple = NonObliviousJobsFunctions.runReducerJob(
               config.jobType, finalReducerRDD, metrics, config.numReducers, config.docIDColumnIndex, numFields, nGlobalTotal,
               globalHistogram, config.alpha, config.delta,
-              numUniqueKeys, config.beta, recordBytes
+              numUniqueKeys, config.beta, recordBytes,
+              weaverRealCounts   // SAMPLING: Global Median's exact counts when BETA < 1
             )
             jobRunRDD = resTuple._1
             jobResultRDD = resTuple._2

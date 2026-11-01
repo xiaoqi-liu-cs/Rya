@@ -43,6 +43,10 @@ XMS_MEM="4G"   # Initial JVM memory
 # ----------------------------------
 OSORT_ALGO="bitonic"
 OCOMPACT_ALGO="orcompact"
+# BITONIC_VERSION (only with "bitonic"; the sorts of OLABEL and OALIGN, as in Rya_Jobs):
+#   "recursive"  (default) bitonic sort on arbitrary sizes, no padding to a power of two.
+#   "padded"     pad every sort to the next power of two.
+BITONIC_VERSION="recursive"
 
 # Cache-blocking budget for ONE bitonic block, in KB (0 disables).
 # Using a stride to reduece cache pressure for all bitonic sorts.
@@ -111,6 +115,7 @@ run_damon() {
           -DOSORT_ALGO=$OSORT_ALGO \
           -DOCOMPACT_ALGO=$OCOMPACT_ALGO \
           -DBITONIC_BLOCK_KB=$BITONIC_BLOCK_KB \
+          -DBITONIC_VERSION=$BITONIC_VERSION \
           -DBATCH_SIZE=$BATCH_SIZE \
           -DJIT_WARMUP="$JIT_WARMUP" \
           -jar $JAR_PATH"

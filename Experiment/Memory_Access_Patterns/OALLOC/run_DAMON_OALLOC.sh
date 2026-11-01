@@ -43,6 +43,10 @@ XMS_MEM="4G"   # Initial JVM memory
 OSORT_ALGO="bitonic"
 SHUFFLE_ALGO="orshuffle"        # Used only when OSORT_ALGO=bucket_strict
 OCOMPACT_ALGO="orcompact"
+# BITONIC_VERSION (only with "bitonic"; OALLOC and EnigMap both sort with OSORT_Record, so it applies to both):
+#   "recursive"  (default) bitonic sort on arbitrary sizes, no padding to a power of two.
+#   "padded"     pad every sort to the next power of two.
+BITONIC_VERSION="recursive"
 
 # Cache-blocking budget for ONE bitonic block, in KB (0 disables).
 # Using a stride to reduece cache pressure for all bitonic sorts.
@@ -63,6 +67,16 @@ PAGE_SIZES="8192"
 ALPHA="3.8"  # As the input get skewed, we need to increase the alpha to fulfill the NextFit
 NUM_REDUCERS="4"
 NUM_WEAVERS="4"
+# ------------------- [Configure Rya] --------------------
+# OALLOC_SECURITY (the OALLOC arm; the EnigMap arm keeps its coin-flip padding):
+#   "lambda"  (default) the paper's padding (Thm. 5.4, Alg. 5): the weaver sends
+#             C(lambda) = ceil(n_r/w + sqrt(4*lambda*n_r/w) + 2*lambda) pairs to every reducer, real or dummy.
+#   "off"     the previous padding: n_r - C_j coin flips per reducer j, each adding a dummy with
+#             probability 1/w (as the EnigMap arm).
+OALLOC_SECURITY="lambda"
+# LAMBDA: statistical security parameter of OALLOC_SECURITY="lambda" (Thm. 5.4).
+LAMBDA="20"
+# --------------------------------------------------------
 
 CHECK_CORRECTNESS="false"
 SKIP_ENIGMAP="true"
@@ -120,6 +134,9 @@ run_damon() {
           -DSHUFFLE_ALGO=$SHUFFLE_ALGO \
           -DOCOMPACT_ALGO=$OCOMPACT_ALGO \
           -DBITONIC_BLOCK_KB=$BITONIC_BLOCK_KB \
+          -DBITONIC_VERSION=$BITONIC_VERSION \
+          -DOALLOC_SECURITY=$OALLOC_SECURITY \
+          -DLAMBDA=$LAMBDA \
           -DPAGE_SIZES=$PAGE_SIZES \
           -DALPHA=$ALPHA \
           -DNUM_REDUCERS=$NUM_REDUCERS \

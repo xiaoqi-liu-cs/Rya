@@ -3,14 +3,14 @@ package Rya
 // =================================================================================================
 // OHIST without OALIGN: the local SAMPLED histogram of SAMPLING_METHOD = "ohist_without_oalign" (2026-10-26).
 //
-// Paper Sec. 5.5 (When Key Bounds Are Not Known), Phase 2:
+// Paper Sec. 5.4 (When Key Bounds Are Not Known), Phase 2:
 //   (2) "Each weaver W_y runs steps 1 - 8 of OHIST, i.e., all the steps except for OALIGN with k = |L~_y|.
 //        This produces an unordered histogram of the keys in L~ denoted by H~_y."
 //   (3) the weavers concatenate the H~_y, OSORT the entries by key and scale the counts by 1/beta: that is
 //       SampledHistogram.globalHistogram, the same for both SAMPLING_METHODs.
 //
 // Algorithm 4 (OHIST) lines 1 - 8, copied from OHIST.runOHIST (OHIST.scala as of 2026-10-26, unchanged):
-//   L1     one partition: the weaver's sample, k = |L~_y| = s_w
+//   L1     one partition: the weaver's sample, k = |L~_y| (its Bernoulli(BETA) sample size)
 //   L3     bins B^0_0 .. B^0_{B-1}, B = k rounded up to a power of two (OBINSUM's butterfly), at least 4
 //   L4     OLABEL (Algorithm 1): OSORT the sample, then the label scan
 //   L5     AddToBin: item i goes to bin i with its label and count 1
@@ -18,14 +18,14 @@ package Rya
 //   L7-8   L[t] := <B*_t.KEY[0], B*_t.CNT[0]>: OALIGN step (1)'s scan of slot 0 of the final bins
 // The code of the OLABEL scan, of OBINSUM and of the slot-0 scan is OHIST's, unchanged (some of its comments
 // are shortened). What differs, all on PUBLIC quantities:
-//   * OLABEL's OSORT sorts exactly the s_w sampled keys with the sort the caller passes in (SampledHistogram's:
+//   * OLABEL's OSORT sorts exactly the |L~_y| sampled keys with the sort the caller passes in (SampledHistogram's:
 //     the recursive bitonic sort when OSORT_ALGO = bitonic, as every sort of the sampled histogram). OHIST pads
-//     its batch to B with Int.MaxValue keys before sorting; here the slots s_w .. B-1 start as empty bins
+//     its batch to B with Int.MaxValue keys before sorting; here the slots |L~_y| .. B-1 start as empty bins
 //     (DUMMY_BIN). OHIST's padding keys only form one extra key, which its OALIGN step (1) discards.
 //   * L7-8 emits L in leading-index order: entry i is bin RevLex(i), a public permutation of the bin order.
-//     OLABEL gives a key the label RevLex(index of its first item), and that index is < s_w, so the bins
-//     RevLex(i) with i >= s_w are always empty and are not emitted. L has s_w entries; it is padded with
-//     dummies to padTo = P, the public length of Sort+Count's local histogram.
+//     OLABEL gives a key the label RevLex(index of its first item), and that index is < |L~_y|, so the bins
+//     RevLex(i) with i >= |L~_y| are always empty and are not emitted. L has |L~_y| entries; padTo, the length
+//     of Sort+Count's local histogram, is |L~_y| as well (RyaProtocolSampling), so no dummy is appended.
 //   * An entry is SampledHistogram's packed (key << 32 | count), dummy (Int.MaxValue, 0) = SampledHistogram.DUMMY:
 //     exactly the D_sort format of OALIGN step (1).
 //   * Not run: OALIGN's OSORT and ReverseOCompact (Algorithm 3); the global histogram sorts the concatenation.

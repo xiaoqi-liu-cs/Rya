@@ -53,7 +53,6 @@ fs.mounts = [
 
   # Mount your external data directory! Otherwise, Java will not be able to find the CSV files!
   { path = "/home/cc/Rya/Python_Generate_Data", uri = "file:/home/cc/Rya/Python_Generate_Data" },
-  { path = "/mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Python_Generate_Data", uri = "file:/mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Python_Generate_Data" },
   { path = "/result_plot", uri = "file:{{ entry_dir }}/result_plot" }
 ]
 
@@ -77,6 +76,5 @@ sgx.trusted_files = [
 # ====================================================================
 sgx.allowed_files = [
   "file:/home/cc/Rya/Python_Generate_Data/",
-  "file:/mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Python_Generate_Data/",
   "file:{{ entry_dir }}/result_plot/"
 ]

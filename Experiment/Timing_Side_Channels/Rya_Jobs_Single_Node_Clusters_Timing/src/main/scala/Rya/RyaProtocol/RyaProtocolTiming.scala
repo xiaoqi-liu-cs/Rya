@@ -31,7 +31,7 @@ object RyaProtocol {
     // Distributed Equal-Length Uniform Shuffle
     println(s"\n[RYA 1] Executing Distributed Equal-Length Uniform Shuffle across Mappers...")
 
-    // Random distribution (paper Sec. 5.1): every pair goes to the weaver an independent w-sided die picks, so n_w is
+    // Random distribution (paper Sec. 5, Phase 1): every pair goes to the weaver an independent w-sided die picks, so n_w is
     // Binomial(n, 1/w). One SecureRandom seed per run, drawn on the driver; mapper m rolls OALLOC.dice(seed, m).
     val diceSeed = OALLOC.newDiceSeed()
 
@@ -57,7 +57,7 @@ object RyaProtocol {
             val tupleWithGlobalIdx = iter.next()
             val tuple = tupleWithGlobalIdx._1 // (Key, Record)
 
-            // [RANDOM ROUTING] (paper Sec. 5.1) The die picks the weaver, independently of the pair.
+            // [RANDOM ROUTING] (paper Sec. 5, Phase 1) The die picks the weaver, independently of the pair.
             // zipWithIndex is kept so that Step 1 runs the same Spark jobs as Weave's Step 1; only the target
             // weaver differs from the round-robin globalIdx % w.
             val targetWeaver = dice.nextInt(config.numWeavers)

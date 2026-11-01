@@ -30,11 +30,17 @@ object RyaProtocol {
     // Distributed Equal-Length Uniform Shuffle
     println(s"\n[RYA 1] Executing Distributed Equal-Length Uniform Shuffle across Mappers...")
 
+    // Random distribution (paper Sec. 5, Phase 1): every pair goes to the weaver an independent w-sided die picks, so n_w is
+    // Binomial(n, 1/w). One SecureRandom seed per run, drawn on the driver; mapper m rolls OALLOC.dice(seed, m).
+    val diceSeed = OALLOC.newDiceSeed()
+
     // Highly OPTIMIZED low memory overhead for SGX
     var recordsRDD_Shuffled = recordsRDD.zipWithIndex().mapPartitionsWithIndex { (mIdx, iter) =>
       val chunkSize = 100000 // Process 100k records at a time to prevent JVM OOM
       val buffer = new Array[(Int, (Int, Array[Byte]))](chunkSize)
       val rand = new scala.util.Random(42 ^ mIdx)
+      // This mapper's die
+      val dice = OALLOC.dice(diceSeed, mIdx)
       // We return a CUSTOM Iterator. Spark will only pull data
       // from this iterator when the final Action (like .count) is called.
       new Iterator[(Int, (Int, Array[Byte]))] {
@@ -49,13 +55,11 @@ object RyaProtocol {
           while (iter.hasNext && bufferSize < chunkSize) {
             val tupleWithGlobalIdx = iter.next()
             val tuple = tupleWithGlobalIdx._1 // (Key, Record)
-            val globalIdx = tupleWithGlobalIdx._2
 
-            // [ROUND-ROBIN ROUTING]
-            // 0 goes to Weaver0, 1 to Weaver1, 2 to Weaver0...
-            // We use the strictly global index to guarantee the network traffic matrix
-            // is EXACTLY equal in size globally.
-            val targetWeaver = (globalIdx % config.numWeavers).toInt
+            // [RANDOM ROUTING] (paper Sec. 5, Phase 1) The die picks the weaver, independently of the pair.
+            // zipWithIndex is kept so that Step 1 runs the same Spark jobs as Weave's Step 1; only the target
+            // weaver differs from the round-robin globalIdx % w.
+            val targetWeaver = dice.nextInt(config.numWeavers)
 
             // Payloads are already fixed-length bytes.  OHIST consumes the key
             // and OALLOC later sorts/moves the same byte-array references.
@@ -155,14 +159,11 @@ object RyaProtocol {
     // [Spark: Broadcast the global histograms for OALLOC]
     val globalHistogramBroadcast = sc.broadcast(globalHistogram)
 
-    // real_counts(j): how many REAL pairs the balanced allocation below gives reducer j, in total.
-    // Each weaver derives its own share from the same Next-Fit pass; running that pass once on the
-    // trusted driver with the GLOBAL histogram as the local one yields the column sums directly.
-    // It is the array the Global Median job needs to locate the midpoint, and computeNextFit is the
-    // same branchless scan the weavers run, so no new data-dependent control flow is introduced.
-    val nrGlobalDriver = math.ceil(config.alpha * nGlobalTotal / config.numReducers).toInt
-    val (_, realCounts) =
-      OALLOC.computeNextFit(globalHistogram, globalHistogram, config.numReducers, config.numWeavers, nrGlobalDriver)
+    // real_counts(j): how many REAL pairs the balanced allocation below gives reducer j, in total. It is the array
+    // the Global Median job needs to locate the midpoint. Every weaver's OALLOC returns its own RealCnt with its
+    // partitions (Alg. 5); the master sums them (OALLOC.realCountsFromOALLOC, Step 3.5) only when the reducer job
+    // needs them before it starts, i.e. for Global Median. Otherwise they stay 0.
+    val realCounts = new Array[Int](config.numReducers)
 
     // The input byte cache was created before RyaProtocol so that the String cache
     // can be released.  OHIST has now materialised recordsRDD_Shuffled; retain that
@@ -175,6 +176,10 @@ object RyaProtocol {
     // ===============================================================================================
     println(s"\n[RYA 3] Executing OALLOC distributed across ${config.numWeavers} Weavers...")
 
+    // Every weaver returns its RealCnt with its partitions (Alg. 5); keyed by weaver, so a recomputed task cannot
+    // count twice.
+    val realCountsAcc = sc.collectionAccumulator[(Int, Array[Int])]("Rya_OALLOC_RealCounts")
+
     // Stream `recordsRDD_Shuffled` directly into OALLOC by zipping with tiny `localHistRDD`
     var oallocResultRDD = localHistRDD.zipPartitions(recordsRDD_Shuffled, preservesPartitioning = true) { (histIter, recordsIter) =>
       if (histIter.hasNext) {
@@ -185,7 +190,7 @@ object RyaProtocol {
         val startOALLOC = System.nanoTime()
 
         // Pass the Iterator directly to OALLOC instead of massive memory Arrays!
-        val partitions = OALLOC.runOALLOC(
+        val (partitions, wRealCounts) = OALLOC.runOALLOC(
           recordsIter,
           wLocalHist,
           globalHistogramBroadcast.value,
@@ -198,6 +203,7 @@ object RyaProtocol {
           wIdx,  // Current Weaver ID
           metrics.oallocInAcc
         )
+        realCountsAcc.add((wIdx, wRealCounts))
 
         // End Record time for the current Weaver's OALLOC (CPU + I/O)
         metrics.oallocTimeAcc.add(System.nanoTime() - startOALLOC)
@@ -246,8 +252,8 @@ object RyaProtocol {
     // A: NO. Spark's ShuffleManager is a physical transport mechanism. It leaks data ONLY if the
     //    network volume varies depending on the underlying data distribution.
     //    However, in Rya OALLOC, we meticulously shaped the traffic matrix. Because of the
-    //    dummy records padding, every Weaver sends EXACTLY pairQuota(w, j) records to every Reducer
-    //    (OALLOC Phase 2), and every record is a byte array of the same length (FixedLengthRecord).
+    //    dummy records padding, every Weaver sends EXACTLY C(lambda) records to every Reducer (Alg. 5;
+    //    pairQuota(w, j) with OALLOC_SECURITY=off), and every record is a byte array of the same length (FixedLengthRecord).
     //    When partitionBy executes, Spark's network layer (Netty) will transfer completely uniform
     //    byte blocks across the cluster. An adversary observing the network switch will see a uniform
     //    traffic matrix, fully hiding the actual skewed data distribution.
@@ -256,7 +262,15 @@ object RyaProtocol {
     // Inside the reducer every pair stays the fixed-length byte array it arrived as, keyed by the key
     // read from its fixed offset. It is decoded only where a job needs a field or a result has to be
     // shown, so a reducer never holds 2N/r records as Array[String] (~1 KB each for NY Taxi).
-    val finalReducerRDD = oallocResultRDD.partitionBy(new HashPartitioner(config.numReducers))
+    // Global Median: run OALLOC's map stage first (RyaMapStage; the reducer job reuses its shuffle output, OALLOC runs
+    // once) so that the master holds the weavers' real_counts before the reducers start; every other job stays one
+    // lazy job.
+    val toReducers = oallocResultRDD.partitionBy(new HashPartitioner(config.numReducers))
+    if (OALLOC.needsRealCountsEarly(config.jobType)) {
+      val total = OALLOC.realCountsFromOALLOC(sc, toReducers, realCountsAcc, config.numWeavers, config.numReducers)
+      System.arraycopy(total, 0, realCounts, 0, config.numReducers)
+    }
+    val finalReducerRDD = toReducers
       .mapPartitions(_.map(_._2), preservesPartitioning = true)
 
     // Free Memory

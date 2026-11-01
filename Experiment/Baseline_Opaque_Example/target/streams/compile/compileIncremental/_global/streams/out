@@ -1,6 +1,0 @@
-[debug] [zinc] IncrementalCompile -----------
-[debug] IncrementalCompile.incrementalCompile
-[debug] previous = Stamps for: 30 products, 11 sources, 1 libraries
-[debug] current source = Set(${BASE}/src/main/scala/Opaque/COLUMNSORT.scala, ${BASE}/src/main/scala/Opaque/Viz.scala, ${BASE}/src/main/scala/Opaque/Main.scala, ${BASE}/src/main/scala/Opaque/DataLoader.scala, ${BASE}/src/main/scala/Opaque/OAGG.scala, ${BASE}/src/main/scala/Opaque/ObliviousPrimitives/ObliviousSort/ObliviousSort_For_Record/OSORT_Record.scala, ${BASE}/src/main/scala/Opaque/ObliviousPrimitives/ObliviousSort/ObliviousSort_For_Record/BucketObliviousSort_Strict_Record.scala, ${BASE}/src/main/scala/Opaque/OpaqueConfig.scala, ${BASE}/src/main/scala/Opaque/INTRASORT.scala, ${BASE}/src/main/scala/Opaque/ObliviousPrimitives/ObliviousSort/ObliviousSort_For_Record/BitonicSort_Record.scala, ${BASE}/src/main/scala/Opaque/ObliviousPrimitives/ObliviousSort/ObliviousSort_For_Record/BucketObliviousSort_Record.scala)
-[debug] > initialChanges = InitialChanges(Changes(added = Set(), removed = Set(), changed = Set(), unmodified = ...),Set(),Set(),API Changes: Set())
-[debug] No changes

@@ -1,39 +1,36 @@
 package Rya
 
+import java.io.{File, PrintWriter}
+
 /**
- * Implementation of Oblivious Balanced Allocation (OALLOC), SAMPLING=false: paper Alg. 5.
- * SAMPLING=true runs OALLOCSampling (paper Alg. 6 with the allocation of Alg. 5); both use the helpers below.
+ * Implementation of Oblivious Balanced Allocation (OALLOC)
+ * STRICTLY FOLLOWS RYA Algorithm
  *
- * runOALLOC, against Alg. 5:
- *   L1-14   Next-Fit over the global histogram: last_key, and this weaver's RealCnt (Next-Fit's own; returned with the
- *           partitions for the master, never recounted). L12-13: RealCnt[z] > C(lambda) aborts.
- *   L15     OSORT the n_w reals by key.
- *   L16-23  D_Arr[z] = C(lambda) - RealCnt[z]. After the sort the reals of R_z are the positions [P_z, P_z + RealCnt[z]),
- *           P_z = RealCnt[1] + ... + RealCnt[z-1], and each moves by expf = D_Arr[1] + ... + D_Arr[z-1] (L19-20, L23).
- *           One pass over the n_w positions with an active-block pointer that advances at most once per position
- *           (the reducers without a real of this weaver are skipped beforehand). The other slots are the keyless
- *           dummies (L21-22), a fresh FixedLengthText.filler each; the code fills all r * C(lambda) - n_w of them in one
- *           loop of public length instead of D_Arr[z] per reducer (same list, no data-dependent loop count).
- *   L24     ReverseORCOMPACT_Record moves every real to i + expf[i].
- *   L25-26  Partition z = the C(lambda) slots of block z, by position.
+ * runOALLOC (SAMPLING=false), against paper Alg. 5:
+ *   L1-14   [Phase 1] Next-Fit over the global histogram: last_key, and this weaver's RealCnt from its local histogram
+ *           (L11; computeNextFitCapacity / computeNextFit). RealCnt[z] > C(lambda) aborts (L12-13, requireQuotaFits).
+ *   L2      C(lambda) pairs per weaver-reducer pair (quotasFor).
+ *   L15-18  [Phase 2] D_Arr[z] = C(lambda) - RealCnt[z] dummies with key LastKey[z].
+ *   L19     [Phase 3] OSORT the reals and the dummies by key (a real sorts before a dummy of the same key).
+ *   L20-24  [Phase 4] Partition z = the pairs with LastKey[z-1] < key <= LastKey[z]: exactly C(lambda) pairs.
+ *   L25     Returns the partitions and RealCnt. The master sums the weavers' RealCnt (realCountsFromOALLOC) only when
+ *           the reducer job needs real_counts before it starts (Global Median); it never runs Next-Fit itself.
+ * SAMPLING=true runs OALLOCSampling (paper Sec. 5.4, Phase 3) with the same Phases 2-4.
  *
  * Options, read like BITONIC_VERSION on the driver and in every executor (RyaJobsClusters.ExecutorSideProps):
- *   OALLOC_SECURITY = "lambda"  (default) the paper's padding (Thm. 5.4, Alg. 5 L2): Next-Fit fills up to n_r and every
- *                               weaver sends C(lambda) = ceil(n_r/w + s(lambda)) pairs to every reducer,
- *                               s(lambda) = sqrt(4 lambda n_r / w) + 2 lambda. SAMPLING=true (Thm. 5.6, Alg. 6 L9):
- *                               n_r~ = n_r + 2 eps and C~(lambda) = ceil(n_r~/w + s~(lambda)), s~ with n_r~
- *                               (samplingEpsilon). An overflow aborts (Alg. 5 L12-13).
+ *   OALLOC_SECURITY = "lambda"  (default) the paper's padding (Thm. 5.4, Alg. 5 L2): Next-Fit fills up to n_r (L8) and
+ *                               every weaver sends C(lambda) = ceil(n_r/w + s(lambda)) pairs to every reducer,
+ *                               s(lambda) = sqrt(4 lambda n_r / w) + 2 lambda. SAMPLING=true (Thm. 5.6, Sec. 5.4
+ *                               Phase 3 (2)): the next-fit capacity becomes n_r + eps, so that each reducer receives
+ *                               at most n_r~ = n_r + 2 eps real pairs (sampledNextFitCapacity), and
+ *                               C~(lambda) = ceil(n_r~/w + s~(lambda)), s~ with n_r~ (samplingEpsilon). An overflow
+ *                               aborts (Alg. 5 L12-13).
  *   OALLOC_SECURITY = "off"     the per-pair quotas split n_r exactly (pairQuota) and Next-Fit keeps the reserve
  *                               nextFitCapacity / SampledHistogram.sampledCapacity inside n_r.
  *   LAMBDA                      the statistical security parameter (default 20, failure probability 2^-LAMBDA).
  *
  * Step 1 (RyaProtocol, RyaProtocolSampling) sends every pair to the weaver an independent w-sided die picks (paper
- * Sec. 5.1), so n_w is Binomial(n, 1/w); newDiceSeed and dice below seed the dice.
- *
- * Oblivious: the OSORT depends on n_w, the reverse compaction on N_total, the slot fill and the cut on the public
- * quotas; every position of the pass does the same constant work. The pass indexes two O(r) arrays by a secret
- * pointer: as the paper's Next-Fit (Alg. 5 L6-14) and computeNextFit (last_key(cappedReducer)), it relies on O(r)
- * arrays (LastKey, RealCnt) living in trusted memory. No loop runs a data-dependent number of times.
+ * Sec. 5, Phase 1), so n_w is Binomial(n, 1/w); newDiceSeed and dice below seed the dice.
  */
 object OALLOC {
 
@@ -84,10 +81,14 @@ object OALLOC {
   }
 
   /**
-   * eps of Thm. 5.6: a range whose true count is T is estimated as S = X / beta, X ~ Bin(T, beta) (the weavers sample
-   * without replacement, whose tails are no wider). Chernoff: P[|S - T| >= eps] <= 2 exp(-beta eps^2 / (3T)). A union
-   * bound over the O(n^2) key ranges at failure probability 2^-lambda needs beta eps^2 / (3T) >= lambda ln 2 + ln 2 +
-   * 2 ln n. T is at most n_r + eps (Next-Fit fills the estimated count up to n_r), solved by fixed-point iteration.
+   * eps of Thm. 5.6, eps in O(sqrt(n (lambda + log n) / beta)) (beta inside the square root). Every pair is sampled
+   * with probability beta (paper Sec. 5.4 Phase 2 (1)), so a key range whose true count is T is estimated as S = X / beta,
+   * X ~ Bin(T, beta). Chernoff: P[|S - T| >= eps] <= 2 exp(-beta eps^2 / (3T)); a union bound over the O(n^2) key ranges
+   * at failure probability 2^-lambda needs beta eps^2 / (3T) >= lambda ln 2 + ln 2 + 2 ln n. The ranges that matter
+   * have T below n_r + 2 eps (a key: at most n_r pairs; a reducer: estimated at most n_r + eps, see
+   * sampledNextFitCapacity), and for them the condition at T = n_r + eps suffices: the tail that overloads a reducer is
+   * the lower one, whose constant is 2 instead of 3, which covers T up to n_r + 2 eps as long as eps <= n_r. Solved by
+   * fixed-point iteration; n_r <= n keeps eps within the O(.) of Thm. 5.6.
    */
   def samplingEpsilon(nr: Long, n: Long, beta: Double, lam: Double): Double = {
     val L = lam * math.log(2.0) + math.log(2.0) + 2.0 * math.log(n.toDouble)
@@ -101,20 +102,39 @@ object OALLOC {
   def sampledNrTilde(nr: Long, n: Long, beta: Double, lam: Double): Long =
     nr + math.ceil(2.0 * samplingEpsilon(nr, n, beta, lam)).toLong
 
+  /**
+   * Next-Fit capacity of a sampled run with OALLOC_SECURITY=lambda (paper Sec. 5.4 Phase 3 (2), Thm. 5.6):
+   *   i) the next-fit capacity becomes n_r + eps, so that each reducer receives at most n_r~ = n_r + 2 eps real pairs.
+   * Next-Fit packs the estimated histogram h-hat (the scaled sample counts). With probability at least 1 - 2^-lambda
+   * every key range's estimate S lies within eps of its true count T (samplingEpsilon), and then
+   *   - every key fits into one reducer: a key has at most alpha * n / r = n_r pairs (Thm. 5.3), so its estimate is
+   *     below n_r + eps, the capacity;
+   *   - every reducer receives at most n_r~ real pairs: Next-Fit fills it up to an estimated n_r + eps, so its true
+   *     load is below n_r + 2 eps = n_r~, the load C~(lambda) = n_r~/w + s~(lambda) is computed for (Thm. 5.4 with
+   *     n_r~ in place of n_r: each weaver holds Bin(T, 1/w) of it, T <= n_r~).
+   * So one eps of n_r~ is for the estimate of the largest key and the other for the estimation error of a full
+   * reducer. Next-Fit at capacity n_r~ itself would let a reducer's true load reach n_r~ + eps, which C~(lambda) does
+   * not cover (about 5% aborts per run at w = 8, beta = 0.01, lambda = 20); at capacity n_r it would reject a key whose
+   * estimate exceeds n_r although Thm. 5.6 admits it. The capacity costs no communication: every weaver sends
+   * C~(lambda) pairs to every reducer whatever the capacity. floor(eps) keeps the capacity at most n_r + eps.
+   */
+  def sampledNextFitCapacity(nr: Long, n: Long, beta: Double, lam: Double): Long =
+    nr + math.floor(samplingEpsilon(nr, n, beta, lam)).toLong
+
   /** The per-pair quotas of weaver wIdx: C(lambda) for every reducer, or pairQuota (OALLOC_SECURITY=off). */
   def quotasFor(nr: Int, pairQuotaLam: Int, numReducers: Int, numWeavers: Int, wIdx: Int): Array[Int] =
     if (lambdaOn) Array.fill(numReducers)(pairQuotaLam)
     else Array.tabulate(numReducers)(j => pairQuota(nr, numWeavers, wIdx, j))
 
   // ======================================================================================================
-  // [real_counts for the master] Every weaver's OALLOC adds (wIdx, its RealCnt) to an accumulator. The master needs
-  // the per-reducer totals before the reducers start only for Global Median (to locate the median), and with
-  // SAMPLING=true for the allocation check (Sampled Check 5). Only then does it run OALLOC's map stage first
-  // (RyaMapStage: the reducer job reuses that shuffle output, OALLOC runs once); every other job stays one lazy job.
-  // The totals are the weavers' counts, as in Alg. 5 ("returns RealCnt along with the partitions").
+  // [real_counts for the master] SAMPLING=false: every weaver's OALLOC adds (wIdx, its RealCnt from Next-Fit) to an
+  // accumulator. The master needs the per-reducer totals before the reducers start only for Global Median (to locate
+  // the median); only then does it run OALLOC's map stage first (RyaMapStage: the reducer job reuses that shuffle
+  // output, OALLOC runs once). Every other job stays one lazy job. The totals are the weavers' counts, as in Alg. 5
+  // ("returns real_counts along with partitions"). (SAMPLING=true: the weavers count RealCnt in the plan stage of
+  // RyaProtocolSampling, whose result reaches the master before OALLOC runs.)
   // ======================================================================================================
-  def needsRealCountsEarly(jobType: String, sampling: Boolean, checkCorrectness: Boolean): Boolean =
-    jobType.trim.toLowerCase == "globalmedian" || (sampling && checkCorrectness)
+  def needsRealCountsEarly(jobType: String): Boolean = jobType.trim.toLowerCase == "globalmedian"
 
   def realCountsFromOALLOC(
       sc: org.apache.spark.SparkContext,
@@ -150,7 +170,7 @@ object OALLOC {
       numWeavers: Int,
       alpha: Double,
       numFields: Int,
-      recordBytes: Int,   // PUBLIC record length; every dummy is encoded to exactly this size
+      recordBytes: Int,   // PUBLIC record length; the shared dummy is encoded to exactly this size
       nGlobalTotal: Int,
       wIdx: Int,  // Current Weaver ID
       // Time spent pulling this weaver's records out of the shuffle reader, reported separately
@@ -161,126 +181,116 @@ object OALLOC {
     val nr_global = math.ceil(alpha * nGlobalTotal / numReducers).toInt
 
     // ===========================================================================================
-    // [Alg. 5 L1-14] Next-Fit over the global histogram: last_key, and this weaver's RealCnt (its n_w reals in all).
+    // [OALLOC Phase 1] (Alg. 5 L1-14) Next-Fit over the global histogram: last_key, and this weaver's real_counts
+    // (RealCnt, from its local histogram, L11). OALLOC_SECURITY=lambda fills every reducer up to n_r (L8);
+    // OALLOC_SECURITY=off keeps the per-pair reserve inside n_r (nextFitCapacity).
     val (last_key, real_counts) =
       if (lambdaOn) computeNextFitCapacity(localHistogram, globalHistogram, numReducers, nr_global)
       else computeNextFit(localHistogram, globalHistogram, numReducers, numWeavers, nr_global)
 
     // ===========================================================================================
-    // [Alg. 5 L2, L18] Public per-pair quotas, D_Arr[z] = quota(z) - RealCnt[z]; RealCnt > quota aborts (L12-13).
-    // This weaver sends exactly quota(z) pairs to reducer z, real or dummy, so the traffic matrix depends only on
-    // (n, alpha, r, w, lambda).
+    // [OALLOC Phase 2] (Alg. 5 L2, L15-18) Pad every weaver -> reducer pair to a PUBLIC quota.
+    // This weaver sends exactly quotas(j) pairs to reducer j, real or dummy, so the traffic matrix depends only on
+    // (N, alpha, r, w, lambda). OALLOC_SECURITY=lambda: quotas(j) = C(lambda) for every reducer (Thm. 5.4).
+    // OALLOC_SECURITY=off: quotas(j) = pairQuota(w, j); summed over the weavers a reducer still receives nr_global
+    // pairs, and summed over the reducers this weaver still holds exactly C_tot / w, so the total stays alpha * N.
+    // D_Arr[j] = quotas(j) - RealCnt[j] dummies with key last_key(j); RealCnt[j] > quotas(j) aborts (Alg. 5 L12-13).
     val quotas = quotasFor(nr_global, pairQuotaLambda(nr_global, numWeavers, lambda), numReducers, numWeavers, wIdx)
-    val d_Arr = Array.tabulate(numReducers)(z => quotas(z) - real_counts(z))
-    requireQuotaFits(d_Arr, quotas, wIdx)
-    val nw = real_counts.sum
+    val gen_dummies = Array.tabulate(numReducers)(j => quotas(j) - real_counts(j))
+    requireQuotaFits(gen_dummies, quotas, wIdx)
 
-    // ===========================================================================================
-    // [Alg. 5 L15] OSORT the n_w reals by key.
-    val (sMeta, sRecords) = readReals(iter, nw, wIdx, dbgIn)
-    OSORT_Record.runOSORT(sMeta, sRecords)
+    // Allocate exact memory (SoA)
+    val N_total = quotas.sum
+    var L_w_meta = new Array[Long](N_total)
+    var L_w_records = new Array[Array[Byte]](N_total)
 
-    // ===========================================================================================
-    // [Alg. 5 L16-23] expf from RealCnt alone, no key is looked at. After the sort the reals of R_z are the positions
-    // [P_z, P_z + RealCnt[z]), P_z = RealCnt[0] + ... + RealCnt[z-1], and each moves by expf = D_Arr[0] + ... +
-    // D_Arr[z-1]. The blocks of the reducers that hold a real of this weaver are listed first (trusted memory, O(r)):
-    // blockEnd = where the block ends, blockShift = its expf. A reducer without a real only adds its D_Arr to the
-    // shift of the next listed block, so the pointer below advances at most once per position.
-    val blockEnd = new Array[Int](numReducers)
-    val blockShift = new Array[Int](numReducers)
-    var b = 0
-    var end = 0
-    var shiftAcc = 0
-    var z = 0
-    while (z < numReducers) {
-        end += real_counts(z)
-        blockEnd(b) = end
-        blockShift(b) = shiftAcc
-        b += (-real_counts(z)) >>> 31   // keep the entry iff RealCnt[z] > 0
-        shiftAcc += d_Arr(z)
-        z += 1
-    }
-    val nTotal = quotas.sum
-    val D = new Array[Long](nTotal)
-    val E = new Array[Array[Byte]](nTotal)
-    // One pass over the n_w positions: the active-block pointer p (trusted memory, like Next-Fit's j in Alg. 5 L6-14)
-    // moves to the next listed block when position i reaches the end of the current one. Same work at every position.
-    var p = 0
-    var i = 0
-    while (i < nw) {
-        p += (blockEnd(p) - 1 - i) >>> 31
-        D(i) = (sMeta(i) & 0xFFFFFFFF00000000L) | ((i + blockShift(p)).toLong & 0xFFFFFFFFL)
-        E(i) = sRecords(i)
-        i += 1
-    }
-
-    // ===========================================================================================
-    // [Alg. 5 L21-22, L24-26] Keyless dummies, reverse compaction, partitions by position.
-    expand(D, E, nw, numFields, recordBytes)
-    // return Part_1...Part_r and RealCnt
-    (cut(D, E, quotas), real_counts)
-  }
-
-  // ======================================================================================================
-  // [Shared by OALLOC (SAMPLING=false) and OALLOCSampling (SAMPLING=true)]
-  // ======================================================================================================
-
-  /** The n_w reals of this weaver as (meta = key << 32, record), ready for OSORT. */
-  private[Rya] def readReals(
-      iter: Iterator[(Int, Array[Byte])],
-      nw: Int,
-      wIdx: Int,
-      dbgIn: org.apache.spark.util.LongAccumulator
-  ): (Array[Long], Array[Array[Byte]]) = {
-    val sMeta = new Array[Long](nw)
-    val sRecords = new Array[Array[Byte]](nw)
+    // Populate real items directly from Spark Iterator into OSORT Arrays
     var i = 0
     // Timing boundary: TimedIO.pull charges the pull only; the loop below counts as phase CPU.
     val iterTimed = TimedIO.pull(iter, dbgIn, null)
     while (iterTimed.hasNext) {
         val tuple = iterTimed.next()
-        if (i == nw) throw new IllegalStateException(s"weaver $wIdx holds more than its $nw records")
-        sMeta(i) = (tuple._1.toLong << 32) | (0L << 31)
-        sRecords(i) = tuple._2
+        val key = tuple._1
+        val record = tuple._2
+        // Pack Real items: Key in high 32 bits, isDummy (0L) in bit 31
+        L_w_meta(i) = (key.toLong << 32) | (0L << 31)
+        L_w_records(i) = record
         i += 1
     }
-    if (i != nw) throw new IllegalStateException(s"weaver $wIdx read $i records, expected $nw")
-    (sMeta, sRecords)
-  }
 
-  /** Empty slots after the first validCount: keyless dummies (payload -1, loc 0), a fresh filler each (one shared
-    * reference would serialize shorter than separate objects); then every valid entry moves to its destination. */
-  private[Rya] def expand(D: Array[Long], E: Array[Array[Byte]], validCount: Int, numFields: Int, recordBytes: Int): Unit = {
-    var j = validCount
-    while (j < D.length) {
-        D(j) = 0xFFFFFFFF00000000L
-        E(j) = FixedLengthText.filler(numFields, recordBytes)
-        j += 1
+    // `i` is exactly `my_n` after the Iterator loop
+    var writeIdx = i
+    for (j <- 0 until numReducers) {
+        val dKey = last_key(j).toLong
+        for (_ <- 0 until gen_dummies(j)) {
+            // Pack Dummy items: Key in high 32 bits, isDummy (1L) in bit 31
+            L_w_meta(writeIdx) = (dKey << 32) | (1L << 31)
+            L_w_records(writeIdx) = FixedLengthText.filler(numFields, recordBytes)
+            writeIdx += 1
+        }
     }
-    ReverseORCOMPACT_Record.run(D, E, 0, D.length)
-  }
 
-  /** Partition z = the quota(z) slots of block z: its reals in key order, then its dummies (key Int.MaxValue). */
-  private[Rya] def cut(D: Array[Long], E: Array[Array[Byte]], quotas: Array[Int]): Array[(Array[Int], Array[Array[Byte]])] = {
-    val finalPartitions = new Array[(Array[Int], Array[Array[Byte]])](quotas.length)
-    var off = 0
-    for (z <- quotas.indices) {
-        val size = quotas(z)
+    // ===========================================================================================
+    // [OALLOC Phase 3] OSORT by Key (Handles Reals + Dummies with keys \in last_key)
+    // L_w := OSORT(L_w) /* by keys */
+    OSORT_Record.runOSORT(L_w_meta, L_w_records)
+
+    // ======================================================================================================
+    // [OALLOC Phase 4] Extracting Final Partitions & Distribute to Reducers  (Two-Pass Fixed Array - NO ArrayBuffer)
+    // Scan L_w and add i-th key-value pair to Part_j if L_w[i].tag == j
+    // STEP 1: Branchless counting to define exact precise sizes
+    val counts = new Array[Int](numReducers)
+    for (i <- 0 until N_total) {
+        // Unpack the tag to get key
+        val key = (L_w_meta(i) >>> 32).toInt
+        var found = 0
+
+        for (r <- 0 until numReducers) {
+            // Strictly branchless bitwise logic
+            val diff = key.toLong - last_key(r).toLong - 1L
+            val isLessEq = (diff >>> 63).toInt // If diff < 0, then it is 1.
+
+            val matchR = isLessEq & (1 - found)
+            counts(r) += matchR
+            found |= matchR
+        }
+    }
+
+    val finalPartitions = new Array[(Array[Int], Array[Array[Byte]])](numReducers)
+    var currentOffset = 0
+    // STEP 2: Strict Sequential allocation
+    for (r <- 0 until numReducers) {
+        val size = counts(r)
         val pKeys = new Array[Int](size)
         val pRecords = new Array[Array[Byte]](size)
-        for (t <- 0 until size) {
-            val payload = (D(off + t) >> 32).toInt
-            // isDummy = 1 iff payload == -1
-            val dummyMask = -(payload >>> 31)
+
+        // Since OSORT perfectly clustered the elements and boundary sizes are public (computed obliviously),
+        // we extract the partitions using deterministic block copy. Zero instruction branch leakage.
+        // Unpack from Meta during partition extraction
+        for (i <- 0 until size) {
+            val srcIdx = currentOffset + i
+            val meta = L_w_meta(srcIdx)
+
+            val k = (meta >>> 32).toInt
+            val isDummy = ((meta >>> 31) & 1L).toInt
+            // if isDummy == 1, dummyMask = 0xFFFFFFFF; if 0, dummyMask = 0x00000000
+            val dummyMask = -isDummy
+
             // Branchless CMOV. Use Int.MaxValue as Key to represent Dummy element
-            pKeys(t) = (Int.MaxValue & dummyMask) | (payload & ~dummyMask)
+            pKeys(i) = (Int.MaxValue & dummyMask) | (k & ~dummyMask)
         }
         // Native memory copy instead of iterating element by element
-        System.arraycopy(E, off, pRecords, 0, size)
-        finalPartitions(z) = (pKeys, pRecords)
-        off += size
+        System.arraycopy(L_w_records, currentOffset, pRecords, 0, size)
+
+        finalPartitions(r) = (pKeys, pRecords)
+        currentOffset += size
     }
-    finalPartitions
+
+    // Free Memory
+    L_w_meta = null; L_w_records = null
+
+    // return Part_1...Part_r and RealCnt (Alg. 5 L25)
+    (finalPartitions, real_counts)
   }
 
 
@@ -465,8 +475,8 @@ object OALLOC {
     // Start Next-Fit
     val k_len = globalHistogram.length
 
-    // We initialize last_key as `k_len + j` (Alg. 5 L3-5): a reducer that gets NO real key keeps this
-    // virtual key, which is larger than every real key.
+    // We initialize first_key as `k_len + j`. If a reducer gets NO real keys,
+    // its dummies will use this virtual key, mapping flawlessly into the extended R_Arr!
     val last_key = Array.tabulate(numReducers)(j => k_len + j)
     val real_counts = Array.fill(numReducers)(0) // Stores Local Counts
 

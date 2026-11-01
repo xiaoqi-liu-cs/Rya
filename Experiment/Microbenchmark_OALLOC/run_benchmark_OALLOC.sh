@@ -44,9 +44,10 @@ export NUM_WEAVERS="4"
 export ALPHA="1.5"
 # ------------------- [Configure Rya] --------------------
 # OALLOC_SECURITY (the OALLOC arm; the EnigMap arm keeps its coin-flip padding):
-#   "lambda"  (default) the paper's padding (Thm. 5.4): the weaver sends
+#   "lambda"  (default) the paper's padding (Thm. 5.4, Alg. 5): the weaver sends
 #             C(lambda) = ceil(n_r/w + sqrt(4*lambda*n_r/w) + 2*lambda) pairs to every reducer, real or dummy.
-#   "off"     the quotas split n_r exactly: n_r/w pairs to every reducer.
+#   "off"     the previous padding: n_r - C_j coin flips per reducer j, each adding a dummy with
+#             probability 1/w (as the EnigMap arm).
 export OALLOC_SECURITY="lambda"
 # LAMBDA: statistical security parameter of OALLOC_SECURITY="lambda" (Thm. 5.4).
 export LAMBDA="20"

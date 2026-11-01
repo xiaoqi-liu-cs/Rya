@@ -13,10 +13,26 @@ This module parses structured CSV files but extracts and computes STRICTLY on **
 2. **OALLOC Method**: 
    A revolutionized approach that relies on Next-Fit and OSORT by key.
 
+## Security Parameter (`OALLOC_SECURITY`, `LAMBDA`)
+* `OALLOC_SECURITY="lambda"` (default, paper Alg. 5 L2 and Thm. 5.4): with `n_r = ceil(ALPHA * n / r)`,
+  `s(lambda) = sqrt(4 * lambda * n_r / w) + 2 * lambda` and `C(lambda) = ceil(n_r / w + s(lambda))`, every weaver sends exactly
+  `C(lambda)` pairs to every reducer: its `RealCnt[z]` real pairs plus `D_Arr[z] = C(lambda) - RealCnt[z]` dummies keyed by
+  `LastKey[z]` (Alg. 5 L15-18). A weaver with `RealCnt[z] > C(lambda)` aborts (Alg. 5 L12-13); by Thm. 5.4 this happens with
+  probability at most `2^-lambda` (for `ALPHA >= 2` and `LAMBDA >= ln(w * r)`). Every partition then has exactly `C(lambda)` pairs,
+  whatever the keys.
+* `OALLOC_SECURITY="off"`: the previous padding, `n_r - C_z` coin flips per reducer `z`, each adding a dummy with probability `1/w`
+  (as the EnigMap baseline).
+* `LAMBDA` (default 20, as in the experiments). On a toy input such as `Weaver_0.csv`, `n_r / w` is a few pairs, so `C(lambda)` is
+  mostly `2 * lambda` and every partition is mostly dummies; `-DLAMBDA=3` (at least `ln(w * r)`) gives small partitions.
+* The visualization prints the computation of `C(lambda)` step by step (`n_r / w`, `sqrt(4 * lambda * n_r / w)`, `2 * lambda`,
+  `s(lambda)`, `C(lambda)` and its ceiling), whether the assumptions of Thm. 5.4 hold, and for every reducer `RealCnt`, the abort
+  check and `D_Arr = C(lambda) - RealCnt`, with `N_total = r * C(lambda)`.
+
 ## Correctness Verification
 The benchmark includes an automatic verification module (`CHECK_CORRECTNESS`) that ensures:
 1. **Conservation**: Total real records routed == total original input records.
 2. **Atomicity (No Split)**: All records sharing the same key are strictly routed to the **same** Reducer.
+3. **Shape** (OALLOC, `OALLOC_SECURITY="lambda"`): every partition holds exactly `C(lambda)` pairs (Check 5).
 
 ## Quick Start
 Modify the parameters in `build.sbt`:
@@ -53,6 +69,11 @@ javaOptions ++= Seq(
   "-DPAGE_SIZES=8192",
   
   "-DALPHA=1.5",  // For the current Weaver, each Reducer will receive: n_r = alpha * n_w/r
+  // OALLOC security parameter (paper Alg. 5, Thm. 5.4), OALLOC only:
+  //   "lambda" (default) every weaver sends C(lambda) = ceil(n_r/w + sqrt(4*lambda*n_r/w) + 2*lambda) pairs to every
+  //            reducer, C(lambda) - RealCnt of them dummies; "off" keeps the previous coin-flip padding.
+  "-DOALLOC_SECURITY=lambda",
+  "-DLAMBDA=20",  // statistical security parameter; on a toy input C(lambda) is mostly 2*lambda (try 3 to see small partitions)
   "-DNUM_REDUCERS=3",
   "-DNUM_WEAVERS=3",
   

@@ -10,7 +10,6 @@ class AllocationMetrics {
   
   // OALLOC specific
   var osortByKeyTime: Long = 0L
-  var revCompactTime: Long = 0L   // ReverseORCOMPACT_Record (Alg. 5 L24)
   
   // EnigMap specific
   var enigMapInitTime: Long = 0L
@@ -303,8 +302,8 @@ object BenchmarkOALLOC {
     
     val oallocCsvFile = new java.io.File("result_plot/benchmark_OALLOC.csv")
     val oallocPw = new java.io.PrintWriter(oallocCsvFile)
-    // 2.OSORT-by-Key sorts the n_w reals, 3.RevCompact places them into the r * quota slots (Alg. 5 L15, L24).
-    oallocPw.println("Mode,FileName,Repetition,Total,1.Next-Fit,2.OSORT-by-Key,3.RevCompact,4.OALLOC-Rest,BITONIC_VERSION,OALLOC_SECURITY,LAMBDA")
+    // BITONIC_VERSION, OALLOC_SECURITY and LAMBDA of the run (LAMBDA is empty with OALLOC_SECURITY=off).
+    oallocPw.println("Mode,FileName,Repetition,Total,1.Next-Fit,2.OSORT-by-Key,3.OALLOC-Rest,BITONIC_VERSION,OALLOC_SECURITY,LAMBDA")
     oallocPw.close()
   
     // ====================================================================================
@@ -620,7 +619,6 @@ object BenchmarkOALLOC {
             val oallocTotalTimes = new Array[Double](repetitions)
             val oaNextFitTimes = new Array[Double](repetitions)
             val oaOsortKeyTimes = new Array[Double](repetitions)
-            val oaRevCompactTimes = new Array[Double](repetitions)
             val oallocTags = s"${bitonicFor(algoOalloc)},${OALLOC.security},${OALLOC.lambdaLabel}"
             val oaRestTimes = new Array[Double](repetitions)
                       
@@ -642,18 +640,17 @@ object BenchmarkOALLOC {
               oallocTotalTimes(r) = (endOalloc - startOalloc) / 1000.0
               oaNextFitTimes(r) = metrics.nextFitTime / 1e9
               oaOsortKeyTimes(r) = metrics.osortByKeyTime / 1e9
-              oaRevCompactTimes(r) = metrics.revCompactTime / 1e9
 
-              val sumDetailed = oaNextFitTimes(r) + oaOsortKeyTimes(r) + oaRevCompactTimes(r)
+              val sumDetailed = oaNextFitTimes(r) + oaOsortKeyTimes(r)
               oaRestTimes(r) = oallocTotalTimes(r) - sumDetailed
 
               println(s"       -> Run (${r+1}/$repetitions)${if (r < warmupReps) " [WARM-UP]" else ""}... [Total: ${formatTime(oallocTotalTimes(r))}]")
-              println(s"          (1.NextFit: ${formatTime(oaNextFitTimes(r))} | 2.OSORT-Key: ${formatTime(oaOsortKeyTimes(r))} | 3.RevCompact: ${formatTime(oaRevCompactTimes(r))} | 4.Rest: ${formatTime(oaRestTimes(r))})")
+              println(s"          (1.NextFit: ${formatTime(oaNextFitTimes(r))} | 2.OSORT-Key: ${formatTime(oaOsortKeyTimes(r))} | 3.Rest: ${formatTime(oaRestTimes(r))})")
 
               // Append THIS repetition to the CSV (warm-up included, tagged "N(warmup)").
               val repStr = if (r < warmupReps) s"${r + 1}(warmup)" else (r + 1).toString
               val fwRep = new FileWriter(oallocCsvFile, true)
-              fwRep.write(s"$algoOalloc,$fileName,$repStr,${oallocTotalTimes(r)},${oaNextFitTimes(r)},${oaOsortKeyTimes(r)},${oaRevCompactTimes(r)},${oaRestTimes(r)},$oallocTags\n")
+              fwRep.write(s"$algoOalloc,$fileName,$repStr,${oallocTotalTimes(r)},${oaNextFitTimes(r)},${oaOsortKeyTimes(r)},${oaRestTimes(r)},$oallocTags\n")
               fwRep.close()
               
               // release memory
@@ -669,7 +666,6 @@ object BenchmarkOALLOC {
             val m_oallocTotalTimes = oallocTotalTimes.drop(warmupReps)
             val m_oaNextFitTimes = oaNextFitTimes.drop(warmupReps)
             val m_oaOsortKeyTimes = oaOsortKeyTimes.drop(warmupReps)
-            val m_oaRevCompactTimes = oaRevCompactTimes.drop(warmupReps)
             val m_oaRestTimes = oaRestTimes.drop(warmupReps)
             // Every metric below comes from the SAME run: the one whose total
             // time is the median of the measured runs.
@@ -677,7 +673,6 @@ object BenchmarkOALLOC {
             val medOallocTotalTimes = m_oallocTotalTimes(medianIdx)
             val medOaNextFitTimes = m_oaNextFitTimes(medianIdx)
             val medOaOsortKeyTimes = m_oaOsortKeyTimes(medianIdx)
-            val medOaRevCompactTimes = m_oaRevCompactTimes(medianIdx)
             val medOaRestTimes = m_oaRestTimes(medianIdx)
 
             println(s"       [OALLOC Median run of $measuredReps measured]: Total: ${formatTime(medOallocTotalTimes)}")
@@ -690,12 +685,11 @@ object BenchmarkOALLOC {
             fwRya.write(s"Median-Run Total     : ${formatTime(medOallocTotalTimes)}\n")
             fwRya.write(s"  - 1.Next-Fit       : ${formatTime(medOaNextFitTimes)}\n")
             fwRya.write(s"  - 2.OSORT-Key      : ${formatTime(medOaOsortKeyTimes)}\n")
-            fwRya.write(s"  - 3.RevCompact     : ${formatTime(medOaRevCompactTimes)}\n")
-            fwRya.write(s"  - 4.OALLOC-Rest    : ${formatTime(medOaRestTimes)}\n")
+            fwRya.write(s"  - 3.OALLOC-Rest    : ${formatTime(medOaRestTimes)}\n")
             fwRya.close()
             
             val fwCsv = new FileWriter(oallocCsvFile, true)
-            fwCsv.write(s"$algoOalloc,$fileName,Median,$medOallocTotalTimes,$medOaNextFitTimes,$medOaOsortKeyTimes,$medOaRevCompactTimes,$medOaRestTimes,$oallocTags\n")
+            fwCsv.write(s"$algoOalloc,$fileName,Median,$medOallocTotalTimes,$medOaNextFitTimes,$medOaOsortKeyTimes,$medOaRestTimes,$oallocTags\n")
             fwCsv.close()
           } 
           

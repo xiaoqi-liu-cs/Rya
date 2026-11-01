@@ -45,7 +45,7 @@ From this `Timing_Side_Channels` directory:
 TIMING_ARMS="weave rya" ./run_Clusters_Timing.sh sgx 27 20 6  # the six-group chain with Weave
 ```
 
-Rya runs the revised OALLOC (paper Alg. 5) with the settings of the `[Configure Rya]` part of `run_Clusters_Timing.sh`: `BITONIC_VERSION="recursive"`, `OALLOC_SECURITY="lambda"` (every weaver sends `C(lambda)` pairs to every reducer, Thm. 5.4) and `LAMBDA="20"`; Step 1 sends every pair to the weaver an independent w-sided die picks (paper Sec. 5.1). `Clusters_Setup/run_timing_arm.sh` passes the three settings to the driver and to every executor, and they can also be set in the environment, e.g. `LAMBDA=40 ./run_Clusters_Timing.sh sgx 27 20 6`. `result.csv` records them after `OSORT_ALGO`.
+Rya runs the paper's OALLOC (Alg. 5: dummies keyed by LastKey, OSORT of reals and dummies, partitions by key range) with the settings of the `[Configure Rya]` part of `run_Clusters_Timing.sh`: `BITONIC_VERSION="recursive"`, `OALLOC_SECURITY="lambda"` (every weaver sends `C(lambda)` pairs to every reducer, Thm. 5.4) and `LAMBDA="20"`; Step 1 sends every pair to the weaver an independent w-sided die picks (paper Sec. 5, Phase 1). `Clusters_Setup/run_timing_arm.sh` passes the three settings to the driver and to every executor, and they can also be set in the environment, e.g. `LAMBDA=40 ./run_Clusters_Timing.sh sgx 27 20 6`. `result.csv` records them after `OSORT_ALGO`.
 
 The defaults are a 25 GiB executor heap and a 32 GiB enclave per executor; override them with `TIMING_EXECUTOR_HEAP` and `TIMING_ENCLAVE_SIZE`. The Master and driver remain native.
 

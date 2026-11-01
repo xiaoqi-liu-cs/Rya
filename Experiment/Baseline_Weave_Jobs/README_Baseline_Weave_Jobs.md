@@ -24,6 +24,12 @@ In `run_benchmark_Weave.sh` and `WeaveConfig.scala`, there are three critical We
 * **`DELTA` ($\delta$) - Noise Compensation Factor (Sampling Variance Compensation):**
   Because we use $\beta$ sampling to estimate the global histogram, the estimates inherently have statistical variance, which could lead to slightly distinguishable fluctuations in final traffic volumes. Based on the Chernoff bound, Weave introduces $\delta$ as additional noise redundancy during the Balanced-shuffle phase.
 
+### `SAMPLING` and `HIST_PADDING` (runs `WeaveProtocolSampling.scala`)
+Only for inputs whose number of keys is not known (Enron, Pokec); with a small known number of keys (NY Taxi) keep both `"false"`, which runs `WeaveProtocol.scala`.
+* `SAMPLING="true"`: the sampled histogram of the Weave paper (Sec. 3.4). Each weaver counts exactly `s = ceil(BETA * n/w)` of its pairs (selection sampling), the merged counts are scaled by `1/BETA`, Next-Fit packs each reducer up to `kv_tot = ALPHA * n / r`, and every reducer is filled with fake pairs up to `kv_tot` (DELTA was removed on 2026-10-26: with fakes computed from the estimate it only added the same fakes to every reducer; the DELTA bullet above describes the paper's parameter). A key that no weaver sampled goes to the reducer of the largest sampled key below it, so `globalsort` and `globalmedian` stay ordered; `globalmedian` gets the exact per-reducer real counts from the weavers, which count their own pairs before the shuffle (the same round as Rya). With `SAMPLING="false"`, `BETA = 1`. The `histogram` job always runs with `BETA = 1`.
+* `HIST_PADDING="true"`: each local histogram leaves its weaver padded to `ceil(BETA * n/w)` entries (`n/w` without sampling, Sec. 3.2), and the global histogram broadcast back is padded to `w` times that.
+* `REDUCER_JOBS="histogram-k=n"` (first named `samplinghistogram`, still accepted): the exact histogram for an unknown k. The map emits `(key, 1)`, the run is always sampled, and every reducer counts the keys it owns (the reducer of the `histogram` job, `runHistogram`).
+
 ## How to Run
 You can easily execute the protocol in different environments using the provided bash script.
 1. **Execution Modes (`EXEC_MODE`)**

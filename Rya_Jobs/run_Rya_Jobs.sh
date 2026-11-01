@@ -38,26 +38,13 @@ export SPARK_LOCAL_IP="127.0.0.1" # Resolve Loopback IP Warning
 # ---------------- [Configure Algorithms] ----------------
 # Can choose "bitonic", "bucket", and "bucket_strict".
 export OSORT_ALGO="bitonic"
-# Choose "orcompact" or "tight"   # orcompact was tested to be faster
-export OCOMPACT_ALGO="orcompact"
-# Choose "orshuffle" or "bitonic" # orshuffle was tested to be faster
-export OSHUFFLE_ALGO="orshuffle"
-
-# OHIST_METHOD - which oblivious histogram to build on each weaver.
-#   "OHIST"       Rya's Algorithms: Two O(n log^2 k) sorts per batch plus an O(n log k) butterfly,
-#                 its cost GROWS with the number of distinct keys k.
-#   "Sort+Align"  One O(n log^2 n) sort over the whole partition, then OALIGN. Cost is INDEPENDENT of k.
-# RECOMMENDATION: use "OHIST" when k <= 2^14, "Sort+Align" after that.
-export OHIST_METHOD="OHIST"
-# NUM_UNIQUE_KEYS - the public bound k on the number of distinct keys; OHIST and Sort+Align build a histogram of length k.
-#   "auto"   scan the input once and use its exact number of distinct keys (the previous behaviour)
-#   "=n"     k = n, the number of input records; no scan, valid for every input
-#   "=n/8"   k = ceil(n/8), any divisor works; no scan
-#   "16384"  k = this number; no scan
-# Keys lie in [0, k), so a declared k must be at least the number of distinct keys, otherwise the histogram is wrong.
-# One value applies to every input file; a comma-separated list gives one value per file of INPUT_FILES.
-export NUM_UNIQUE_KEYS="auto"
-
+# BITONIC_VERSION (only with OSORT_ALGO="bitonic"):
+#   "recursive"  (default) bitonic sort on arbitrary sizes, no padding to a power of two.
+#   "padded"     pad every sort to the next power of two
+# With SAMPLING="true" the two sorts of the sampled histogram (the sample, |L~_y| keys, and the merged
+# sum_y |L~_y| entries; their sizes are not powers of two) always use "recursive"; BITONIC_VERSION sets every
+# other sort.
+export BITONIC_VERSION="recursive"
 # Cache-blocking budget for ONE bitonic block, in KB (0 disables).
 # Using a stride to reduece cache pressure for all bitonic sorts.
 # The budget is in BYTES, the three sorts carry different
@@ -69,17 +56,76 @@ export NUM_UNIQUE_KEYS="auto"
 #         SGX, where the enclave's own page walks compete for the same cache)
 #     0 = disable, restores the original one-sweep-per-stride schedule
 export BITONIC_BLOCK_KB="256"
+
+# Choose "orcompact" or "tight"   # orcompact was tested to be faster
+export OCOMPACT_ALGO="orcompact"
+# Choose "orshuffle" or "bitonic" # orshuffle was tested to be faster
+export OSHUFFLE_ALGO="orshuffle"
+
+# OHIST_METHOD - which oblivious histogram to build on each weaver.
+#   "OHIST"       Rya's Algorithms: Two O(n log^2 k) sorts per batch plus an O(n log k) butterfly,
+#                 its cost GROWS with the number of distinct keys k.
+#   "Sort+Align"  One O(n log^2 n) sort over the whole partition, then OALIGN.
+# RECOMMENDATION: use "OHIST" when k <= 2^14, "Sort+Align" after that.
+# Used only for the exact k-slot histogram. May be "" when SAMPLING_METHOD below builds every histogram.
+export OHIST_METHOD="OHIST"
+# --------------------------------------------------------
+
+# --------------- [Configure k is unknown] ---------------
+# NUM_UNIQUE_KEYS - the public bound k on the number of distinct keys; OHIST and Sort+Align build a histogram of length k.
+#   "auto"   scan the input once and use its exact number of distinct keys (the previous behaviour)
+#   "=n"     k = n, the number of input records; no scan, valid for every input
+#   "=n/8"   k = ceil(n/8), any divisor works; no scan
+#   "16384"  k = this number; no scan
+# Keys lie in [0, k), so a declared k must be at least the number of distinct keys, otherwise the histogram is wrong.
+# One value applies to every input file; a comma-separated list gives one value per file of INPUT_FILES.
+export NUM_UNIQUE_KEYS="auto"
+# SAMPLING and HIST_PADDING are ONLY for inputs whose number of keys k is NOT known, i.e. the runs
+# that set k = n (Rya: NUM_UNIQUE_KEYS="=n"), here Enron and Pokec. With a small k that is known
+# (NY Taxi: 265 keys) keep both "false": the histogram is already small and exact.
+# SAMPLING="true": each weaver keeps each of its pairs with probability BETA and builds a small local histogram
+#                  by SAMPLING_METHOD (below); the weavers exchange these, OSORT + count them into one
+#                  global sampled histogram, run Next-Fit on it (a key between two sampled keys stays
+#                  on the current reducer, so the key order holds for globalsort); every reducer still
+#                  receives the same public number of pairs (OALLOC_SECURITY in [Configure Rya]).
+# SAMPLING="false": OHIST / Sort+Align over the k slots (the version used so far); BETA unused.
+# REDUCER_JOBS="histogram" always runs with BETA = 1 (SAMPLING is ignored for it).
+export SAMPLING="false"
+# SAMPLING_METHOD (only with SAMPLING="true"): how each weaver builds its local sampled histogram.
+#   "ohist_without_oalign"  (default) OHIST's steps 1-8 on the sample (OLABEL + OBINSUM) without OALIGN (paper Sec. 5.4).
+#   "sort+count"            OSORT the sample, then one scan counts every run of equal keys (faster on its own, the
+#                           same E2E: the global OSORT that follows costs ~10x the local step).
+# Both sort the sample with the recursive bitonic sort and give the same |L~_y| entries, so the global histogram
+# (OSORT + count of all weavers' entries) and everything after it are the same for both.
+export SAMPLING_METHOD="ohist_without_oalign"
+# HIST_PADDING="true": every local sampled histogram is sent with one entry per sampled pair (|L~_y|
+#                  entries); "false": only its real entries are sent. Used only with SAMPLING="true".
+export HIST_PADDING="false"
+export BETA="0.01"        # sampling rate, used only when SAMPLING="true" (Weave paper: 1%)
+export GLOBAL_SEED="42"   # PRG seed of the sampling, GLOBAL_SEED ^ weaver (the same as Weave)
 # --------------------------------------------------------
 
 # ------------------- [Configure Rya] --------------------
 export BATCH_SIZE="numUniqueKeys" # Batch Size for OHIST
 export ALPHA="2"                   # Dummy factor for OALLOC
+# OALLOC_SECURITY (Step 3, OALLOC):
+#   "lambda"  (default) the paper's padding (Thm. 5.4): Next-Fit fills up to n_r, every weaver sends
+#             C(lambda) = ceil(n_r/w + sqrt(4*lambda*n_r/w) + 2*lambda) pairs to every reducer. With SAMPLING="true"
+#             (Thm. 5.6; eps from a Chernoff bound over all key ranges) the next-fit capacity becomes n_r + eps, so
+#             that each reducer receives at most n_r~ = n_r + 2*eps real pairs, and C(lambda) is computed with n_r~.
+#   "off"     the per-pair quotas split n_r exactly; Next-Fit keeps a 6-sigma reserve inside n_r.
+export OALLOC_SECURITY="lambda"
+# LAMBDA: statistical security parameter of OALLOC_SECURITY="lambda" (failure probability 2^-LAMBDA).
+#   n = 2^30, r = w = 32, alpha = 2: 20 -> +0.62% pairs over alpha*n, 40 -> +0.88%.
+export LAMBDA="20"
 # --------------------------------------------------------
 
 # ------------ [Configure Reducer-side Job] --------------
 # The specific Reducer-side Job to run.
-# Options: "histogram", "globalsort", "perkeymedian", "globalmedian", "invertedindex", "pagerank".
+# Options: "histogram", "globalsort", "perkeymedian", "globalmedian", "invertedindex", "pagerank", "histogram-k=n".
 #          "perkeymedian" = one median per distinct key. "globalmedian" = the single pair at the midpoint of the globally sorted data. 
+#          "histogram-k=n" = an optimized version of histogram when k=n (Can not sample in this case)
+#          ("samplinghistogram", its earlier name, is still accepted)
 # Set REDUCER_JOB="" to skip the Reducer-Side Job, only do Rya MapReduce Shuffle
 export REDUCER_JOBS=",globalsort,globalmedian,perkeymedian,invertedindex,pagerank" # Can choose multiple REDUCER_JOB to run step by step.
 
@@ -154,6 +200,13 @@ export MEMORY_MONITOR="false"
 # ===================================================================
 echo -e "\n===================================================================="
 echo "0. Validating Input Files and Key Columns..."
+# OHIST_METHOD builds the exact k-slot histogram, SAMPLING_METHOD the sampled one: at least one must be set.
+# (RyaJobs then checks, for every REDUCER_JOB, that the one that job uses is set.)
+if [ -z "$OHIST_METHOD" ] && [ -z "$SAMPLING_METHOD" ]; then
+    echo "[Error] OHIST_METHOD and SAMPLING_METHOD are both empty: set at least one of them."
+    exit 1
+fi
+
 IFS=',' read -r -a files_array <<< "$INPUT_FILES"
 IFS=',' read -r -a keys_array <<< "$KEY_COLUMN_NAMES"
 
@@ -263,6 +316,9 @@ echo "Number of Workers (Weavers, Reducers, Spark Cores): $NUM_WORKERS"
 echo "Reducer Jobs: ${REDUCER_JOBS:-"Skip Reducer Jobs (Only Rya MapReduce Shuffle)"}"
 echo "alpha: $ALPHA"
 echo "numUniqueKeys (k): $NUM_UNIQUE_KEYS"
+echo "OALLOC security: $OALLOC_SECURITY (lambda: $LAMBDA)"
+echo "bitonic version: $BITONIC_VERSION, sampling: $SAMPLING (beta: $BETA), hist padding: $HIST_PADDING"
+echo "ohist method: ${OHIST_METHOD:-"(none)"}, sampling method: ${SAMPLING_METHOD:-"(none)"}"
 echo -e "====================================================================\n"
 
 # Run the RyaJobs.jar by "-jar $JAR_PATH".
@@ -286,6 +342,9 @@ $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -DINPUT_FILES="$INPUT_FILES" \
     -DKEY_COLUMN_NAMES="$KEY_COLUMN_NAMES" \
     -DOSORT_ALGO="$OSORT_ALGO" \
+    -DBITONIC_VERSION="$BITONIC_VERSION" \
+    -DOALLOC_SECURITY="$OALLOC_SECURITY" \
+    -DLAMBDA="$LAMBDA" \
     -DBITONIC_BLOCK_KB="$BITONIC_BLOCK_KB" \
     -DOCOMPACT_ALGO="$OCOMPACT_ALGO" \
     -DOHIST_METHOD="$OHIST_METHOD" \
@@ -293,6 +352,11 @@ $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -DNUM_WORKERS="$NUM_WORKERS" \
     -DBATCH_SIZE="$BATCH_SIZE" \
     -DNUM_UNIQUE_KEYS="$NUM_UNIQUE_KEYS" \
+    -DSAMPLING="$SAMPLING" \
+    -DHIST_PADDING="$HIST_PADDING" \
+    -DSAMPLING_METHOD="$SAMPLING_METHOD" \
+    -DBETA="$BETA" \
+    -DGLOBAL_SEED="$GLOBAL_SEED" \
     -DALPHA="$ALPHA" \
     -DSPARK_COMPRESSION="$SPARK_COMPRESSION" \
     -DSTORE_IN_CACHE="$STORE_IN_CACHE" \

@@ -378,7 +378,10 @@ object RyaJobs {
 
     // Parse comma-separated strings for REDUCER_JOBS
     val reducerJobsStr = sys.props.getOrElse("REDUCER_JOBS", "")
-    val reducerJobsList = reducerJobsStr.split(",").map(_.trim.toLowerCase)
+    val reducerJobsList = reducerJobsStr.split(",").map(j => RyaConfig.canonicalJob(j.trim.toLowerCase))
+    // Before any input is read: every job must have the histogram method it is built with (OHIST_METHOD or
+    // SAMPLING_METHOD; the run script only rejects both empty).
+    reducerJobsList.foreach(RyaConfig.requireHistogramMethod)
 
     // Parse comma-separated strings for NUM_WORKERS
     val numWorkersStr = sys.props.getOrElse("NUM_WORKERS", sys.props.getOrElse("NUM_WEAVERS", "3"))
@@ -503,7 +506,14 @@ object RyaJobs {
             val config = RyaConfig.load(nGlobalTotal, numUniqueKeys, isPrint = true)
             // PUBLIC wire size of every weaver -> reducer pair: the largest encoded record, or OALLOC's dummy.
             // FixedLengthText records and (dest, (key, rec)) pairs.
-            val recordBytes = math.max(recordsRDD.map(r => FixedLengthText.width(r._2)).max(),
+            // The pair shipped is the 1-field record "1" (HistogramCount's map), so no record payload crosses
+            // the network; shipFields = 1 is what the protocol's dummies are built with.
+            val keyOnly = config.jobType == RyaConfig.HISTOGRAM_K_N
+            val shipFields = if (keyOnly) 1 else numFields
+            val recordBytes =
+              if (keyOnly) math.max(FixedLengthText.width(Array("1")), FixedLengthText.width(Array("DUMMY")))
+              else
+                         math.max(recordsRDD.map(r => FixedLengthText.width(r._2)).max(),
                                        FixedLengthText.width(Array.fill(numFields)("DUMMY")))
             println(s"[Config] RECORD_BYTES         : $recordBytes   (FixedLengthText; every weaver -> reducer pair is padded to this width)\n")
 
@@ -549,7 +559,9 @@ object RyaJobs {
                   val started = System.nanoTime()
                   while (iter.hasNext && bufferSize < chunkSize) {
                     val (key, record) = iter.next()
-                    buffer(bufferSize) = (key, FixedLengthText.encode(record, recordBytes))
+                    // histogram-k=n: (key, "1"), a FRESH array per record - one shared
+                    // reference would serialize shorter than the separate dummy objects and leak the reals.
+                    buffer(bufferSize) = (key, FixedLengthText.encode(if (keyOnly) Array("1") else record, recordBytes))
                     bufferSize += 1
                   }
                   val elapsed = System.nanoTime() - started
@@ -599,7 +611,15 @@ object RyaJobs {
             println(s"\n[Step 1] Executing RYA Protocol ...")
 
             // finalReducerRDD: (Key, FixedLengthText bytes), already partitioned by reducer
-            var (finalReducerRDD, globalHistogram, realCounts) = RyaProtocol.runRya(recordsBytesRDD, config, numFields, numUniqueKeys, metrics, nGlobalTotal, recordBytes)
+            // SAMPLING=false: RyaProtocol, the version used so far (unchanged). SAMPLING=true: there is no
+            // k-slot histogram, so globalHistogram is null; real_counts is exact in both.
+            var sampledDiag: SampledDiag = null
+            var (finalReducerRDD, globalHistogram, realCounts) =
+              if (config.sampling) {
+                val (rdd, rc, diag) = RyaProtocolSampling.runRya(recordsBytesRDD, config, shipFields, metrics, nGlobalTotal, recordBytes)
+                sampledDiag = diag
+                (rdd, null: Array[Int], rc)
+              } else RyaProtocol.runRya(recordsBytesRDD, config, numFields, numUniqueKeys, metrics, nGlobalTotal, recordBytes)
 
             // In industry, DO NOT persist an RDD unless it is strictly consumed by MULTIPLE downstream actions.
             // finalReducerRDD will be used in checkCorrectness, thus we persist it to prevent recomputations of Weave Protocol.
@@ -652,7 +672,8 @@ object RyaJobs {
 
             // A declared k is not checked against the data before the run, so check after the timed
             // region that the histogram still counts all n records (a k below the key domain does not).
-            if (numUniqueKeysDeclared) NumUniqueKeys.checkHistogramSum(globalHistogram, nGlobalTotal)
+            // SAMPLING: a sampled run has no k-slot histogram to sum.
+            if (numUniqueKeysDeclared && globalHistogram != null) NumUniqueKeys.checkHistogramSum(globalHistogram, nGlobalTotal)
 
 
             // ===============================================================================================
@@ -667,6 +688,10 @@ object RyaJobs {
               // checkOHISTGlobal pairs histogram slot i with the i-th distinct key, so it needs
               // k == number of distinct keys. A declared k can be larger (absent keys have count 0)
               // or, by mistake, smaller; both are checked key by key instead.
+              // SAMPLING: a sampled run checks its sampled histogram instead.
+              if (sampledDiag != null)
+                SampledCheckCorrectness.checkHistogram(inKeys, sampledDiag)
+              else
               if (globalHistogram.length == globalKeys.length)
                 RyaCheckCorrectness.checkOHISTGlobal(inKeys, globalHistogram, globalKeys)
               else
@@ -683,6 +708,8 @@ object RyaJobs {
               var finalPartitions = verificationRDD.glom().collect()
 
               RyaCheckCorrectness.checkOALLOC(finalPartitions, inKeys)
+              // SAMPLING: exact real_counts, n_r pairs per reducer, key ranges.
+              if (sampledDiag != null) SampledCheckCorrectness.checkAllocation(finalPartitions, realCounts, sampledDiag)
 
               // Free temp check arrays
               for (rIdx <- 0 until config.numReducers) finalPartitions(rIdx) = null

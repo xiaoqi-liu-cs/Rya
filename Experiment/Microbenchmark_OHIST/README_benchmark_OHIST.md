@@ -43,13 +43,13 @@ Use `run_benchmark_EnigMap_HIST.sh` to run only EnigMap-HIST. It defaults to `RE
 
 The current Scala EnigMap is a benchmark implementation, not a strong-obliviousness implementation. `SearchAndIncrement` uses fixed logical steps, masked value/route selection, and CSPRNG remapping, but `PathORAM` still has stash-length-dependent loops and data-dependent branches. Initialization's sort/bin-placement code also has conditional swaps and data-dependent branches. The plaintext correctness oracle is intentionally data-dependent and must be treated as validation instrumentation. Do not claim the full SGX execution trace is strongly oblivious until these components are replaced and the generated JVM/native traces are reviewed.
 
-Run the WSL EnigMap-HIST correctness test with:
+Run the WSL EnigMap-HIST correctness test with the same script, overriding its server defaults (`INPUT_DIR` is the directory of the generated CSVs):
 
 ```bash
-bash TEST_benchmark_EnigMap_HIST.sh
+EXEC_MODE=native REPETITIONS=1 XMX_MEM=12G XMS_MEM=4G INPUT_DIR="$PWD/../../Python_Generate_Data/data_benchmark" ENIGMAP_HIST_FILES=random_2^20Rows_2^14Keys_2Cols.csv bash run_benchmark_EnigMap_HIST.sh
 ```
 
-The script defaults to `random_2^20Rows_2^14Keys_2Cols.csv`, all records, correctness enabled, native Java mode, one repetition, and recursive bitonic. Like the main runner, it infers the public key domain from the `2^NKeys` filename component. Set `ENIGMAP_HIST_KEY_COUNT=0` to derive the actual distinct key set from the CSV, or provide an explicit public domain size and `ENIGMAP_HIST_KEY_BASE`. For an SGX run where the key universe must remain public, use the filename metadata or an explicit key count instead of deriving it from record values. Results use `benchmark_EnigMap_HIST_padded.csv` or `benchmark_EnigMap_HIST_recursive.csv`.
+This runs all records of that file once, in native Java mode, with correctness enabled and recursive bitonic. The script infers the public key domain from the `2^NKeys` filename component. Set `ENIGMAP_HIST_KEY_COUNT=0` to derive the actual distinct key set from the CSV, or provide an explicit public domain size and `ENIGMAP_HIST_KEY_BASE`. For an SGX run where the key universe must remain public, use the filename metadata or an explicit key count instead of deriving it from record values. Results use `benchmark_EnigMap_HIST_padded.csv` or `benchmark_EnigMap_HIST_recursive.csv`.
 
 
 ## 🚀 How to Run the

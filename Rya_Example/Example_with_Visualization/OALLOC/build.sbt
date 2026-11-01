@@ -42,6 +42,11 @@ javaOptions ++= Seq(
   "-DPAGE_SIZES=8192",
   
   "-DALPHA=1.5",  // For the current Weaver, each Reducer will receive: n_r = alpha * n_w/r
+  // OALLOC security parameter (paper Alg. 5, Thm. 5.4), OALLOC only:
+  //   "lambda" (default) every weaver sends C(lambda) = ceil(n_r/w + sqrt(4*lambda*n_r/w) + 2*lambda) pairs to every
+  //            reducer, C(lambda) - RealCnt of them dummies; "off" keeps the previous coin-flip padding.
+  "-DOALLOC_SECURITY=off",
+  "-DLAMBDA=20",  // statistical security parameter; on a toy input C(lambda) is mostly 2*lambda (try 3 to see small partitions)
   "-DNUM_REDUCERS=3",
   "-DNUM_WEAVERS=3",
   

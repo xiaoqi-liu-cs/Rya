@@ -38,16 +38,30 @@ export SPARK_LOCAL_IP="127.0.0.1" # Resolve Loopback IP Warning
 # ------------------ [Configure Weave] -------------------
 # Weave Specific Parameters (Matching Paper Definitions)
 export ALPHA="2"        # Capacity threshold (e.g., 2x)
-# Must be BETA="1" when running REDUCER_JOBS="perkeymedian"/"globalmedian"/"globalsort"
-export BETA="1"         # Histogram sampling rate (e.g., 1% = 0.01, 100% = 1 => exact global histogram)
-export DELTA="0"        # Noise compensation for estimation variance (e.g., 5% = 0.05)
+# --------------------------------------------------------
+
+# --------------- [Configure k is unknown] ---------------
+# SAMPLING and HIST_PADDING are ONLY for inputs whose number of keys k is NOT known, i.e. the runs
+# that set k = n (Rya: NUM_UNIQUE_KEYS="=n"), here Enron and Pokec. With a small k that is known
+# (NY Taxi: 265 keys) keep both "false": the histogram is already small and exact.
+# SAMPLING="true": the sampled histogram of the Weave paper (Sec. 3.4) with BETA below.
+# SAMPLING="false": the exact histogram (the version used so far); BETA is then not used
+#                   (BETA = 1). REDUCER_JOBS="histogram" always runs with BETA = 1.
+# HIST_PADDING="true": every weaver pads its local histogram to ceil(BETA * n/w) entries (n/w without
+#                   sampling) before sending it, and the global histogram sent back is padded to
+#                   w times that. "false": both travel unpadded (the version used so far).
+export SAMPLING="false"
+export HIST_PADDING="false"
+export BETA="0.01"      # Histogram sampling rate, used only when SAMPLING="true" (paper: 1% = 0.01)
 export GLOBAL_SEED="42" # Random Seed
 # --------------------------------------------------------
 
 # ------------ [Configure Reducer-side Job] --------------
 # The specific Reducer-side Job to run.
-# Options: "histogram", "globalsort", "perkeymedian", "globalmedian", "invertedindex", "pagerank".
+# Options: "histogram", "globalsort", "perkeymedian", "globalmedian", "invertedindex", "pagerank", "histogram-k=n".
 #          "perkeymedian" = one median per distinct key. "globalmedian" = the single pair at the midpoint of the globally sorted data. 
+#          "histogram-k=n" = an optimized version of histogram when k=n (Can not sample in this case)
+#          ("samplinghistogram", its earlier name, is still accepted)
 # Set REDUCER_JOB="" to skip the Reducer-Side Job, only do Rya MapReduce Shuffle
 export REDUCER_JOBS=",histogram,globalsort,globalmedian,perkeymedian,invertedindex,pagerank" # Can choose multiple REDUCER_JOB to run step by step.
 
@@ -230,6 +244,7 @@ echo "# ------------------- [Weave Configure] -------------------"
 echo "Number of Workers (Weavers, Reducers, Spark Cores): $NUM_WORKERS"
 echo "Reducer Jobs: ${REDUCER_JOBS:-"Skip Reducer Jobs (Only Rya MapReduce Shuffle)"}"
 echo "alpha: $ALPHA"
+echo "sampling: $SAMPLING (beta: $BETA), hist padding: $HIST_PADDING"
 echo -e "====================================================================\n"
 
 # Run the WeaveJobs.jar by "-jar $JAR_PATH".
@@ -255,7 +270,8 @@ $RUN_CMD java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -DNUM_WORKERS="$NUM_WORKERS" \
     -DALPHA="$ALPHA" \
     -DBETA="$BETA" \
-    -DDELTA="$DELTA" \
+    -DSAMPLING="$SAMPLING" \
+    -DHIST_PADDING="$HIST_PADDING" \
     -DGLOBAL_SEED="$GLOBAL_SEED" \
     -DSPARK_COMPRESSION="$SPARK_COMPRESSION" \
     -DSTORE_IN_CACHE="$STORE_IN_CACHE" \

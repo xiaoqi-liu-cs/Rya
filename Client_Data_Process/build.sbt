@@ -21,7 +21,7 @@ outputStrategy := Some(StdoutOutput)
 javaOptions ++= Seq(
   "-DMODE=PRE",
   
-  "-DINPUT_FILE=pokec-relations.csv",
-  "-DKEY_COLUMN_NAME=source_node",
+  "-DINPUT_FILE=Enron_Exploded.csv",
+  "-DKEY_COLUMN_NAME=Word",
   "-DMAPPING_FILE=Example_Rya_Mapping.csv" // Only works in AFTER mode
 )

@@ -4,9 +4,89 @@ import java.io.{File, PrintWriter}
 
 /**
  * Implementation of Oblivious Balanced Allocation (OALLOC)
- * STRICTLY FOLLOWS RYA Algorithm
+ * STRICTLY FOLLOWS RYA Algorithm (paper Alg. 5), with a printout of every phase:
+ *   Phase 1 (Alg. 5 L1-14)   Next-Fit over the global histogram at capacity n_r: last_key, and this weaver's RealCnt.
+ *   Phase 2 (Alg. 5 L15-18)  dummies with key last_key(j) for reducer j (OALLOC_SECURITY below).
+ *   Phase 3 (Alg. 5 L19)     OSORT the reals and the dummies by key (a real sorts before a dummy of the same key).
+ *   Phase 4 (Alg. 5 L20-24)  partition j = the pairs with last_key(j-1) < key <= last_key(j).
+ * Options (read like OSORT_ALGO):
+ *   OALLOC_SECURITY = "lambda"  (default) the paper's padding (Thm. 5.4, Alg. 5 L2): D_Arr[j] = C(lambda) - RealCnt[j],
+ *                               C(lambda) = ceil(n_r/w + s(lambda)), s(lambda) = sqrt(4 lambda n_r / w) + 2 lambda, so the
+ *                               weaver sends exactly C(lambda) pairs to every reducer; RealCnt[j] > C(lambda) aborts
+ *                               (Alg. 5 L12-13). Phase 2 prints how C(lambda) is computed and used.
+ *   OALLOC_SECURITY = "off"     the previous padding, unchanged: n_r - C_j coin flips per reducer j, each adding a
+ *                               dummy with probability 1/w (as the EnigMap baseline pads).
+ *   LAMBDA                      the statistical security parameter (default 20).
  */
 object OALLOC {
+
+  // ======================================================================================================
+  // [Options] OALLOC_SECURITY and LAMBDA
+  // ======================================================================================================
+  final val SECURITY_LAMBDA = "lambda"
+  final val SECURITY_OFF = "off"
+  final val SECURITIES = Seq(SECURITY_LAMBDA, SECURITY_OFF)
+
+  private def prop(key: String, default: String): String = {
+    val v = sys.props.getOrElse(key, default)
+    if (v == null || v.trim.isEmpty) default else v.trim.toLowerCase
+  }
+
+  // -DOALLOC_SECURITY=lambda|off and -DLAMBDA; empty means the default.
+  def security: String = prop("OALLOC_SECURITY", SECURITY_LAMBDA)
+  def lambdaOn: Boolean = security == SECURITY_LAMBDA
+  def lambda: Double = prop("LAMBDA", "20").toDouble
+
+  /** Rejects a misspelled OALLOC_SECURITY or a non-positive LAMBDA before the run starts. */
+  def requireValidOptions(): Unit = {
+    require(SECURITIES.contains(security), s"OALLOC_SECURITY must be ${SECURITIES.mkString(" or ")}, got '$security'")
+    require(lambda > 0, s"LAMBDA must be positive, got $lambda")
+  }
+
+  /** The LAMBDA label: the value with OALLOC_SECURITY=lambda, empty with "off". */
+  def lambdaLabel: String = if (lambdaOn) f"$lambda%.0f" else ""
+
+  // ======================================================================================================
+  // [Security parameter] OALLOC_SECURITY=lambda
+  // ======================================================================================================
+  /** s(lambda) = sqrt(4 lambda m) + 2 lambda for a per-pair mean m = n_r / w (Thm. 5.4). */
+  def sLambda(meanPerPair: Double, lam: Double): Double = math.sqrt(4.0 * lam * meanPerPair) + 2.0 * lam
+
+  /** C(lambda) = ceil(n_r / w + s(lambda)) (Alg. 5 L2). */
+  def pairQuotaLambda(nr: Long, numWeavers: Int, lam: Double): Int = {
+    val m = nr.toDouble / numWeavers
+    math.ceil(m + sLambda(m, lam)).toInt
+  }
+
+  // A weaver holding more reals for a reducer than C(lambda) cannot pad that pair down to it (Alg. 5 L12-13).
+  def requireQuotaFits(gen_dummies: Array[Int], quota: Int): Unit = {
+    val j = gen_dummies.indexWhere(_ < 0)
+    if (j >= 0) throw new IllegalStateException(
+      s"the weaver holds ${quota - gen_dummies(j)} real pairs for reducer $j, more than its quota of $quota. " +
+      "Raise LAMBDA (or ALPHA) and re-run.")
+  }
+
+  // <<< VISUALIZATION: the security parameter, step by step (Thm. 5.4, Alg. 5 L2) >>>
+  private def visualizeSecurityParameter(nr: Int, numWeavers: Int, numReducers: Int, alpha: Double, quota: Int): Unit = {
+    val lam = lambda
+    val m = nr.toDouble / numWeavers
+    val root = math.sqrt(4.0 * lam * m)
+    val s = root + 2.0 * lam
+    val lnWR = math.log(numWeavers.toDouble * numReducers)
+    println("      ┌── [VISUALIZATION: Security Parameter (Thm. 5.4, Alg. 5 L2)] ──────────────")
+    println(f"      │ OALLOC_SECURITY = lambda | LAMBDA = $lam%.0f | n_r = $nr | w = $numWeavers | r = $numReducers")
+    println(f"      │ Step 1  n_r / w                         = $nr / $numWeavers = $m%.4f   (a weaver's expected real pairs per reducer)")
+    println(f"      │ Step 2  sqrt(4 * lambda * n_r / w)      = sqrt(4 * $lam%.0f * $m%.4f) = $root%.4f")
+    println(f"      │ Step 3  2 * lambda                      = ${2.0 * lam}%.0f")
+    println(f"      │ Step 4  s(lambda) = Step 2 + Step 3     = $s%.4f   (head-room for the random distribution of Phase 1)")
+    println(f"      │ Step 5  C(lambda) = n_r / w + s(lambda) = ${m + s}%.4f  ->  ceil = $quota pairs from this weaver to EVERY reducer")
+    println("      │ Thm. 5.4: with probability >= 1 - 2^-lambda no weaver holds more than C(lambda) real pairs of any reducer")
+    println(f"      │           (assumes alpha >= 2: alpha = $alpha, ${if (alpha >= 2.0) "holds" else "does NOT hold here"}; " +
+            f"lambda >= ln(w * r) = $lnWR%.2f, ${if (lam >= lnWR) "holds" else "does NOT hold here"}).")
+    println("      │ Used in OALLOC: abort if RealCnt[z] > C(lambda) (L12-13); D_Arr[z] = C(lambda) - RealCnt[z] dummies (L16);")
+    println("      │                 every reducer then receives exactly C(lambda) pairs from every weaver, whatever the keys.")
+    println("      └────────────────────────────────────────────────────────────────")
+  }
 
   // ======================================================================================================
   def runOALLOC(
@@ -27,6 +107,8 @@ object OALLOC {
     println("\n┌── [VISUALIZATION: Input Data] ───────────────────────────────────────")
     println(s"│ Method: OALLOC (Optimized LastKey) | n_w: $nw | Reducers (r): $numReducers | Alpha: $alpha")
     println(s"│ n_r = ($alpha * $n_global / $numReducers) = $nr_global")
+    println(s"│ OALLOC_SECURITY: $security" + (if (lambdaOn) s" (LAMBDA = $lambdaLabel): every reducer gets C(lambda) pairs, see Phase 2"
+                                           else " (coin-flip padding)"))
     println("└──────────────────────────────────────────────────────────────────────")
     
     // ===========================================================================================
@@ -42,22 +124,42 @@ object OALLOC {
     println(Console.BLUE + "\n[OALLOC Phase 2] Padding Dummies to L_w (Pre-calculated exact memory)..." + Console.RESET)
     
     val gen_dummies = new Array[Int](numReducers)
-    val w_prob = 1.0 / numWeavers.toDouble
+    if (lambdaOn) {
+        // OALLOC_SECURITY=lambda (Alg. 5 L2, L16): D_Arr[j] = C(lambda) - RealCnt[j] dummies, so the weaver sends exactly
+        // C(lambda) pairs to every reducer, real or dummy; RealCnt[j] > C(lambda) aborts (Alg. 5 L12-13).
+        val quota = pairQuotaLambda(nr_global_final, numWeavers, lambda)
+        visualizeSecurityParameter(nr_global_final, numWeavers, numReducers, alpha, quota)
+        for (j <- 0 until numReducers) gen_dummies(j) = quota - real_counts(j)
 
-    // <<< VISUALIZATION: Restored Dummy Padding Visualization >>>
-    println("      ┌── [VISUALIZATION: Dummy Padding via Branchless Coin (1/w)] ────")
-    for (j <- 0 until numReducers) {
-        val d_val = d_Arr(j)
-        var dummiesAddedLocally = 0
-        // Loop exactly d_val times (public config). Strictly branchless.
-        for (_ <- 0 until d_val) {
-            val coinResult = if (scala.util.Random.nextDouble() < w_prob) 1 else 0
-            dummiesAddedLocally += coinResult
+        // <<< VISUALIZATION: how C(lambda) sets the dummies of every reducer (Alg. 5 L12-13, L15-18) >>>
+        println("      ┌── [VISUALIZATION: Dummy Padding with C(lambda) (Alg. 5 L12-13, L15-18)] ──")
+        for (j <- 0 until numReducers) {
+            val check = if (gen_dummies(j) >= 0) s"<= C(lambda) = $quota, no abort" else s"> C(lambda) = $quota -> ABORT"
+            println(s"      │ Reducer $j: RealCnt = ${real_counts(j)} $check | D_Arr = C(lambda) - RealCnt = ${gen_dummies(j)} " +
+                    s"dummies with key LastKey[$j] = ${last_key(j)}")
         }
-        gen_dummies(j) = dummiesAddedLocally
-        println(s"      │ Reducer $j: Global Dummies Needed = $d_val | Added Locally (Coin Flip) = ${gen_dummies(j)}")
+        println(s"      │ N_total = r * C(lambda) = $numReducers * $quota = ${numReducers * quota} = n_w ($nw) + dummies (${numReducers * quota - nw})")
+        println("      └────────────────────────────────────────────────────────────────")
+        requireQuotaFits(gen_dummies, quota)
+    } else {
+        // OALLOC_SECURITY=off: the previous padding, unchanged.
+        val w_prob = 1.0 / numWeavers.toDouble
+
+        // <<< VISUALIZATION: Restored Dummy Padding Visualization >>>
+        println("      ┌── [VISUALIZATION: Dummy Padding via Branchless Coin (1/w)] ────")
+        for (j <- 0 until numReducers) {
+            val d_val = d_Arr(j)
+            var dummiesAddedLocally = 0
+            // Loop exactly d_val times (public config). Strictly branchless.
+            for (_ <- 0 until d_val) {
+                val coinResult = if (scala.util.Random.nextDouble() < w_prob) 1 else 0
+                dummiesAddedLocally += coinResult
+            }
+            gen_dummies(j) = dummiesAddedLocally
+            println(s"      │ Reducer $j: Global Dummies Needed = $d_val | Added Locally (Coin Flip) = ${gen_dummies(j)}")
+        }
+        println("      └────────────────────────────────────────────────────────────────")
     }
-    println("      └────────────────────────────────────────────────────────────────")
 
     // Allocate exact memory (SoA)
     val N_total = nw + gen_dummies.sum
@@ -177,6 +279,29 @@ object OALLOC {
     (real_counts, finalPartitions)
   }
   // ======================================================================================================
+
+  // [Check 5] OALLOC_SECURITY=lambda: every partition holds exactly C(lambda) pairs. With "off" the coin flips make
+  // the partition sizes random, so there is no fixed size to check.
+  def checkQuotas(
+      finalPartitions: Array[(Array[Int], Array[Boolean], Array[Array[String]])],
+      globalHistogram: Array[Int],
+      numReducers: Int,
+      numWeavers: Int,
+      alpha: Double
+  ): Unit = {
+    if (!lambdaOn) {
+      println(s"  [i] Check 5 not applicable: OALLOC_SECURITY=off pads with coin flips (partition sizes " +
+              s"${finalPartitions.map(_._1.length).mkString("[", ", ", "]")}).")
+      return
+    }
+    val nr = math.ceil(alpha * globalHistogram.sum / numReducers).toInt
+    val quota = pairQuotaLambda(nr, numWeavers, lambda)
+    val sizes = finalPartitions.map(_._1.length)
+    if (sizes.forall(_ == quota))
+      println(Console.GREEN + s"  [✓] Check 5 Passed: every partition holds exactly C(lambda) = $quota pairs." + Console.RESET)
+    else
+      println(Console.RED + s"  [X] Check 5 Failed: partition sizes ${sizes.mkString(",")}, C(lambda) = $quota." + Console.RESET)
+  }
 
   // --- Oblivious CMOV (Conditional Move) ---
   // If cond == 1, returns b, else returns a. Done without 'if' in logic.
@@ -354,7 +479,8 @@ object OALLOC {
     
     C_Arr.zipWithIndex.foreach { case (load, r) => 
         val fKeyStatus = if (last_key(r) >= k_len) s"SYNTHETIC(${last_key(r)})" else last_key(r).toString
-        println(s"      │ Reducer $r Expected Global Load: $load | Anchor last_key: $fKeyStatus | Dummies Needed: ${d_Arr(r)}") 
+        println(s"      │ Reducer $r Expected Global Load: $load | Anchor last_key: $fKeyStatus | RealCnt (this weaver): ${real_counts(r)}" +
+                (if (lambdaOn) "" else s" | Global Dummies Needed: ${d_Arr(r)}"))
     }
     println("      └────────────────────────────────────────────────────────────────")
 

@@ -44,20 +44,34 @@ export NUM_WORKERS="32"
 # ------------------ [Configure Weave] -------------------
 # Weave Specific Parameters (Matching Paper Definitions)
 export ALPHA="2"        # Capacity threshold (e.g., 2x)
-# Must be BETA="1" when running REDUCER_JOBS="perkeymedian"/"globalmedian"/"globalsort"
-export BETA="1"         # Histogram sampling rate (e.g., 1% = 0.01, 100% = 1 => exact global histogram)
-export DELTA="0"        # Noise compensation for estimation variance (e.g., 5% = 0.05)
+# --------------------------------------------------------
+
+# --------------- [Configure k is unknown] ---------------
+# SAMPLING and HIST_PADDING are ONLY for inputs whose number of keys k is NOT known, i.e. the runs
+# that set k = n (Rya: NUM_UNIQUE_KEYS="=n"), here Enron and Pokec. With a small k that is known
+# (NY Taxi: 265 keys) keep both "false": the histogram is already small and exact.
+# SAMPLING="true": the sampled histogram of the Weave paper (Sec. 3.4) with BETA below.
+# SAMPLING="false": the exact histogram (the version used so far); BETA is then not used
+#                   (BETA = 1). REDUCER_JOBS="histogram" always runs with BETA = 1.
+# HIST_PADDING="true": every weaver pads its local histogram to ceil(BETA * n/w) entries (n/w without
+#                   sampling) before sending it, and the global histogram sent back is padded to
+#                   w times that. "false": both travel unpadded (the version used so far).
+export SAMPLING="false"
+export HIST_PADDING="false"
+export BETA="0.01"      # Histogram sampling rate, used only when SAMPLING="true" (paper: 1% = 0.01)
 export GLOBAL_SEED="42" # Random Seed
 # --------------------------------------------------------
 
 # ------------ [Configure Reducer-side Job] --------------
 # The specific Reducer-side Job to run.
-# Options: "histogram", "globalsort", "perkeymedian", "globalmedian", "invertedindex", "pagerank".
+# Options: "histogram", "globalsort", "perkeymedian", "globalmedian", "invertedindex", "pagerank", "histogram-k=n".
 #          "perkeymedian" = one median per distinct key. "globalmedian" = the single pair at the
 #          midpoint of the globally sorted data. "median" is still accepted as the old spelling
 #          of "perkeymedian".
+#          "histogram-k=n" = an optimized version of histogram when k=n (Can not sample in this case)
+#          ("samplinghistogram", its earlier name, is still accepted)
 # Set REDUCER_JOB="" to skip the Reducer-Side Job, only do the Weave shuffle
-export REDUCER_JOBS=",histogram,globalsort,median,invertedindex,pagerank" # Can choose multiple REDUCER_JOB to run step by step.
+export REDUCER_JOBS=",histogram,globalsort,perkeymedian,invertedindex,pagerank" # Can choose multiple REDUCER_JOB to run step by step.
 
 # Word is automatically set to Key!
 # Specify which column do you want to consider as docID when processing invertedIndex Job.
@@ -156,7 +170,8 @@ echo ""
 echo "# ------------------- [Weave Configure] ---------------------"
 echo "Number of Workers (Reducers, Executors): $NUM_WORKERS"
 echo "Reducer Jobs: ${REDUCER_JOBS:-"Skip Reducer Jobs (Only the Weave shuffle)"}"
-echo "alpha: $ALPHA  beta: $BETA  delta: $DELTA  seed: $GLOBAL_SEED"
+echo "alpha: $ALPHA  seed: $GLOBAL_SEED"
+echo "sampling: $SAMPLING (beta: $BETA), hist padding: $HIST_PADDING"
 echo -e "====================================================================\n"
 
 run_weave "$INPUT_FILES" "$KEY_COLUMN_NAMES" "$REDUCER_JOBS" "$NUM_WORKERS"

@@ -6,7 +6,7 @@ mkdir -p $OUTPUT_DIR
 
 # Set the exact number of rows you want to generate (Excluding Header)
 # Supports standard numbers (e.g., 1000000) OR powers of 2 (e.g., "2^20")
-NUM_ROWS_INPUT="2^23"
+NUM_ROWS_INPUT="2^24"
 
 # Set the random digit domain
 # Supports standard numbers (e.g., 1000000) OR powers of 2 (e.g., "2^10")
@@ -16,7 +16,7 @@ NUM_UNIQUE_KEYS_INPUT="2^14" # 2^16=65,536, 2^18=262,144, 2^20=1,048,576
 NUM_COLUMNS=2
 
 # You can change the distribution to 'identical', 'identical+random' or 'random'
-DISTRIBUTION="identical+random"
+DISTRIBUTION="random"
 
 # --- Format NUM_ROWS_INPUT ---
 if [[ "$NUM_ROWS_INPUT" == 2^* ]]; then

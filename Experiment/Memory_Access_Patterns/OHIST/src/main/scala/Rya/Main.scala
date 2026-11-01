@@ -73,6 +73,9 @@ object Main {
     println(s"[Config] Batch Size (B)     : ${config.batchSize}")
     println(s"[Config] Num Batches        : ${config.numBatches}")
     println(s"[Config] Sort Algo          : ${config.sortAlgo.toUpperCase}")
+    // BITONIC_VERSION (OSORT_ALGO=bitonic only): the sorts of OLABEL and OALIGN, as in Rya_Jobs.
+    println(s"[Config] Bitonic Version    : " + (if (config.sortAlgo != "bitonic") "-"
+            else if (RecursiveBitonicSort.enabled) "RECURSIVE" else "PADDED"))
     println(s"[Config] OCompact Algo      : ${config.ocompactAlgo.toUpperCase}")
     println("----------------------------------------------------------")
     // =============================================================================================== 

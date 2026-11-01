@@ -38,7 +38,7 @@ export MAX_RETRIES="3"
 # --- Group 1 Configuration ---
 export INPUT_FILES1="Enron_Exploded_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES1="Word"
-export REDUCER_JOBS1=",histogram,globalsort,median,invertedindex"
+export REDUCER_JOBS1=",histogram,globalsort,globalmedian,invertedindex"
 export VALUE_COLUMN_INDEX1="1"	    # Only for REDUCER_JOB="perkeymedian", Enron: 1 -> Message-ID
 export VALUE_STRING1="true"         # Only for REDUCER_JOB="perkeymedian", and InputFile="Enron"+VALUE_COLUMN_INDEX="1"
 export NUM_WORKERS1="8,16,32"
@@ -46,7 +46,7 @@ export NUM_WORKERS1="8,16,32"
 # --- Group 2 Configuration ---
 export INPUT_FILES2="yellow_tripdata_20152026_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES2="pulocationid"
-export REDUCER_JOBS2=",histogram,globalsort,median,invertedindex"
+export REDUCER_JOBS2=",histogram,globalsort,perkeymedian,invertedindex"
 export VALUE_COLUMN_INDEX2="16"	    # Only for REDUCER_JOB="perkeymedian", NY Taxi: 16 -> total_amount
 export VALUE_STRING2="false"        # [Fallback to prevent NullPointer/Parse errors]
 export NUM_WORKERS2="8,16,32"

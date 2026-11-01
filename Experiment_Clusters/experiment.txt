@@ -44,7 +44,7 @@ sleep 20; curl -s http://10.52.2.195:8080/json/ | python3 -c "import json,sys; d
 grep -h "authentication" $SPARK_HOME/logs/*Master*.out | tail -1
         应看到 alive workers: 32  cores: 32，以及 authentication enabled
 
-        # 3) 数据：见四（真实数据）。合成数据只需在 master 上：
+        # 3) 数据：见四（真实数据）。模拟数据只需在 master 上：
 cp ~/Rya/Python_Generate_Data/data_benchmark/random_2^24Rows_2^14Keys_2Cols.csv /opt/rya/data/
 
 
@@ -73,15 +73,20 @@ cd $EC/Rya_Jobs_Clusters
         结果：result_plot/result.csv
         每次运行得到一个 log：logs/<mode>_w<workers>_<数据集>_<job>_<月日-时分>.log.txt，最后一行是 DRIVER EXIT CODE
 
-        sgx 的启动时间：
-        driver 128G enclave：约 7 分钟，每启动一次 driver 一次
-        32 个 executor enclave：约 2.5 分钟，每个 SparkContext 一次（每个 job、每次 repetition 各一次）
-        同一文件 shuffle-only 的 TOTAL WALL CLOCK：native 31 s，direct 47 s，sgx 138 s
+
 
         中途要停：
 pkill -f '[r]un_Rya_Jobs_Clusters'							# 先停脚本，避免它继续下一组
 pkill -9 -f '[S]parkSubmit'								# master 上的 driver
 on_workers "pkill -9 -f '[C]oarseGrainedExecutorBackend'"		# worker 上残留的 executor
+
+	确认遗留master没有占用 7077/8080：
+ps -eo pid,pgid,stat,lstart,args \
+  | grep '[o]rg.apache.spark.deploy.master.Master'
+	如有占用就根据pid删掉
+kill 356323
+sleep 2
+ps -p 356323
 
 	如果sgx中途停了：
 pgrep -af 'gramine/sgx/loader'							# 检查有没有僵尸进程

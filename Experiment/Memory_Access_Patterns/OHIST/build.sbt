@@ -32,6 +32,9 @@ outputStrategy := Some(StdoutOutput)
 
 javaOptions ++= Seq(
   "-DOSORT_ALGO=bitonic",      // Choose from "bitonic", "bucket", and "bucket_strict".
+  // BITONIC_VERSION (OSORT_ALGO=bitonic only): "recursive" (default) bitonic sort on arbitrary sizes,
+  // "padded" pads every sort to the next power of two.
+  "-DBITONIC_VERSION=recursive",
   "-DOCOMPACT_ALGO=orcompact", // Choose from "orcompact" and "tight", "orcompact" is tested to be faster.
   "-DBATCH_SIZE=numUniqueKeys",
     

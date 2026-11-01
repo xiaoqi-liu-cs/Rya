@@ -5,8 +5,159 @@ import java.io.{File, PrintWriter}
 /**
  * Implementation of Oblivious Balanced Allocation (OALLOC)
  * STRICTLY FOLLOWS RYA Algorithm
+ *
+ * runOALLOC (SAMPLING=false), against paper Alg. 5:
+ *   L1-14   [Phase 1] Next-Fit over the global histogram: last_key, and this weaver's RealCnt from its local histogram
+ *           (L11; computeNextFitCapacity / computeNextFit). RealCnt[z] > C(lambda) aborts (L12-13, requireQuotaFits).
+ *   L2      C(lambda) pairs per weaver-reducer pair (quotasFor).
+ *   L15-18  [Phase 2] D_Arr[z] = C(lambda) - RealCnt[z] dummies with key LastKey[z].
+ *   L19     [Phase 3] OSORT the reals and the dummies by key (a real sorts before a dummy of the same key).
+ *   L20-24  [Phase 4] Partition z = the pairs with LastKey[z-1] < key <= LastKey[z]: exactly C(lambda) pairs.
+ *   L25     Returns the partitions and RealCnt. The master sums the weavers' RealCnt (realCountsFromOALLOC) only when
+ *           the reducer job needs real_counts before it starts (Global Median); it never runs Next-Fit itself.
+ * SAMPLING=true runs OALLOCSampling (paper Sec. 5.4, Phase 3) with the same Phases 2-4.
+ *
+ * Options, read like BITONIC_VERSION on the driver and in every executor (RyaJobsClusters.ExecutorSideProps):
+ *   OALLOC_SECURITY = "lambda"  (default) the paper's padding (Thm. 5.4, Alg. 5 L2): Next-Fit fills up to n_r (L8) and
+ *                               every weaver sends C(lambda) = ceil(n_r/w + s(lambda)) pairs to every reducer,
+ *                               s(lambda) = sqrt(4 lambda n_r / w) + 2 lambda. SAMPLING=true (Thm. 5.6, Sec. 5.4
+ *                               Phase 3 (2)): the next-fit capacity becomes n_r + eps, so that each reducer receives
+ *                               at most n_r~ = n_r + 2 eps real pairs (sampledNextFitCapacity), and
+ *                               C~(lambda) = ceil(n_r~/w + s~(lambda)), s~ with n_r~ (samplingEpsilon). An overflow
+ *                               aborts (Alg. 5 L12-13).
+ *   OALLOC_SECURITY = "off"     the per-pair quotas split n_r exactly (pairQuota) and Next-Fit keeps the reserve
+ *                               nextFitCapacity / SampledHistogram.sampledCapacity inside n_r.
+ *   LAMBDA                      the statistical security parameter (default 20, failure probability 2^-LAMBDA).
+ *
+ * Step 1 (RyaProtocol, RyaProtocolSampling) sends every pair to the weaver an independent w-sided die picks (paper
+ * Sec. 5, Phase 1), so n_w is Binomial(n, 1/w); newDiceSeed and dice below seed the dice.
  */
 object OALLOC {
+
+  // ======================================================================================================
+  // [Options] OALLOC_SECURITY and LAMBDA
+  // ======================================================================================================
+  final val SECURITY_LAMBDA = "lambda"
+  final val SECURITY_OFF = "off"
+  final val SECURITIES = Seq(SECURITY_LAMBDA, SECURITY_OFF)
+
+  private def prop(key: String, default: String): String = {
+    val v = sys.props.getOrElse(key, default)
+    if (v == null || v.trim.isEmpty) default else v.trim.toLowerCase
+  }
+
+  // -DOALLOC_SECURITY=lambda|off and -DLAMBDA, read like BITONIC_VERSION; empty means the default.
+  def security: String = prop("OALLOC_SECURITY", SECURITY_LAMBDA)
+  def lambdaOn: Boolean = security == SECURITY_LAMBDA
+  def lambda: Double = prop("LAMBDA", "20").toDouble
+
+  /** Rejects a misspelled OALLOC_SECURITY or a non-positive LAMBDA before the run starts (RyaConfig). */
+  def requireValidOptions(): Unit = {
+    require(SECURITIES.contains(security), s"OALLOC_SECURITY must be ${SECURITIES.mkString(" or ")}, got '$security'")
+    require(lambda > 0, s"LAMBDA must be positive, got $lambda")
+  }
+
+  /** The LAMBDA column of result.csv: the value with OALLOC_SECURITY=lambda, empty with "off". */
+  def lambdaLabel: String = if (lambdaOn) f"$lambda%.0f" else ""
+
+  // ======================================================================================================
+  // [Step 1 routing] The die of mapper m is a PRG seeded from one driver-side SecureRandom seed per run, so a
+  // recomputed partition (Spark lineage) rolls the same dice while two runs differ.
+  // ======================================================================================================
+  def newDiceSeed(): Long = new java.security.SecureRandom().nextLong()
+  def dice(seed: Long, mapperIdx: Int): java.util.SplittableRandom =
+    new java.util.SplittableRandom(seed ^ (mapperIdx.toLong * 0x9E3779B97F4A7C15L))
+
+  // ======================================================================================================
+  // [Security parameter] OALLOC_SECURITY=lambda
+  // ======================================================================================================
+  /** s(lambda) = sqrt(4 lambda m) + 2 lambda for a per-pair mean m = n_r / w (Thm. 5.4). */
+  def sLambda(meanPerPair: Double, lam: Double): Double = math.sqrt(4.0 * lam * meanPerPair) + 2.0 * lam
+
+  /** C(lambda) = ceil(n_r / w + s(lambda)) (Alg. 5 L2). */
+  def pairQuotaLambda(nr: Long, numWeavers: Int, lam: Double): Int = {
+    val m = nr.toDouble / numWeavers
+    math.ceil(m + sLambda(m, lam)).toInt
+  }
+
+  /**
+   * eps of Thm. 5.6, eps in O(sqrt(n (lambda + log n) / beta)) (beta inside the square root). Every pair is sampled
+   * with probability beta (paper Sec. 5.4 Phase 2 (1)), so a key range whose true count is T is estimated as S = X / beta,
+   * X ~ Bin(T, beta). Chernoff: P[|S - T| >= eps] <= 2 exp(-beta eps^2 / (3T)); a union bound over the O(n^2) key ranges
+   * at failure probability 2^-lambda needs beta eps^2 / (3T) >= lambda ln 2 + ln 2 + 2 ln n. The ranges that matter
+   * have T below n_r + 2 eps (a key: at most n_r pairs; a reducer: estimated at most n_r + eps, see
+   * sampledNextFitCapacity), and for them the condition at T = n_r + eps suffices: the tail that overloads a reducer is
+   * the lower one, whose constant is 2 instead of 3, which covers T up to n_r + 2 eps as long as eps <= n_r. Solved by
+   * fixed-point iteration; n_r <= n keeps eps within the O(.) of Thm. 5.6.
+   */
+  def samplingEpsilon(nr: Long, n: Long, beta: Double, lam: Double): Double = {
+    val L = lam * math.log(2.0) + math.log(2.0) + 2.0 * math.log(n.toDouble)
+    var eps = 0.0
+    var it = 0
+    while (it < 20) { eps = math.sqrt(3.0 * (nr + eps) * L / beta); it += 1 }
+    eps
+  }
+
+  /** n_r~ = n_r + 2 eps (Thm. 5.6). */
+  def sampledNrTilde(nr: Long, n: Long, beta: Double, lam: Double): Long =
+    nr + math.ceil(2.0 * samplingEpsilon(nr, n, beta, lam)).toLong
+
+  /**
+   * Next-Fit capacity of a sampled run with OALLOC_SECURITY=lambda (paper Sec. 5.4 Phase 3 (2), Thm. 5.6):
+   *   i) the next-fit capacity becomes n_r + eps, so that each reducer receives at most n_r~ = n_r + 2 eps real pairs.
+   * Next-Fit packs the estimated histogram h-hat (the scaled sample counts). With probability at least 1 - 2^-lambda
+   * every key range's estimate S lies within eps of its true count T (samplingEpsilon), and then
+   *   - every key fits into one reducer: a key has at most alpha * n / r = n_r pairs (Thm. 5.3), so its estimate is
+   *     below n_r + eps, the capacity;
+   *   - every reducer receives at most n_r~ real pairs: Next-Fit fills it up to an estimated n_r + eps, so its true
+   *     load is below n_r + 2 eps = n_r~, the load C~(lambda) = n_r~/w + s~(lambda) is computed for (Thm. 5.4 with
+   *     n_r~ in place of n_r: each weaver holds Bin(T, 1/w) of it, T <= n_r~).
+   * So one eps of n_r~ is for the estimate of the largest key and the other for the estimation error of a full
+   * reducer. Next-Fit at capacity n_r~ itself would let a reducer's true load reach n_r~ + eps, which C~(lambda) does
+   * not cover (about 5% aborts per run at w = 8, beta = 0.01, lambda = 20); at capacity n_r it would reject a key whose
+   * estimate exceeds n_r although Thm. 5.6 admits it. The capacity costs no communication: every weaver sends
+   * C~(lambda) pairs to every reducer whatever the capacity. floor(eps) keeps the capacity at most n_r + eps.
+   */
+  def sampledNextFitCapacity(nr: Long, n: Long, beta: Double, lam: Double): Long =
+    nr + math.floor(samplingEpsilon(nr, n, beta, lam)).toLong
+
+  /** The per-pair quotas of weaver wIdx: C(lambda) for every reducer, or pairQuota (OALLOC_SECURITY=off). */
+  def quotasFor(nr: Int, pairQuotaLam: Int, numReducers: Int, numWeavers: Int, wIdx: Int): Array[Int] =
+    if (lambdaOn) Array.fill(numReducers)(pairQuotaLam)
+    else Array.tabulate(numReducers)(j => pairQuota(nr, numWeavers, wIdx, j))
+
+  // ======================================================================================================
+  // [real_counts for the master] SAMPLING=false: every weaver's OALLOC adds (wIdx, its RealCnt from Next-Fit) to an
+  // accumulator. The master needs the per-reducer totals before the reducers start only for Global Median (to locate
+  // the median); only then does it run OALLOC's map stage first (RyaMapStage: the reducer job reuses that shuffle
+  // output, OALLOC runs once). Every other job stays one lazy job. The totals are the weavers' counts, as in Alg. 5
+  // ("returns real_counts along with partitions"). (SAMPLING=true: the weavers count RealCnt in the plan stage of
+  // RyaProtocolSampling, whose result reaches the master before OALLOC runs.)
+  // ======================================================================================================
+  def needsRealCountsEarly(jobType: String): Boolean = jobType.trim.toLowerCase == "globalmedian"
+
+  def realCountsFromOALLOC(
+      sc: org.apache.spark.SparkContext,
+      toReducers: org.apache.spark.rdd.RDD[(Int, (Int, Array[Byte]))],
+      acc: org.apache.spark.util.CollectionAccumulator[(Int, Array[Int])],
+      numWeavers: Int,
+      numReducers: Int
+  ): Array[Int] = {
+    import scala.collection.JavaConverters._
+    val dep = toReducers.dependencies.head
+      .asInstanceOf[org.apache.spark.ShuffleDependency[Int, (Int, Array[Byte]), (Int, Array[Byte])]]
+    val start = System.nanoTime()
+    org.apache.spark.RyaMapStage.run(sc, dep)
+    // Keyed by weaver, so a recomputed task cannot count twice.
+    val byWeaver = acc.value.asScala.groupBy(_._1).map { case (w, xs) => (w, xs.head._2) }
+    if (byWeaver.size != numWeavers)
+      throw new IllegalStateException(s"OALLOC returned real_counts of ${byWeaver.size} weavers, expected $numWeavers")
+    val total = new Array[Int](numReducers)
+    for ((_, c) <- byWeaver; j <- 0 until numReducers) total(j) += c(j)
+    println(f"      [OALLOC] map stage run first for real_counts (${(System.nanoTime() - start) / 1e9}%.3f s): " +
+            total.mkString("[", ", ", "]"))
+    total
+  }
 
   // ======================================================================================================
   def runOALLOC(
@@ -25,22 +176,26 @@ object OALLOC {
       // Time spent pulling this weaver's records out of the shuffle reader, reported separately
       // from the algorithm's own CPU. null disables the measurement.
       dbgIn: org.apache.spark.util.LongAccumulator = null
-  ): Array[(Array[Int], Array[Array[Byte]])] = {
+  ): (Array[(Array[Int], Array[Array[Byte]])], Array[Int]) = {
 
     val nr_global = math.ceil(alpha * nGlobalTotal / numReducers).toInt
 
     // ===========================================================================================
-    // [OALLOC Phase 1] Next-Fit over the global histogram: last_key, and this weaver's real_counts.
-    val (last_key, real_counts) = computeNextFit(localHistogram, globalHistogram, numReducers, numWeavers, nr_global)
+    // [OALLOC Phase 1] (Alg. 5 L1-14) Next-Fit over the global histogram: last_key, and this weaver's real_counts
+    // (RealCnt, from its local histogram, L11). OALLOC_SECURITY=lambda fills every reducer up to n_r (L8);
+    // OALLOC_SECURITY=off keeps the per-pair reserve inside n_r (nextFitCapacity).
+    val (last_key, real_counts) =
+      if (lambdaOn) computeNextFitCapacity(localHistogram, globalHistogram, numReducers, nr_global)
+      else computeNextFit(localHistogram, globalHistogram, numReducers, numWeavers, nr_global)
 
     // ===========================================================================================
-    // [OALLOC Phase 2] Pad every weaver -> reducer pair to a PUBLIC quota.
-    // This weaver sends exactly pairQuota(w, j) pairs to reducer j, real or dummy, so the traffic matrix
-    // depends only on (N, alpha, r, w). Summed over the weavers a reducer still receives nr_global pairs,
-    // and summed over the reducers this weaver still holds exactly C_tot / w, so the total stays alpha * N.
-    // (The paper tosses a 1/w coin per dummy instead, which balances the pairs only in expectation and
-    // makes every total random.)
-    val quotas = Array.tabulate(numReducers)(j => pairQuota(nr_global, numWeavers, wIdx, j))
+    // [OALLOC Phase 2] (Alg. 5 L2, L15-18) Pad every weaver -> reducer pair to a PUBLIC quota.
+    // This weaver sends exactly quotas(j) pairs to reducer j, real or dummy, so the traffic matrix depends only on
+    // (N, alpha, r, w, lambda). OALLOC_SECURITY=lambda: quotas(j) = C(lambda) for every reducer (Thm. 5.4).
+    // OALLOC_SECURITY=off: quotas(j) = pairQuota(w, j); summed over the weavers a reducer still receives nr_global
+    // pairs, and summed over the reducers this weaver still holds exactly C_tot / w, so the total stays alpha * N.
+    // D_Arr[j] = quotas(j) - RealCnt[j] dummies with key last_key(j); RealCnt[j] > quotas(j) aborts (Alg. 5 L12-13).
+    val quotas = quotasFor(nr_global, pairQuotaLambda(nr_global, numWeavers, lambda), numReducers, numWeavers, wIdx)
     val gen_dummies = Array.tabulate(numReducers)(j => quotas(j) - real_counts(j))
     requireQuotaFits(gen_dummies, quotas, wIdx)
 
@@ -62,7 +217,6 @@ object OALLOC {
         L_w_records(i) = record
         i += 1
     }
-
 
     // `i` is exactly `my_n` after the Iterator loop
     var writeIdx = i
@@ -135,8 +289,8 @@ object OALLOC {
     // Free Memory
     L_w_meta = null; L_w_records = null
 
-    // return Part_1...Part_r...
-    finalPartitions
+    // return Part_1...Part_r and RealCnt (Alg. 5 L25)
+    (finalPartitions, real_counts)
   }
 
 
@@ -235,12 +389,22 @@ object OALLOC {
       f"      ============================================================")
   }
 
+  // OALLOC_SECURITY=lambda: Next-Fit packs up to n_r itself (Alg. 5 L8), so the guard checks capacity n_r.
+  def requireFitsCapacity(globalHistogram: Array[Int], numReducers: Int, capacity: Int): Unit = {
+    if (globalHistogram.isEmpty || globalHistogram.sum <= 0) return
+    val maxFreq = globalHistogram.max
+    if (maxFreq <= capacity && checkFit(globalHistogram, numReducers, capacity)) return
+    throw new IllegalArgumentException(
+      s"ALPHA is too small for this input: Next-Fit at capacity n_r = $capacity (OALLOC_SECURITY=lambda) " +
+      s"needs more than $numReducers reducers, or the largest key ($maxFreq pairs) exceeds n_r. Raise ALPHA.")
+  }
+
   // ======================================================================================================
   // [Per-Pair Padding] Everything here depends only on PUBLIC sizes (n_r, numWeavers, w, j).
   // ======================================================================================================
 
-  // How many pairs weaver w sends to reducer j: floor(n_r / w), plus 1 for the (n_r mod w) weavers in a
-  // cyclic window that starts at j * (n_r mod w). The windows of consecutive reducers tile the weavers in
+  // OALLOC_SECURITY=off: how many pairs weaver w sends to reducer j: floor(n_r / w), plus 1 for the (n_r mod w)
+  // weavers in a cyclic window that starts at j * (n_r mod w). The windows of consecutive reducers tile the weavers in
   // order, so each reducer's quotas sum to n_r, and each weaver's quotas sum to exactly its share of
   // C_tot = r * n_r (C_tot / w, plus 1 for the first C_tot mod w weavers).
   def pairQuota(nr: Int, numWeavers: Int, w: Int, j: Int): Int = {
@@ -248,9 +412,9 @@ object OALLOC {
     nr / numWeavers + (if (Math.floorMod(w - j * extra, numWeavers) < extra) 1 else 0)
   }
 
-  // Next-Fit fills a reducer with real pairs only up to this capacity, so that no weaver's share of a
-  // reducer's reals exceeds its quota. The mapper shuffle deals pairs out round-robin, so a weaver's share
-  // of a reducer's L reals deviates from L / w by about sqrt(L/w * (1 - 1/w)) <= sqrt(n_r/w * (1 - 1/w)).
+  // OALLOC_SECURITY=off: Next-Fit fills a reducer with real pairs only up to this capacity, so that no weaver's share
+  // of a reducer's reals exceeds its quota. Step 1 deals the pairs out with independent dice, so a weaver's share of
+  // a reducer's L reals deviates from L / w by about sqrt(L/w * (1 - 1/w)) <= sqrt(n_r/w * (1 - 1/w)).
   // PAIR_SLACK_SIGMAS of these deviations are reserved on every pair.
   val PAIR_SLACK_SIGMAS = 6.0
   def nextFitCapacity(nr: Int, numWeavers: Int): Int = {
@@ -258,17 +422,18 @@ object OALLOC {
     nr - numWeavers * math.ceil(PAIR_SLACK_SIGMAS * sigma).toInt
   }
 
-  // A weaver holding more reals for a reducer than its quota cannot pad that pair down to the quota.
-  // It takes a deviation beyond the reserve above, so this only guards against pathological input orders.
+  // A weaver holding more reals for a reducer than its quota cannot pad that pair down to the quota (Alg. 5 L12-13).
+  // It takes a deviation beyond s(lambda) (or the reserve above), so this only guards against pathological inputs.
   def requireQuotaFits(gen_dummies: Array[Int], quotas: Array[Int], wIdx: Int): Unit = {
     val j = gen_dummies.indexWhere(_ < 0)
     if (j >= 0) throw new IllegalStateException(
       s"weaver $wIdx holds ${quotas(j) - gen_dummies(j)} real pairs for reducer $j, more than its quota of " +
-      s"${quotas(j)}. Raise PAIR_SLACK_SIGMAS in OALLOC.scala (or ALPHA) and re-run.")
+      s"${quotas(j)}. " + (if (lambdaOn) "Raise LAMBDA (or ALPHA)" else "Raise PAIR_SLACK_SIGMAS in OALLOC.scala (or ALPHA)") +
+      " and re-run.")
   }
 
   // ======================================================================================================
-  // [Next Fit Strategy Calculation]
+  // [Next Fit Strategy Calculation] OALLOC_SECURITY=off, capacity nextFitCapacity(n_r, w)
   // Returns last_key (the largest key of every reducer) and real_counts (THIS weaver's reals per reducer).
   def computeNextFit(
       localHistogram: Array[Int],
@@ -285,8 +450,27 @@ object OALLOC {
     requireAlphaFits(globalHistogram, numReducers, numWeavers, nr_global)
 
     // Next-Fit packs real pairs up to the capacity left after the per-pair reserve.
-    val adjustedNrGlobal = nextFitCapacity(nr_global, numWeavers)
+    nextFitScan(localHistogram, globalHistogram, numReducers, nextFitCapacity(nr_global, numWeavers))
+  }
 
+  // [Next Fit Strategy Calculation] OALLOC_SECURITY=lambda, capacity n_r (Alg. 5 L8).
+  def computeNextFitCapacity(
+      localHistogram: Array[Int],
+      globalHistogram: Array[Int],
+      numReducers: Int,
+      capacity: Int
+  ): (Array[Int], Array[Int]) = {
+    requireFitsCapacity(globalHistogram, numReducers, capacity)
+    nextFitScan(localHistogram, globalHistogram, numReducers, capacity)
+  }
+
+  // [Alg. 5 L1-14] The branchless Next-Fit scan at a given capacity.
+  private def nextFitScan(
+      localHistogram: Array[Int],
+      globalHistogram: Array[Int],
+      numReducers: Int,
+      adjustedNrGlobal: Int
+  ): (Array[Int], Array[Int]) = {
     // ======================================================================================================
     // Start Next-Fit
     val k_len = globalHistogram.length

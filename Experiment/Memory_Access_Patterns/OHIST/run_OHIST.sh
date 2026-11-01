@@ -10,6 +10,10 @@ export KEY_COLUMN_NAME="column0"
 
 export OSORT_ALGO="bitonic"        # Choose from "bitonic", "bucket", "bucket_strict"
 export OCOMPACT_ALGO="orcompact"   # Choose from "orcompact", "tight"
+# BITONIC_VERSION (only with "bitonic"; the sorts of OLABEL and OALIGN, as in Rya_Jobs):
+#   "recursive"  (default) bitonic sort on arbitrary sizes, no padding to a power of two.
+#   "padded"     pad every sort to the next power of two.
+export BITONIC_VERSION="recursive"
 export BATCH_SIZE="numUniqueKeys"  # Batch size config (e.g., numUniqueKeys, numUniqueKeys/10)
 
 # Cache-blocking budget for ONE bitonic block, in KB (0 disables).
@@ -45,7 +49,7 @@ fi
 echo -e "\n===================================================================="
 echo "2. Starting RYA OHIST Standard Run (Native Java Environment)"
 echo "Input File: $INPUT_FILE"
-echo "Algorithm : $OSORT_ALGO (Sort) | $OCOMPACT_ALGO (OCompact)"
+echo "Algorithm : $OSORT_ALGO (Sort) | $OCOMPACT_ALGO (OCompact) | BITONIC_VERSION: $BITONIC_VERSION"
 echo "JVM Memory: Xmx: $XMX_MEM, Xms: $XMS_MEM"
 echo -e "====================================================================\n"
 
@@ -56,5 +60,6 @@ java -Xmx$XMX_MEM -Xms$XMS_MEM \
     -DOCOMPACT_ALGO="$OCOMPACT_ALGO" \
     -DBATCH_SIZE="$BATCH_SIZE" \
     -DBITONIC_BLOCK_KB="$BITONIC_BLOCK_KB" \
+    -DBITONIC_VERSION="$BITONIC_VERSION" \
     -DJIT_WARMUP="$JIT_WARMUP" \
     -jar "$JAR_PATH"

@@ -11,10 +11,10 @@ Four source directories under `src/main/scala`, four projects in `build.sbt`, fo
 
 | Directory (package) | What | Jar | Scripts |
 |---|---|---|---|
-| `SortAlignVsSODASpark` (`SortAlignVsSODASpark`) | the Spark harness; the reference code | `target/scala-2.12/SortAlignVsSODASpark.jar` (`sbt clean assembly`) | `run_/TEST_SortAlign_vs_SODA_Spark.sh` |
-| `SortAlignVsSODAComputeOnly` (`SortAlignVsSODAComputeOnly`) | computation only, no Spark | `build/ComputeOnly/target/scala-2.12/SortAlignVsSODAComputeOnly.jar` | `run_/TEST_SortAlign_vs_SODA_ComputeOnly.sh` |
+| `SortAlignVsSODASpark` (`SortAlignVsSODASpark`) | the Spark harness; the reference code | `target/scala-2.12/SortAlignVsSODASpark.jar` (`sbt clean assembly`) | `run_SortAlign_vs_SODA_Spark.sh` |
+| `SortAlignVsSODAComputeOnly` (`SortAlignVsSODAComputeOnly`) | computation only, no Spark | `build/ComputeOnly/target/scala-2.12/SortAlignVsSODAComputeOnly.jar` | `run_SortAlign_vs_SODA_ComputeOnly.sh` |
 | `SODAVisualization` (`SODAVisualization`) | SODA-Paper (N nodes) and Sort+Align vs SODA (one node), step by step, no Spark | `build/SODAVisualization/target/scala-2.12/SODAVisualization.jar` | `run_SODA_Visualization.sh` |
-| `SortAlignVsSODASparkClusters` (`SortAlignVsSODASparkClusters`) | the Spark harness on a single-node Spark standalone cluster: one executor JVM (enclave) per node | `build/SparkClusters/target/scala-2.12/SortAlignVsSODASparkClusters.jar` (Spark `provided`) | `run_/TEST_SortAlign_vs_SODA_Spark_Clusters.sh` |
+| `SortAlignVsSODASparkClusters` (`SortAlignVsSODASparkClusters`) | the Spark harness on a single-node Spark standalone cluster: one executor JVM (enclave) per node | `build/SparkClusters/target/scala-2.12/SortAlignVsSODASparkClusters.jar` (Spark `provided`) | `run_SortAlign_vs_SODA_Spark_Clusters.sh` |
 
 The files of the other jars are **verbatim copies** of the harness's files, in the same relative paths; only the package line differs. In the two jars without Spark, `Methods.scala` and `SODAProtocol/SODAVersion.scala` hold only the objects `Methods` / `SODAVersion`, because the rest of those harness files needs Spark. The visualization copies also have print lines that end in `// [VIS]`. The Spark_Clusters jar copies every harness file and adds `ClusterSetup.scala` and five lines that end in `// [CLUSTER]` (see "Spark Clusters").
 
@@ -44,7 +44,7 @@ The Makefile takes the jar the enclave runs as `JAR` (default: the harness's jar
 
 
 ## Correctness checks (`CHECK_CORRECTNESS`)
-`CHECK_CORRECTNESS="true"` checks every run on the client side, after the timer has stopped, against the input keys. It prints `[CheckCorrectness] PASSED` or `FAILED` for every run. A failed run stops: it writes no CSV row, and the batch scripts log it as a crash. The `TEST_*` scripts have it on, the `run_*` (server) scripts off.
+`CHECK_CORRECTNESS="true"` checks every run on the client side, after the timer has stopped, against the input keys. It prints `[CheckCorrectness] PASSED` or `FAILED` for every run. A failed run stops: it writes no CSV row, and the batch scripts log it as a crash. The `run_*` scripts have it off; set it to `"true"` for a local test run (step 5 of "How to Run").
 
 | | Sort+Align | SODA-Paper, SODA-Code |
 |---|---|---|
@@ -77,7 +77,7 @@ For every run, the console shows the following blocks, and `result_plot/result_s
 Attribution: a stage's shuffle-in and glue go to its first row, its build-out to its last row, so the rows of a stage add up to the stage.
 
 ## Spark Clusters (single-node cluster)
-`run_SortAlign_vs_SODA_Spark_Clusters.sh` (server) and `TEST_SortAlign_vs_SODA_Spark_Clusters.sh` (local) run the same harness and the same runs as the Spark scripts, but on a Spark standalone cluster on one machine, as `Experiment/Timing_Side_Channels` does for Rya and Weave.
+`run_SortAlign_vs_SODA_Spark_Clusters.sh` runs the same harness and the same runs as `run_SortAlign_vs_SODA_Spark.sh`, but on a Spark standalone cluster on one machine, as `Experiment/Timing_Side_Channels` does for Rya and Weave.
 * **Every node is its own process.** `Clusters_Setup/single_node_cluster.sh` starts a Master and max(`NUM_WORKERS`) one-core Workers. A run with W nodes asks for W one-core executors (`spark.cores.max = W`), each a separate JVM. With `EXEC_MODE="sgx"` each executor is a separate enclave: `Clusters_Setup/executor-java` starts it under Gramine with its Worker's signed manifest (`build_executor_manifest.sh`, `executor.manifest.template`).
 * **What changes against local mode.** In local mode the W nodes are W task threads of one JVM, and no shuffle block or task result leaves that process. Here SODA's exchange, Sort+Align's tree aggregation and the gather to the driver go through Spark's authenticated, AES-encrypted network (loopback TCP) between processes, as between the machines of a cluster.
 * **The driver** is started by SparkSubmit (client mode). It, the Master and the Workers are native. The driver's part of the global step (the last fold of treeAggregate, SODA's OMerge of the R_j) therefore runs outside an enclave; [2] reports it separately (`driver`).
@@ -89,7 +89,7 @@ Attribution: a stage's shuffle-in and glue go to its first row, its build-out to
 * **Setup.** `Clusters_Setup/` is copied from `Timing_Side_Channels/Clusters_Setup` (each file lists its changes): any number of Workers, its own runtime directory and ports (Master 17177, UI 18180; Workers 17190+i, UI 18180+i), so a Timing cluster on the same machine is not touched. `SPARK_HOME` (default `/opt/spark`) must be Spark 3.2.2; the cluster also needs `curl`, `openssl` and `python3`.
 
 ## Computation only (no Spark)
-`run_SortAlign_vs_SODA_ComputeOnly.sh` (server, SGX) and `TEST_SortAlign_vs_SODA_ComputeOnly.sh` (local) build and run `SortAlignVsSODAComputeOnly.jar` (`src/main/scala/SortAlignVsSODAComputeOnly`). Its structure follows `Experiment/Microbenchmark_OHIST`:
+`run_SortAlign_vs_SODA_ComputeOnly.sh` (server, SGX) builds and runs `SortAlignVsSODAComputeOnly.jar` (`src/main/scala/SortAlignVsSODAComputeOnly`). Its structure follows `Experiment/Microbenchmark_OHIST`:
 * One JVM, one thread, no Spark.
 * All the keys of the input file are the key list of **one node**. Every method gets its own fresh copy of the same keys, made before the timer. The timer covers the method only (no file I/O).
 * The methods run the harness's code (step 0.5 of the script checks the copies):
@@ -208,7 +208,7 @@ The paper and the authors' released code (flare, branch `oblivious_soda`) differ
    * `RUN_SPARK_CLUSTERS_AFTER="true"` in the ComputeOnly script starts `run_SortAlign_vs_SODA_Spark_Clusters.sh` when it is done. `run_SortAlign_vs_SODA_Spark.sh` (local mode) is started by hand.
    * `run_SortAlign_vs_SODA_Spark_Clusters.sh` runs the Spark batch (same series, `NUM_WORKERS`, `HIST_ENDS`, OSort) on the single-node cluster and writes `result_plot/result_spark_clusters.csv` ("Spark Clusters").
    * Each script `cd`s to its own directory, rebuilds its own jar and signs the enclave for that jar.
-5. **Local runs**: the `TEST_*` scripts are the local (WSL, native) versions, at n = 2^20 … 2^24, with the same method settings (`HIST_ENDS` for Spark, the OSort of each method). One JVM (per HIST_END for Spark) runs every file of `INPUT_FILES` and every method. They have no retry and no `SKIP_DONE`, and stop at the first crash.
+5. **Local runs**: the `run_*` scripts also run locally (WSL) with `EXEC_MODE="native"` and the same method settings (`HIST_ENDS` for Spark, the OSort of each method). Set `INPUT_DIRECTORY`, put small inputs (e.g. n = 2^20 … 2^24) into `SERIES1_FILES` … `SERIES3_FILES` (an empty series is skipped), and set `REPETITIONS="1"`, `CHECK_CORRECTNESS="true"` and `SKIP_DONE="false"`. Lower the memory to fit the machine (`XMX_MEM` / `XMS_MEM`; `DRIVER_MEM` / `EXECUTOR_MEM` for Spark_Clusters), and set `RUN_SPARK_CLUSTERS_AFTER="false"` in the ComputeOnly script.
 
 ```bash
 sudo chmod 666 /dev/sgx_enclave

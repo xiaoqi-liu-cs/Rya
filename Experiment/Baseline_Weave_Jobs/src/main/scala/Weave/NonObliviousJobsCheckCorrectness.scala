@@ -20,6 +20,7 @@ object NonObliviousJobsCheckCorrectness {
           println("\n      [Check Correctness] Validating Histogram Result (taken from the HIST phase, BETA = 1)...")
           checkHistogramCounts(finalCollectedData.filter(_._1 != Int.MaxValue), inKeys)
         } else checkHistogramRDD(jobResultRDD, inKeys)
+      case WeaveConfig.HISTOGRAM_K_N => checkHistogramRDD(jobResultRDD, inKeys)
       case "globalsort" => checkGlobalSort(jobResultRDD, inKeys)
       case "median" | "perkeymedian" => checkPerKeyMedian(jobResultRDD, inKeys, inRecords)
       case "globalmedian" => checkGlobalMedian(finalCollectedData, inKeys)

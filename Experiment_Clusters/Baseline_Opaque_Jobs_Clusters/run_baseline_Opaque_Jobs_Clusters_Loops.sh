@@ -38,7 +38,7 @@ export MAX_RETRIES="3"
 # --- Group 1 Configuration ---
 export INPUT_FILES1="Enron_Exploded_Rya_Input_2^27.csv"
 export KEY_COLUMN_NAMES1="Word"
-export REDUCER_JOBS1=",histogram,globalsort"
+export REDUCER_JOBS1=",histogram,globalsort,globalmedian"
 export OPAQUE_LOCAL_SORT1="IntraSort"        # Oblivious only if you have OM hardware mentioned in Opaque's paper.
 export NUM_WORKERS1="8,16,32"
 
