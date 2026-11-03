@@ -1,4 +1,4 @@
-# Rya: Doubly Oblivious MapReduce
+# Rya: Doubly Oblivious Distributed Data Analytics
 
 Rya replaces the shuffle of Apache Spark with a doubly oblivious shuffle for MapReduce jobs that run in TEEs (Intel SGX, through the Gramine LibOS). The mappers send every key-value pair to a uniformly random weaver. The weavers build the global key histogram with **OHIST** (oblivious histogram creation) and assign the keys to the reducers with **OALLOC** (oblivious balanced allocation): every weaver sends the same number of pairs, real or dummy, to every reducer. Neither the network traffic nor the memory accesses and the execution time inside the enclaves depend on the key distribution.
 
