@@ -1,1 +1,0 @@
-[0m[[0m[0mdebug[0m] [0m[0mjavaOptions: List(-DBITONIC_BLOCK_KB=256, -Xmx8G, -DOSORT_ALGO=bitonic, -DSHUFFLE_ALGO=orshuffle, -DOCOMPACT_ALGO=orcompact, -DPAGE_SIZES=8192, -DALPHA=1.5, -DOALLOC_SECURITY=off, -DLAMBDA=20, -DNUM_REDUCERS=3, -DNUM_WEAVERS=3, -DINPUT_FILE=Weaver_0.csv, -DKEY_COLUMN_NAME=column0, -DHIST_FILE=Weaver_0_hist.csv, -DCHECK_CORRECTNESS=true)[0m
