@@ -1,0 +1,1 @@
+[0m[[0m[0mdebug[0m] [0m[0mjavaOptions: List(-DBITONIC_BLOCK_KB=256, -DOSORT_ALGO=bitonic, -DOCOMPACT_ALGO=orcompact, -DBATCH_SIZE=numUniqueKeys, -DINPUT_FILE=Weaver_0.csv, -DKEY_COLUMN_NAME=column0)[0m
