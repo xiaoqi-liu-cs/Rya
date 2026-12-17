@@ -29,13 +29,13 @@ The EnigMap paper defines bulk initialization and map operations such as search 
 ## ⚙️ Configuration
 You can easily execute the protocol in different environments using our provided bash scripts. 
 1. **Execution Modes (`EXEC_MODE`)**
-   Open `run_Benchmark_OHIST.sh` and set the `EXEC_MODE` variable (`"native"`, `"direct"`, or `"sgx"`) to seamlessly switch between environments.
+   Open `run_benchmark_OHIST.sh` and set the `EXEC_MODE` variable (`"native"`, `"direct"`, or `"sgx"`) to seamlessly switch between environments.
 2. **Critical Memory Configuration**
    Running a JVM inside SGX requires careful memory tuning to avoid aggressive paging:
    * **JVM Heap (`XMX_MEM`, `XMS_MEM`)**: Configured in the shell script. This is the memory given to the Scala algorithm.
    * **SGX Enclave Size (`sgx.enclave_size`)**: Configured in `java.manifest.template`. This is the physical boundary of the SGX enclave (EPC + Swap).
    * **⚠️ RULE:** `sgx.enclave_size` MUST be larger than `XMX_MEM` (usually by at least 2GB-4GB) to prevent immediate OOM kills by the OS.
-3. Other configurations such as **Algorithms(OSORT, OCompact), OHIST-k** can be easily edited in `run_Benchmark_OHIST.sh`.
+3. Other configurations such as **Algorithms(OSORT, OCompact), OHIST-k** can be easily edited in `run_benchmark_OHIST.sh`.
 
 For the EnigMap histogram arm, set `ENIGMAP_HIST_FILES` to one or more CSV basenames also listed in `OHIST_FILES`. `ENIGMAP_HIST_PAGE_SIZE` defaults to 8192. `ENIGMAP_HIST_CHECK_CORRECTNESS` controls EnigMap's plaintext check independently of `CHECK_CORRECTNESS`; when unset by a caller, it inherits `CHECK_CORRECTNESS`. `BENCHMARK_RECORD_LIMIT=0` uses the whole CSV; setting it to a positive value benchmarks the same leading-record prefix for Baseline, OHIST, and EnigMap while retaining the complete CSV key universe.
 
@@ -74,4 +74,4 @@ This runs all records of that file once, in native Java mode, with correctness e
 The script automatically generates execution logs and flat CSV data files inside the `result_plot/` directory. All recorded times represent core algorithm execution time (excluding Disk I/O).
 * **Detailed Log**: `result_plot/benchmark_OHIST_log.txt` records human-readable, fine-grained timing breakdowns.
 * **CSV Tabular Data**: `result_plot/benchmark_Baseline.csv`, `result_plot/benchmark_OHIST.csv`, and the versioned EnigMap files `result_plot/benchmark_EnigMap_HIST_padded.csv` / `result_plot/benchmark_EnigMap_HIST_recursive.csv` contain flat-format benchmark data ready for automated plotting.
-*  You can use the provided `Experiment_Result/Microbenchmark/paper_plot_OHIST.py` script to instantly parse the CSVs and generate comparison plots (copy the CSVs into `Experiment_Result/Microbenchmark/` first). `Experiment_Result/Microbenchmark/paper_plot_Microbenchmark_Combined.py` renders the OHIST and OALLOC results as the combined paper figure.
+*  `Experiment_Result/Microbenchmark/paper_plot_Microbenchmark_Combined_SCD_AfterOLF.py` draws the OHIST and OALLOC results as the paper's Fig. 4 (copy the CSVs into `Experiment_Result/Microbenchmark/` first).

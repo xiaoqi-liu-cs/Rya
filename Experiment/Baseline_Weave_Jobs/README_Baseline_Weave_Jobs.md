@@ -16,7 +16,7 @@ If you are able to successfully run the original authors' code, please refer to 
   Reducers receive the record batches from Weavers, decrypt them, and discard the fake records (DUMMY). Then each reducer will execute the Reducer Jobs and saving the results locally. Our implemented options: `histogram`, `globalsort`, `median`, `invertedindex`, and `pagerank`. These jobs are optimized for hardware-constrained TEEs and tested to work correctly. Readers are encouraged to write their own Reducer Jobs code for further use.
 
 ## Weave Core Security Parameters
-In `run_benchmark_Weave.sh` and `WeaveConfig.scala`, there are three critical Weave parameters used to balance security and performance:
+In `run_baseline_Weave_Jobs.sh` and `WeaveConfig.scala`, there are three critical Weave parameters used to balance security and performance:
 * **`ALPHA` ($\alpha$) - Load Capacity Multiplier:**
   Determines the fixed target record count (quota capacity `kv_tot`) assigned to each Reducer.
 * **`BETA` ($\beta$) - Histogram Sampling Rate:**

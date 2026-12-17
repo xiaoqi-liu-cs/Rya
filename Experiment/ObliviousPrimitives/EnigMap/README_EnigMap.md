@@ -50,16 +50,16 @@ export
 
 ## ⚙️ Automated Experiment Matrix
 We use `sbt-assembly` to compile a Fat Jar and execute it using a dynamically driven bash script.
-The script `run_benchmark_EnigMap.sh` automatically iterates through the selected `SORT_ALGOS`, testing modes side-by-side on exactly the same randomly generated dataset to ensure absolute fairness.
+The script `run_EnigMap.sh` automatically iterates through the selected `SORT_ALGOS`, testing modes side-by-side on exactly the same randomly generated dataset to ensure absolute fairness.
 
 ## 🛡️ Gramine-SGX Deployment
 This module is fully equipped to run securely inside an Intel SGX Enclave using Gramine Library OS.
 1. **Execution Modes** (`EXEC_MODE`)
-Open `run_benchmark_EnigMap.sh` and set `EXEC_MODE` to `"native"`, `"direct"`, or `"sgx"`.
+Open `run_EnigMap.sh` and set `EXEC_MODE` to `"native"`, `"direct"`, or `"sgx"`.
 2. **Dedicated Gramine Config**
-The EnigMap benchmark uses its own isolated `java_enigmap.manifest.template` and `Makefile_enigmap` to ensure minimum privilege and avoid mounting unnecessary host directories.
+The EnigMap benchmark uses its own isolated `java.manifest.template` and `Makefile` to ensure minimum privilege and avoid mounting unnecessary host directories.
 
-## 🚀 Configuration (Editable in `run_benchmark_EnigMap.sh`)
+## 🚀 Configuration (Editable in `run_EnigMap.sh`)
 * `EXEC_MODE`: Can be "native", "direct", or "sgx".
 * `SORT_ALGOS`: Defines the pipeline primitives to test (e.g., `"bitonic,bucket,bucket_strict"`). The script will run the full benchmark for each algorithm sequentially.
 * `MIN_POWER` & `MAX_POWER`: The scale of the dataset. $N = 2^{k}$. (e.g., `10` to `20` tests datasets from 1,024 up to 1,048,576 records).
@@ -69,11 +69,11 @@ The EnigMap benchmark uses its own isolated `java_enigmap.manifest.template` and
 * `XMX_MEM` & `XMS_MEM`: JVM Heap Size. Must be smaller than `sgx.enclave_size`.
 
 ## 🚀 How to Run the Pipeline
-1. **Configure Parameters**: Adjust powers, memory, and algorithms in `run_benchmark_EnigMap.sh`.
+1. **Configure Parameters**: Adjust powers, memory, and algorithms in `run_EnigMap.sh`.
 2. **Execute**:
 ```bash
 sudo chmod 666 /dev/sgx_enclave
-./run_benchmark_EnigMap.sh
+./run_EnigMap.sh
 ```
 
 📝 Result Logging

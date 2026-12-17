@@ -18,7 +18,7 @@ export RE_BUILD="true"
 # Gramine SGX only supports exact address, no "../../"
 # Notice: Generate Data first before running.
 # Enter the path to the input data:
-export INPUT_DIRECTORY="/mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Python_Generate_Data/data_benchmark/"
+export INPUT_DIRECTORY="/path/to/your/input/directory/"
 # Can contain one file or multiple comma-separated files
 export INPUT_FILES="random_2^24Rows_2^14Keys_2Cols.csv"
 export KEY_COLUMN_NAMES="column0"

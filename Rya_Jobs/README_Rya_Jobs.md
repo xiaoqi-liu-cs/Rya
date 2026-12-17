@@ -42,7 +42,7 @@ You can easily execute the protocol in different environments using our provided
    * **JVM Heap (`XMX_MEM`, `XMS_MEM`)**: Configured in the bash script. This is the memory given to the Scala algorithm.
    * **SGX Enclave Size (`sgx.enclave_size`)**: Configured in `java.manifest.template`. This is the physical boundary of the SGX enclave (EPC + Swap).
    * **⚠️ CRITICAL RULE:** `sgx.enclave_size` MUST be larger than `XMX_MEM` (usually by at least 2GB-4GB) to prevent immediate OOM kills by the OS.
-3. Other configurations with **Input, Algorithms(OSORT, OCompact), Spark Partitions (NUM_REDUCERS/NUM_WEAVERS), Rya Parameters (OHIST-k, OALLOC-alpha), JVM, ...** can be easily edited in `run_RyaProtocol.sh`.
+3. Other configurations with **Input, Algorithms(OSORT, OCompact), Spark Partitions (NUM_REDUCERS/NUM_WEAVERS), Rya Parameters (OHIST-k, OALLOC-alpha), JVM, ...** can be easily edited in `run_Rya_Jobs.sh`.
 
 ```bash
 sudo chmod 666 /dev/sgx_enclave

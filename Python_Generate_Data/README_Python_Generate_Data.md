@@ -30,7 +30,6 @@ Run the specific Bash wrapper depending on your testing goals:
 * To generate a SINGLE row-based file for Benchmarks: `./generate_data_benchmark.sh`
 * To generate an **ENTIRE SUITE of row-based files (Scaling Tests)**: `./generate_data_benchmark_all.sh`
  - (⚠️ EXTREME WARNING: This batch script loops through massive configurations up to 500 million rows. It will generate dozens of files and consume MASSIVE storage space. Ensure your environment has sufficient disk space before executing.)
-* To generate exactly matched files for Obliviousness tests: `./generate_data_obliviousness_check.sh`
 * To generate a SINGLE timing check file with precise percentages and correctness validation: `./generate_data_timing_check.sh`
 * To generate the selected 2^26-row, 2^20-key timing suite (`random`, 5%-45% in steps of 5%, and 49%): for a fixed Row/Key pair: `./generate_data_timing_check_all.sh`
 
