@@ -5,7 +5,7 @@
 # ==============================================================================
 
 #export INPUT_FILE="/mnt/hgfs/VM_Shared_Data/New-Rya/Python_Generate_Data/data_benchmark/random_2^24Rows_2^20Keys_2Cols.csv"
-export INPUT_FILE="/mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Python_Generate_Data/data_benchmark/random_2^26Rows_2^20Keys_2Cols.csv"
+export INPUT_FILE="/path/to/your/input/directory/random_2^26Rows_2^20Keys_2Cols.csv"
 export KEY_COLUMN_NAME="column0"
 
 export OSORT_ALGO="bitonic"        # Choose from "bitonic", "bucket", "bucket_strict"

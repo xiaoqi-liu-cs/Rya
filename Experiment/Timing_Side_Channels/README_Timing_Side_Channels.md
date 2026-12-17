@@ -64,8 +64,8 @@ Each project has a `TEST.sh` with the same **configuration section → numbered 
 Edit `INPUT_DIRECTORY`, `INPUT_FILES`, and `REPETITIONS` at the top of either TEST, or pass a file path and repetitions on the command line:
 
 ```bash
-./Rya_Jobs_Single_Node_Clusters_Timing/TEST.sh /mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Python_Generate_Data/data_benchmark/random_2^20Rows_2^14Keys_2Cols.csv 1
-./Baseline_Weave_Jobs_Single_Node_Clusters_Timing/TEST.sh /mnt/c/Users/lenovo/Desktop/VM_Shared_Data/New-Rya/Python_Generate_Data/data_benchmark/random_2^20Rows_2^14Keys_2Cols.csv 1
+./Rya_Jobs_Single_Node_Clusters_Timing/TEST.sh /path/to/your/input/directory/random_2^20Rows_2^14Keys_2Cols.csv 1
+./Baseline_Weave_Jobs_Single_Node_Clusters_Timing/TEST.sh /path/to/your/input/directory/random_2^20Rows_2^14Keys_2Cols.csv 1
 ```
 
 Both TEST scripts default to a 2 GiB heap per executor and a 2 GiB driver heap; adjust `TIMING_EXECUTOR_HEAP` and `TIMING_DRIVER_HEAP` if needed. Recommend to use larger simulated dataset as input to avoid the noise.

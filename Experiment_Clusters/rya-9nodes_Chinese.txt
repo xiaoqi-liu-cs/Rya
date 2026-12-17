@@ -1,0 +1,529 @@
+Chameleon租用Distributed Systems:
+
+先查找avaliable的nodes: https://discover.chameleoncloud.org/
+再在Cart中得到OpenStack CLI代码
+
+
+
+===============================================================================
+===============================================================================
+
+
+
+一、创建lease：
+	1. 先打开 https://jupyter.chameleoncloud.org/user/xliu276@uic.edu/lab -> 打开terminal
+
+	2. 将目前terminal地址转为TACC：
+export OS_AUTH_URL="https://chi.tacc.chameleoncloud.org:5000/v3"
+export OS_REGION_NAME="CHI@TACC"
+
+	3. 使用刚刚的CLI代码创建lease：
+openstack reservation lease create \
+  --start-date "2026-09-10 11:00" \
+  --end-date "2026-09-17 11:00" \
+  --reservation resource_type=physical:host,min=9,max=9,resource_properties='["==","$node_type","compute_icelake_r650"]' \
+  rya-9nodes
+
+	4.记录下reservation id
+| reservations | [                                                                                  |
+|              |     {                                                                              |
+|              |         "created_at": "2026-09-07 19:58:45",                                       |
+|              |         "updated_at": "2026-09-07 19:58:48",                                       |
+|              |         "id": "bd5d2875-4b94-4c98-a993-c55e792726b2",                              |
+|              |         "lease_id": "adba17c6-07ae-40ee-9c2d-b550be50f593",                        |
+|              |         "resource_id": "2c04466f-5ff3-4546-a581-8afb69203024",                     |
+
+	5.等 lease 变 ACTIVE
+until [ "$(openstack reservation lease show my-reservation -c status -f value)" = "ACTIVE" ]; do echo "waiting..."; sleep 15; done; echo "lease ACTIVE"
+
+	6. 验证lease并存下reservation id的变量
+openstack reservation lease show rya-9nodes -c status -f value;
+export RES_ID=bd5d2875-4b94-4c98-a993-c55e792726b2;
+echo "RES_ID=[${RES_ID}]"
+
+	7. 看看有没有密钥对，没有就先创建一个
+openstack keypair list
+
+
+
+===============================================================================
+===============================================================================
+
+
+
+二、对 n 个nodes统一开启并记录IP
+	1. 确认镜像名
+openstack image list --name CC-Ubuntu
+
+	2. 使用同样的Ubuntu22.04、密钥对（ssh_public_key）以及RES_ID 启动（9）台node，其中rya-node-0为master node
+for i in 0 1 2 3 4 5 6 7 8; do openstack server create --flavor baremetal --image CC-Ubuntu22.04 --network sharednet1 --key-name ssh_public_key --hint reservation=$RES_ID rya-node-$i; done
+
+	3. 裸金属要刷系统，10–15 分钟。等待：
+until [ "$(openstack server list -c Status -f value | sort -u)" = "ACTIVE" ]; do openstack server list -c Name -c Status; sleep 30; done; echo "all ACTIVE"
+
+	4. 如果其中有 node 是Error，就删掉重建，如果还是不行就re-allocate
+openstack server delete rya-node-2; until ! openstack server list -f value -c Name | grep -qx rya-node-2; do echo "still deleting..."; sleep 15; done; echo "deleted at $(date +%T)"
+openstack server create --flavor baremetal --image CC-Ubuntu22.04 --network sharednet1 --key-name ssh_public_key --hint reservation=$RES_ID rya-node-8
+
+	5. 看看这些nodes被分配的是哪些物理机
+for i in 0 1 2 3 4 5 6 7; do printf "%s\t" rya-node-$i; openstack server show rya-node-$i -c OS-EXT-SRV-ATTR:host -f value; done
+
+
+===============================================================================
+===============================================================================
+
+
+
+三、使用PuTTY连接master node
+	1. 将 n 个node的私网地址都记录下来
+openstack server list -c Name -c Networks
+-----------------------------
+rya-node-0:  10.52.2.195
+rya-node-1:  10.52.2.216
+rya-node-2:  10.52.0.24
+rya-node-3:  10.52.2.128
+rya-node-4:  10.52.2.101
+rya-node-5:  10.52.2.246
+rya-node-6:  10.52.3.90
+rya-node-7:  10.52.3.118
+rya-node-8:  10.52.3.91
+-----------------------------
+
+	2. 给 rya-node-0（master node）一个 Floating IP （其他的worker nodes不需要）
+export FIP=$(openstack floating ip create public -f value -c floating_ip_address); openstack server add floating ip rya-node-0 $FIP; echo "master public IP: $FIP"
+-----------------------------
+master public IP: 129.114.108.99
+-----------------------------
+
+	3. 使用PuTTY连接刚刚的master IP
+cc@129.114.108.99
+
+	（让terminal有颜色）
+nano ~/.bashrc
+-----------------------------
+# Prompt: cc@rya-node-0 in light blue
+PS1='\[\e[1;36m\]\u@\h:\[\e[0m\]\[\e[1;34m\]\w\[\e[0m\]\$ '
+# Colored ls
+alias ls='ls --color=auto'
+alias ll='ls -alF --color=auto'
+alias la='ls -A --color=auto'
+alias l='ls -CF --color=auto'
+-----------------------------
+source ~/.bashrc
+
+	4. 记录常用变量和命令（写进 ~/.bashrc，只做一次）
+cat >> ~/.bashrc <<'EOF'
+export EC=~/Rya/Experiment_Clusters
+export WORKERS_TXT=$EC/Clusters_Setup/workers.txt
+# Run a command on 8 workers
+on_workers() { while read -u 3 w; do echo "--- $w ---"; ssh -n $w "$*"; done 3< $WORKERS_TXT; }
+# Copy Experiment_Clusters from master to 8 workers
+sync_workers() { while read -u 3 w; do rsync -a $EC $w:Rya/ && echo "$w synced"; done 3< $WORKERS_TXT; }
+EOF
+source ~/.bashrc
+
+		$EC                  仓库里 Experiment_Clusters 的路径
+		$WORKERS_TXT         8 台 worker 的 IP 列表（第四章第 2 步生成）
+		on_workers "命令"    在 8 台 worker 上依次执行这条命令，例如 on_workers hostname
+		sync_workers         在 master 上改了脚本之后，把 Experiment_Clusters 同步到 8 台 worker
+
+
+
+===============================================================================
+===============================================================================
+
+
+
+下载Rya源代码
+git clone https://github.com/xiaoqi-liu-cs/Rya.git
+将所有.sh转为可运行模式
+find . -type f -name "*.sh" -exec chmod u+x {} +
+
+
+四、处理 n 个nodes之间的network
+	0. 配置 Pageant + PuTTY（一次性）（）
+		0.1 启动 Pageant（随 PuTTY 一起装的，\PuTTY\pageant.exe）
+		0.2 加载密钥：右键托盘里的 Pageant 图标 → Add Key → 选你的 .ppk
+		0.3 开启转发：PuTTY 里 Connection → SSH → Auth → 勾上 Allow agent forwarding。
+
+	1. 在master node的验证刚刚的Pageant生效
+	必须列出你的 RSA 密钥。 如果报 Could not open a connection to your authentication agent，说明 Pageant 没运行、没加载密钥，或者 Allow agent forwarding 没勾
+ssh-add -l
+
+	2. 为 master 配置 /etc/hosts，并由它生成 master.txt 和 workers.txt（需要先 git clone 好 ~/Rya）
+	IP 只在这里写一次，两个 txt 都从 /etc/hosts 里取，所以不会不一致。
+	只做一次：重复执行会写入重复的行。要重做的话，先 sudo nano /etc/hosts 删掉旧的 rya-node 行。
+sudo tee -a /etc/hosts <<'EOF'
+10.52.2.195  rya-node-0
+10.52.2.216  rya-node-1
+10.52.0.24   rya-node-2
+10.52.2.128  rya-node-3
+10.52.2.101  rya-node-4
+10.52.2.246  rya-node-5
+10.52.3.90   rya-node-6
+10.52.3.118  rya-node-7
+10.52.3.91   rya-node-8
+EOF
+grep '^10\.52\..*rya-node-0$' /etc/hosts | awk '{print $1}' > $EC/Clusters_Setup/master.txt
+grep '^10\.52\..*rya-node-[1-8]$' /etc/hosts | awk '{print $1}' > $WORKERS_TXT
+cat $EC/Clusters_Setup/master.txt $WORKERS_TXT
+	应输出 9 个 IP：第一个是 master，后面 8 个是 worker。
+
+	3. 生成集群密钥并分发
+	在 master 上建一把专属集群密钥，把公钥推给 8 台 worker。这一步还要靠 Pageant 登录，之后 master 就能独立驱动集群，不再依赖 Pageant：
+ssh-keygen -t ed25519 -f ~/.ssh/cluster -N ""
+while read -u 3 w; do ssh-copy-id -o StrictHostKeyChecking=accept-new -i ~/.ssh/cluster.pub cc@$w; done 3< $WORKERS_TXT
+
+	4. 让 master 默认用这把钥匙：
+cat >> ~/.ssh/config <<'EOF'
+Host 10.52.* rya-node-*
+    User cc
+    IdentityFile ~/.ssh/cluster
+    StrictHostKeyChecking accept-new
+EOF
+chmod 600 ~/.ssh/config
+
+	5. 验证：应依次输出 rya-node-1 到 rya-node-8。这一步通过，说明 master 已能驱动整个集群
+on_workers hostname
+
+	6. 分发 /etc/hosts 给 workers 并验证（每台都应解析出 rya-node-0 和 rya-node-8 的 IP）
+while read -u 3 w; do scp /etc/hosts $w:/tmp/hosts; done 3< $WORKERS_TXT; on_workers "sudo cp /tmp/hosts /etc/hosts"
+on_workers 'for i in 0 1 2 3 4 5 6 7 8; do getent ahostsv4 rya-node-$i | head -1; done'
+
+	7. 对所有node装network必要工具
+		7.1. master node
+sudo apt-get update && sudo apt-get install -y pssh iperf3 ethtool
+		7.2. worker nodes
+parallel-ssh -h $WORKERS_TXT -i "sudo apt-get update -qq && sudo apt-get install -y iperf3 ethtool"
+
+
+
+===============================================================================
+===============================================================================
+
+
+
+五、验证 n 个nodes之间的network
+	为什么要测：论文里 communication time 是单独统计的。链路速度不一致、抖动大，都会混进这个时间里，而且从结果上看不出来。
+	所以先确认 9 台之间的网络是一样的，并把结果存进 ~/network-baseline.txt。
+
+	0. 新建存档文件
+echo "=== network baseline $(date -u) ===" > ~/network-baseline.txt
+
+	1. 防火墙：让 9 台互相信任（只做一次，永久生效）
+	CC 镜像默认开着 firewalld，会拦掉 iperf3（5201 端口）和 Spark 的端口。这里把 9 个 IP 都加进 trusted，一次解决。
+		1.1 先把 Experiment_Clusters 同步到 worker，这样 worker 上也有同一份 master.txt 和 workers.txt
+sync_workers
+		1.2 master 和 8 台 worker 执行同样的命令（-q 表示不打印每一条 success）
+for ip in $(cat $EC/Clusters_Setup/master.txt $WORKERS_TXT); do sudo firewall-cmd -q --permanent --zone=trusted --add-source=$ip; done; sudo firewall-cmd --reload
+on_workers 'for ip in $(cat ~/Rya/Experiment_Clusters/Clusters_Setup/master.txt ~/Rya/Experiment_Clusters/Clusters_Setup/workers.txt); do sudo firewall-cmd -q --permanent --zone=trusted --add-source=$ip; done; sudo firewall-cmd --reload'
+		1.3 验证：每台都应列出 9 个 IP
+sudo firewall-cmd --zone=trusted --list-sources; on_workers "sudo firewall-cmd --zone=trusted --list-sources"
+		如果报 FirewallD is not running，说明这台没开防火墙，这一步可以跳过。
+
+	2. 连通性（应全部 OK）
+echo "## connectivity" >> ~/network-baseline.txt
+for w in $(cat $WORKERS_TXT); do echo -n "$w -> "; ping -c 3 -W 2 $w > /dev/null && echo OK || echo FAIL; done | tee -a ~/network-baseline.txt
+
+	3. 网卡速度（每台都应是 Speed: 25000Mb/s。如果是 1000Mb/s，说明流量走了管理网口，先解决这个再往下）
+		先找出走私网的那块网卡叫什么（9 台硬件和镜像相同，网卡名也相同）
+DEV=$(ip route get $(head -1 $WORKERS_TXT) | grep -oP 'dev \K\S+'); echo "private NIC: $DEV"
+echo "## link speed ($DEV)" >> ~/network-baseline.txt
+echo "--- master ---" | tee -a ~/network-baseline.txt; ethtool $DEV | grep Speed | tee -a ~/network-baseline.txt
+on_workers "ethtool $DEV | grep Speed" | tee -a ~/network-baseline.txt
+
+	4. 延迟（约 5 分钟。期望 avg 在 0.1–0.5 ms；重点看 mdev 抖动，抖动大说明链路有争用）
+echo "## latency master -> worker" >> ~/network-baseline.txt
+for w in $(cat $WORKERS_TXT); do echo "--- $w ---"; ping -c 200 -i 0.2 $w | tail -2; done | tee -a ~/network-baseline.txt
+
+	5. 带宽 master <-> worker（约 6 分钟。四流应接近 25 Gbits/sec；两个方向应该差不多）
+		5.1 在 8 台 worker 上启动 iperf3 服务端
+on_workers "pkill iperf3; iperf3 -s -D"
+		5.2 master 发给每台 worker，再让每台 worker 发回 master（-R 就是反方向）
+echo "## bandwidth master <-> worker (4 streams)" >> ~/network-baseline.txt
+for w in $(cat $WORKERS_TXT); do echo "=== master -> $w ==="; iperf3 -c $w -t 20 -P 4 | grep SUM | tail -2; echo "=== $w -> master ==="; iperf3 -c $w -t 20 -P 4 -R | grep SUM | tail -2; done | tee -a ~/network-baseline.txt
+		每组输出两行 [SUM]：sender 是发送端的统计，receiver 是接收端的统计，看 receiver 那行的 Gbits/sec。
+
+	6. 带宽 worker <-> worker（约 3 分钟。Rya 的 shuffle 主要走这条路）
+echo "## bandwidth worker <-> worker (4 streams)" >> ~/network-baseline.txt
+for i in 1 3 5 7; do j=$((i+1)); echo "=== rya-node-$i -> rya-node-$j ==="; ssh rya-node-$i "iperf3 -c rya-node-$j -t 20 -P 4" | grep SUM | tail -2; echo "=== rya-node-$j -> rya-node-$i ==="; ssh rya-node-$i "iperf3 -c rya-node-$j -t 20 -P 4 -R" | grep SUM | tail -2; done | tee -a ~/network-baseline.txt
+
+	7. 时钟同步（System time 的偏差应该在微秒到毫秒量级；Reference ID 应该每台一样）
+echo "## clock" >> ~/network-baseline.txt
+echo "--- master ---" | tee -a ~/network-baseline.txt; chronyc tracking | grep -E "Reference ID|System time" | tee -a ~/network-baseline.txt
+on_workers "chronyc tracking | grep -E 'Reference ID|System time'" | tee -a ~/network-baseline.txt
+
+	8. 收尾：关掉 iperf3 服务端，把网卡和内核信息也记进存档，最后看一眼整份结果
+on_workers "pkill iperf3"
+{ echo "## interfaces"; ip -br addr; echo "## kernel"; uname -r; } >> ~/network-baseline.txt
+cat ~/network-baseline.txt
+
+
+
+===============================================================================
+===============================================================================
+
+
+
+六、对 n 个电脑统一进行setup（java、sbt、spark、SGX、gramine）
+
+	0. 让脚本可以执行，并同步到 8 台 worker（git clone 下来的 .sh 可能没有可执行权限）
+chmod +x $EC/*/*.sh $EC/Test_Gramine_SparkPi/enclave-java
+sync_workers
+
+	1. 检测每台的 SGX 和 EPC
+cd $EC/Clusters_Setup
+./check-hardware.sh | grep SUMMARY; on_workers "cd $EC/Clusters_Setup && ./check-hardware.sh | grep SUMMARY"
+	应有 9 行 SUMMARY，每行都是 SGX YES，EPC 都是 127.2 GiB。
+
+	2. 安装 + 配置：00 → 01 → 02，三个脚本都可以重复执行。等 SGX 开好了再单独跑 02。
+
+		2.1 master（输出同时存进 ~/setup-master.log）
+cd $EC/Clusters_Setup && { ./00-install-prereqs.sh && ./01-setup-spark-scala.sh && ./02-setup-sgx-gramine.sh; } 2>&1 | tee ~/setup-master.log
+
+		2.2 8 台 worker 并行跑（每台的输出存进 ~/setup-logs/<那台的IP>）
+parallel-ssh -h $WORKERS_TXT -t 7200 -o ~/setup-logs "cd $EC/Clusters_Setup && { ./00-install-prereqs.sh && ./01-setup-spark-scala.sh && ./02-setup-sgx-gramine.sh; } 2>&1"
+			每台应显示 [SUCCESS]。显示 [FAILURE] 的，打开 ~/setup-logs/<那台的IP> 看最后几行。
+
+		2.3 汇总校对（直接从日志里取，不用再跑一遍脚本）
+grep -h SUMMARY ~/setup-master.log ~/setup-logs/*
+			应有 18 行（9 台 × 01 和 02 各一行）：spark 3.2.2、jdk17、heap 24g x 4 workers x 1 core、gramine 版本、aesmd active、sgx-dev yes，每台都应该一样。
+grep -H -E "ERROR|WARNING" ~/setup-master.log ~/setup-logs/*
+			这一条最好什么都不输出；有输出就逐条看。
+
+	3. 退出 PuTTY 重新登录 master
+	02 把 cc 加进了 sgx 组，组的变化只对新登录生效；01 往 ~/.bashrc 写的环境变量也在重新登录后生效。
+	（worker 不用管：master 每次 ssh 过去都是一次新登录）
+
+-----------------------------
+check-hardware.sh 做了什么（只检查，不安装任何东西）
+	看 CPU 有没有 SGX、/dev/sgx_enclave 在不在、EPC 有多大、内存多大。最后一行 SUMMARY 方便 9 台放在一起对比。
+-----------------------------
+00-install-prereqs.sh 做了什么
+步骤	内容
+1	装基础包 + OpenJDK 17
+2	彻底删掉 apt 装的 sbt（2.x 版本会让 sbt-assembly 找不到），从官方安装包装 sbt 1.12.0 到 /opt/sbt
+3	下载 Spark 3.2.2 到 /opt/spark
+4	建 /opt/rya/{jars,data,manifests,logs} 和 /var/tmp/spark-local
+5	把装好的版本和路径写进 /opt/rya/prereqs.env，给 01 读
+6	检查：JDK 17 可用、系统默认的 java 也是这个 17、sbt 是 1.x、没有别的配置文件偷偷改 sbt 版本
+-----------------------------
+01-setup-spark-scala.sh 做了什么（只写配置；改了 executor 内存这类参数就重跑它）
+步骤	内容
+1	读 /opt/rya/prereqs.env 和 master.txt/workers.txt，判断自己是 master 还是 worker
+2	往 ~/.bashrc 写 JAVA_HOME(17) / SPARK_HOME / SBT_HOME / SPARK_LOCAL_IP / PATH（每次都重写这一块，不会越写越多）
+3	生成 conf/spark-env.sh —— 关键是 SPARK_LOCAL_IP 钉死在私网地址
+4	生成 conf/spark-defaults.conf —— driver 地址端口、内存、每个 executor 1 个 core、关闭 eventLog
+5	master 上从 workers.txt 生成 conf/workers，供 start-workers.sh 使用
+6	检查：重新登录后的 shell 能找到 sbt；SUMMARY 里打印实际的 jdk 版本
+为什么第 3 步最关键：你的节点有五个网口（四个 DOWN）外加一个 floating IP。不显式设 SPARK_LOCAL_IP，Spark 自己挑，挑错了 executor 就连不回 driver —— 而且报错信息完全指不到这个原因。
+-----------------------------
+02-setup-sgx-gramine.sh 做了什么
+步骤	内容
+1	先检查：CPU 没有 sgx 就直接退出；没有 /dev/sgx_enclave 则警告（gramine-direct 仍可用）
+2	把 cc 加入 sgx 组
+3	装 Gramine
+4	装 Intel SGX AESM 并启动 aesmd
+5	生成 enclave 签名密钥（已存在则跳过；重新生成会改变该节点所有 enclave 的 measurement）
+6	装 numpy/scipy/Poetry
+-----------------------------
+
+
+
+
+===============================================================================
+===============================================================================
+
+
+
+七、9 个 nodes 间做测试
+	下面所有命令都在 master 上执行。master 的 IP 是 10.52.2.195。
+
+	1. 起裸 Spark 验证跨节点 - SparkPi
+	（这一步要在第 3 步 build 之前做，这时 executor 还是普通 JVM。如果已经 build 过，先按 4.3 把模式切到 MODE=off）
+		1.1 启动 master 和 32 个 worker（8 台 × 4 个）
+$SPARK_HOME/sbin/start-all.sh
+sleep 15; curl -s http://10.52.2.195:8080/json/ | python3 -c "import json,sys; d=json.load(sys.stdin); print('alive workers:', d['aliveworkers'], ' cores:', d['cores'], ' memory(MB):', d['memory'])"
+			应显示 alive workers: 32  cores: 32  memory(MB): 786432（32 × 24g）。
+
+		1.2 运行 SparkPi
+			Spark 3.2 跑在 JDK 17 上需要几个 --add-opens 参数（和 run-sparkpi.sh、run_Rya_Jobs.sh 里用的是同一组），driver 和 executor 都要加：
+OPENS="--add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED"
+$SPARK_HOME/bin/spark-submit --class org.apache.spark.examples.SparkPi --driver-java-options "$OPENS" --conf "spark.executor.extraJavaOptions=$OPENS" $SPARK_HOME/examples/jars/spark-examples_2.12-3.2.2.jar 1000 2>&1 | grep -E "Pi is|Exception|Error"
+			应输出 Pi is roughly 3.14...
+
+		1.3 关闭，并确认每台 worker 上已经没有 Worker 进程（每台都应输出 0）
+$SPARK_HOME/sbin/stop-all.sh
+on_workers "jps | grep -c Worker"
+
+		1.4 日志会越积越多，不需要可以清理
+rm -f /opt/spark/logs/*; on_workers "rm -f /opt/spark/logs/*"
+
+
+--------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------------------
+
+
+	2. 确认跨节点 enclave 之间能够通信（Test_Gramine_Socket）
+		2.1 9 台各自构建（签名是按节点的，不能复制）
+cd $EC/Test_Gramine_Socket && ./build.sh
+parallel-ssh -h $WORKERS_TXT -t 600 -i "cd $EC/Test_Gramine_Socket && ./build.sh"
+
+		2.2 测试 JVM 能不能在 enclave 里起来（9 台都应看到 openjdk version "17...）
+./run.sh version sgx 2>&1 | grep -m1 -E 'openjdk|error'
+on_workers "cd $EC/Test_Gramine_Socket && ./run.sh version sgx 2>&1 | grep -m1 -E 'openjdk|error'"
+
+			排错：error: Cannot open /dev/sgx_enclave (Permission denied (EACCES))
+				原因：02 把 cc 加进了 sgx 组，但组的变化只对新登录生效。
+				修复：退出 PuTTY 重新登录。
+
+		2.3 跨节点 enclave 通信
+			前提：master 能 ssh 到自己（测到 "发给 master" 的链路时要用）。应输出 rya-node-0：
+ssh -n 10.52.2.195 hostname
+
+			2.3.1 先确认 9 台之间都能通（每条链路跑一次，约 15 分钟）
+cd $EC/Test_Gramine_Socket
+./run-matrix.sh sgx 2048 0 ring
+			最后一行 failures 应该是 none。列出来的链路就是有问题的，看它上面打印的 server 日志。
+			（传输量写 2048 还是 48 耗时几乎一样：每次的时间主要花在两端各建一个 enclave 和启动 JVM 上，2 GB 在 25 GbE 上不到 1 秒就传完了。）
+
+			2.3.2 测吞吐量（每种模式约 15 分钟）
+			只测 core 那 4 条就够了：9 台是同型号、同一个交换机，第五章的 iperf3 已经确认过每台的链路是一样的。
+			依次跑 native（无 Gramine）、direct（有 LibOS，无 SGX）、sgx（完整 TEE）：
+./run-matrix.sh native 2048 3
+./run-matrix.sh direct 2048 3
+./run-matrix.sh sgx 2048 3
+			每条应打印：received 2048 MB in X.XXX s (Y.YY Gbit/s)。丢掉 warmup 那一行，取 3 次的中位数。
+
+			大约的耗时（sgx 模式，每跑一次约 45 秒）：
+				ring 0 次重复   18 次    约 15 分钟
+				ring 3 次重复   72 次    约 55 分钟
+				all  0 次重复   72 次    约 55 分钟
+				all  3 次重复   288 次   约 3.5 小时
+			native 和 direct 快很多（每次约 5–10 秒）。
+
+
+
+--------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------------------
+
+
+	3. 构建 SparkPi 的 enclave，并测定 executor_memory
+		3.1 9 台各自构建
+			master 上：生成 driver 的 manifest
+			worker 上：生成 executor 的 manifest，并让 Worker 通过 enclave-java 把 executor 启动在 enclave 里
+cd $EC/Test_Gramine_SparkPi && ./build.sh
+parallel-ssh -h $WORKERS_TXT -t 1800 -i "cd $EC/Test_Gramine_SparkPi && ./build.sh"
+			注意：build.sh 每次都会把 executor 模式重置为 sgx。
+
+		3.2 测 executor_memory 最多能给多少（约 15 分钟，要先确认 Spark 已经关闭，见 1.3）
+			目标：每台 128 GiB EPC 里放 4 个 executor，每个独占一个 32G 的 enclave（里面是 JVM + Gramine），看堆最多能给多少。
+			在一台 worker 上跑：
+ssh -t rya-node-1 "cd $EC/Test_Gramine_SparkPi && ./tune-executor-memory.sh 4 24 25 26 27 28 29 30"
+
+			实测结果（4 并发 × 32G enclave）：
+      				20g 4/4 148.6s   24g 4/4 157.2s   25g 4/4 160.7s   26g 4/4 162.2s
+				27g 4/4 163.0s   28g 4/4 162.3s   29g 4/4 185.5s   30g 0/4 171.7s
+			上限 29g，比 28g 留 3g 给堆外内存（Netty 的 direct buffer 最多 2g、metaspace、code cache，以及真实 executor 里更多的线程）。
+			超了的后果是 executor 中途 OOM 被杀、Spark 重试！
+
+
+--------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------------------
+
+
+	4. 起裸 Spark 验证跨节点+Gramine SGX - SparkPi （Test_Gramine_Spark）
+			4.1 确认配置
+grep -E '^(EXECUTOR_MEM|DRIVER_MEM|EXECUTOR_CORES|WORKER_INSTANCES)=' $EC/Clusters_Setup/01-setup-spark-scala.sh
+grep -E 'spark\.(driver|executor)\.memory' $SPARK_HOME/conf/spark-defaults.conf
+grep -o 'enclave_size.*' $EC/Test_Gramine_SparkPi/sparkpi.manifest
+grep -o 'ActiveProcessorCount=[0-9]*' $EC/Test_Gramine_SparkPi/run-sparkpi.sh
+on_workers "grep -E 'RYA_ENCLAVE_MODE|RYA_REAL_JAVA' /opt/rya/enclave-env.sh; grep -o 'enclave_size.*' /opt/rya/manifests/executor.manifest"
+		应看到：
+			EXECUTOR_MEM="25g"、DRIVER_MEM="96g"、EXECUTOR_CORES="1"、WORKER_INSTANCES="4"
+			spark.driver.memory 96g、spark.executor.memory 25g
+			master 的 driver enclave：enclave_size = "128G"
+			ActiveProcessorCount=2
+			每台 worker：RYA_REAL_JAVA=/usr/lib/jvm/java-17-openjdk-amd64/bin/java 和 enclave_size = "32G"
+
+		4.2. 启动集群
+$SPARK_HOME/sbin/stop-all.sh; $SPARK_HOME/sbin/start-all.sh
+sleep 15; curl -s http://10.52.2.195:8080/json/ | python3 -c "import json,sys; d=json.load(sys.stdin); print('alive workers:', d['aliveworkers'], ' cores:', d['cores'], ' memory(MB):', d['memory'])"
+			必须显示 alive workers: 32  cores: 32  memory(MB): 819200（32 × 25g）。不是 32 就先解决注册问题。
+
+--------------------------------------------------------------------------------------------
+		4.3 切换 executor 模式（每次换模式都执行这四行，只改第一行的 MODE：off / direct / sgx）
+MODE=sgx
+on_workers "sed -i 's/^export RYA_ENCLAVE_MODE=.*/export RYA_ENCLAVE_MODE=$MODE/' /opt/rya/enclave-env.sh"
+$SPARK_HOME/sbin/stop-workers.sh; sleep 3; $SPARK_HOME/sbin/start-workers.sh
+sleep 15; curl -s http://10.52.2.195:8080/json/ | python3 -c "import json,sys; d=json.load(sys.stdin); print('alive workers:', d['aliveworkers'], ' cores:', d['cores'], ' memory(MB):', d['memory'])"
+			alive workers 必须是 32 再跑 4.4。run-sparkpi.sh 会读这里的 core 数、等所有 executor 到齐才开始；
+			worker 还没注册完就跑的话，读到的数字偏小，job 只会用上一部分 executor。
+--------------------------------------------------------------------------------------------
+
+		4.4. 跑SparkPi
+			4.4.1.先跑 native 基线（无 Gramine）
+			MODE=off     ->  ./run-sparkpi.sh native
+cd $EC/Test_Gramine_SparkPi
+./run-sparkpi.sh native 40000
+./check-placement.sh
+			check-placement.sh 读最近一次运行的日志，应显示 task 分布在 8 台 host、32 个 executor 上；只有一台 host 就不是分布式执行。
+
+			4.4.2. 再跑 gramine-direct（有 LibOS，无 SGX）
+			MODE=direct     ->  ./run-sparkpi.sh direct
+cd $EC/Test_Gramine_SparkPi
+./run-sparkpi.sh direct 40000
+./check-placement.sh
+
+			4.4.3. 最后跑 gramine-sgx（完整 TEE）
+			MODE=sgx     ->  ./run-sparkpi.sh sgx
+cd $EC/Test_Gramine_SparkPi
+./run-sparkpi.sh sgx 40000
+./check-placement.sh
+
+		4.5 验证 executor 真的在 enclave 里（sgx 模式必做，先按 4.3 切到 MODE=sgx）
+./run-sparkpi.sh sgx 40000 & ./verify-enclaves.sh; wait
+			期望：8 台 worker 都是 executors: 4 / in enclaves: 4。
+			用 40000 个 partition 是为了让 job 跑得比 enclave 创建更久（100 个 partition 几秒就跑完，有的 executor 还没起来 job 就结束了）。
+
+		4.6 跑完关闭所有workers
+$SPARK_HOME/sbin/stop-all.sh
+
+
+--------------------------------------------------------------------------------------------
+--------------------------------------------------------------------------------------------
+
+
+	5. 改了配置之后怎么重新部署
+		5.1 改 executor 内存（或者 01-setup-spark-scala.sh 里的其他参数）
+$SPARK_HOME/sbin/stop-all.sh
+sync_workers
+cd $EC/Clusters_Setup && ./01-setup-spark-scala.sh | grep SUMMARY
+on_workers "cd $EC/Clusters_Setup && ./01-setup-spark-scala.sh | grep SUMMARY"
+		之后需要重新启动workers
+$SPARK_HOME/sbin/start-all.sh
+
+		5.2 改 enclave_size（build.sh 的第一个参数）。例：32G
+			要同时满足：EXECUTOR_MEM 比这个 enclave_size 下测出的上限低 3g 左右。改了 enclave_size 就要按 3.2 重新测上限。
+$SPARK_HOME/sbin/stop-all.sh
+cd $EC/Test_Gramine_SparkPi && ./build.sh 32G
+parallel-ssh -h $WORKERS_TXT -t 1800 -i "cd $EC/Test_Gramine_SparkPi && ./build.sh 32G"
+$SPARK_HOME/sbin/start-all.sh
+
+
+
+	跑 Rya 时也会用到的文件：
+		start-all.sh / stop-all.sh     启动 / 关闭集群
+		01-setup-spark-scala.sh        Spark 配置：executor memory、driver memory
+		build.sh                       SGX 配置：enclave size
+		run-sparkpi.sh                 executor 的 JVM 参数（含 ActiveProcessorCount=2）；Rya 跨节点版的运行脚本要用完全相同的 executor 参数
+		check-placement.sh             每个 executor 有没有都分到 task
+		verify-enclaves.sh             每台 worker 上的 executor 有没有都在各自的 enclave 里
+
+
+
+
+
+
+
+

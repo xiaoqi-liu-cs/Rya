@@ -2,49 +2,49 @@
 ===============================================================================
 
 
-一、实验配置
-内容								master	worker	原因
-JDK / Spark / Gramine / SGX 等环境		✅		✅		executor 在每台 worker 本地启动，必须自带完整运行时
-spark-defaults.conf 里的认证密钥		✅		✅		9 台必须相同，见 3
-executor enclave (/opt/rya/manifests/)	❌		✅		每台 worker 自己跑 build.sh（含本机 IP、本机签名，不能拷贝）
-driver enclave (rya-driver.manifest.sgx)	✅		❌		run 脚本在 master 上自动 make
-编译 JAR (sbt						✅		❌		只在 master 编译
-JAR (/opt/rya/jars/RyaJobs.jar)			✅		✅		run 脚本自动分发，见 1
-数据集 (/opt/rya/data/)				✅		✅		run 脚本自动分发，见 2
+I. Experiment configuration
+Item                                          master  worker  Why
+JDK / Spark / Gramine / SGX runtime           ✅      ✅      Executors start locally on each worker, so every worker needs the full runtime
+Authentication secret in spark-defaults.conf  ✅      ✅      Must be the same on all 9 nodes, see 3
+executor enclave (/opt/rya/manifests/)        ❌      ✅      Each worker runs build.sh itself (the enclave contains the node's own IP and signature, so it cannot be copied)
+driver enclave (rya-driver.manifest.sgx)      ✅      ❌      The run script builds it with make on the master
+JAR build (sbt)                               ✅      ❌      Built only on the master
+JAR (/opt/rya/jars/RyaJobs.jar)               ✅      ✅      Copied to every node by the run script, see 1
+Datasets (/opt/rya/data/)                     ✅      ✅      Copied to every node by the run script, see 2
 
-        1. JAR 必须在所有节点的相同路径、字节完全相同。
-        只在 master 编译再分发，32 个 executor 跑的就是同一份代码。driver 以 local:/opt/rya/jars/RyaJobs.jar 提交，每个 executor 从自己的本地磁盘加载。
+        1. The JAR must be at the same path on all nodes and be byte-identical.
+        It is built only on the master and then copied to the other nodes, so all 32 executors run the same code. The driver submits it as local:/opt/rya/jars/RyaJobs.jar, and each executor loads it from its own local disk.
 
-        2. 数据集也必须在所有节点的相同路径。
-        Spark 读 file:///... 时，每个 task 在自己所在节点的本地磁盘上打开这个路径；master 上的 driver 也要读它（表头和切分）。缺一台就 FileNotFoundException。
-        direct / sgx 模式下必须放在 /opt/rya/ 下：enclave 只挂载了这个数据目录。
-        数据集只在 master 下载，run 脚本启动前会用 rsync 把本次 INPUT_FILES 复制到 8 台 worker，大小和修改时间都相同的文件会跳过。
-        数据变大（例如 50 GB）时：不能"每台只放自己那几份 split"：Spark 的读取 task 可能被调度到任意一台 executor，每台都必须能读到完整文件。
+        2. The datasets must also be at the same path on all nodes.
+        When Spark reads file:///..., each task opens this path on the local disk of its own node, and the driver on the master also reads it (for the header and the splits). If one node lacks the file, the run fails with FileNotFoundException.
+        In direct / sgx mode the data must be under /opt/rya/, because the enclaves mount only this data directory.
+        The datasets are downloaded only on the master. Before it starts, the run script copies the INPUT_FILES of the run to the 8 workers with rsync, and skips files whose size and modification time already match.
+        When the data gets larger (e.g., 50 GB), you still cannot store on each node only its own splits: Spark may schedule a read task on any executor, so every node must be able to read the whole file.
 
-        3. 认证密钥。Rya（以及每个 baseline）开启了 spark.network.crypto.enabled（RPC 和 shuffle 的 AES 加密），它要求 spark.authenticate=true。
-        standalone 模式下 Master、每个 Worker 和 driver 必须共用同一个密钥，否则 driver 连不上 Master，executor 也拿不到密钥。
-        01-setup-spark-scala.sh 在 master 上生成 Clusters_Setup/spark-auth.secret，sync_workers 把它带到 worker，再由各台的 01 写进 spark-defaults.conf。
+        3. Authentication secret. Rya (and each baseline) enables spark.network.crypto.enabled (AES encryption of RPC and shuffle traffic), which requires spark.authenticate=true.
+        In standalone mode the Master, every Worker and the driver must share the same secret. Otherwise the driver cannot connect to the Master, and the executors cannot get the secret.
+        01-setup-spark-scala.sh creates Clusters_Setup/spark-auth.secret on the master, sync_workers copies it to the workers, and 01 on each node then writes it into spark-defaults.conf.
 
 
 ===============================================================================
 ===============================================================================
 
 
-二、部署（只做一次）
+II. Deployment (once)
 
-        # 1) master：生成密钥并写配置，同步到 worker，worker 再写配置
+        # 1) master: create the secret and write the configuration, copy them to the workers, then the workers write their configuration
 cd $EC/Clusters_Setup && ./01-setup-spark-scala.sh | grep SUMMARY
 sync_workers
 on_workers "cd $EC/Clusters_Setup && ./01-setup-spark-scala.sh | grep SUMMARY"
 chmod +x $EC/Rya_Jobs_Clusters/*.sh; on_workers "chmod +x $EC/Rya_Jobs_Clusters/*.sh"
 
-        # 2) 重启集群，让 Master 和 Worker 读到新的 spark-defaults.conf
+        # 2) Restart the cluster so that the Master and the Workers read the new spark-defaults.conf
 $SPARK_HOME/sbin/stop-all.sh; sleep 5; $SPARK_HOME/sbin/start-all.sh
 sleep 20; curl -s http://10.52.2.195:8080/json/ | python3 -c "import json,sys; d=json.load(sys.stdin); print('alive workers:', d['aliveworkers'], ' cores:', d['cores'])"
 grep -h "authentication" $SPARK_HOME/logs/*Master*.out | tail -1
-        应看到 alive workers: 32  cores: 32，以及 authentication enabled
+        You should see alive workers: 32  cores: 32, and authentication enabled
 
-        # 3) 数据：见四（真实数据）。模拟数据只需在 master 上：
+        # 3) Data: see IV (real datasets). For synthetic data, only on the master:
 cp ~/Rya/Python_Generate_Data/data_benchmark/random_2^24Rows_2^14Keys_2Cols.csv /opt/rya/data/
 
 
@@ -52,121 +52,121 @@ cp ~/Rya/Python_Generate_Data/data_benchmark/random_2^24Rows_2^14Keys_2Cols.csv 
 ===============================================================================
 
 
-三、运行
+III. Running
 
-        Spark 集群（Master + 32 个 Worker 进程）用 start-all.sh 启动一次后一直开着，run 脚本不会启动或停止它。
-        真正的 32 个 Rya worker（executor）由 Spark 为每个 SparkContext 自动启动、结束时自动关闭；
-        native / direct / sgx 通过 spark.executorEnv.RYA_ENCLAVE_MODE 按次传给 executor，切换模式不需要重启 Worker！！
-        只有改了 spark-env.sh / spark-defaults.conf（重跑 01）之后，或者 Master/Worker 本身状态异常时，才需要 stop-all.sh + start-all.sh。
+        The Spark cluster (the Master and 32 Worker processes) is started once with start-all.sh and then stays up. The run scripts do not start or stop it.
+        The 32 actual Rya workers (executors) are started by Spark for each SparkContext and shut down when it ends.
+        The mode (native / direct / sgx) is passed to the executors for each run through spark.executorEnv.RYA_ENCLAVE_MODE, so switching modes does not need a Worker restart!!
+        You need stop-all.sh + start-all.sh only after changing spark-env.sh / spark-defaults.conf (by rerunning 01), or when the Master or a Worker itself is in a bad state.
 
 cd $EC/Rya_Jobs_Clusters
-./run_Rya_Jobs_Clusters.sh				# 一个实验
-./run_Rya_Jobs_Clusters_Loops.sh		# 多组实验（见 四）
+./run_Rya_Jobs_Clusters.sh				# one experiment
+./run_Rya_Jobs_Clusters_Loops.sh		# a series of experiments (see IV)
 
-        每次运行都应看到：
-          [✓] cluster / input / RyaJobs.jar / mode 四行检查
+        Every run should show:
+          [✓] the four check lines: cluster / input / RyaJobs.jar / mode
           [Executors] 32 registered, all in runtime 'sgx', algorithm properties match the driver
-          [Executors] JIT warm-up on 32 executors: 10.52.0.24 x4 | ... （8 台各 4 个）
-        executor 的运行环境和 driver 不一致、或算法参数没传到 executor 时，程序会直接报错退出，不会带着错误配置跑完。
-        sgx 模式下（VERIFY_ENCLAVES="true"，默认）verify-enclaves.sh 会自动在后台一起跑，报告追加在同一个 log 末尾，
-        应看到 8 台各 "OK: all 4 executors are inside enclaves." 和 "All executors verified inside enclaves."
-        结果：result_plot/result.csv
-        每次运行得到一个 log：logs/<mode>_w<workers>_<数据集>_<job>_<月日-时分>.log.txt，最后一行是 DRIVER EXIT CODE
+          [Executors] JIT warm-up on 32 executors: 10.52.0.24 x4 | ... (4 on each of the 8 nodes)
+        If an executor's runtime differs from the driver's, or the algorithm parameters did not reach the executors, the program stops with an error right away instead of running to the end with a wrong configuration.
+        In sgx mode (VERIFY_ENCLAVES="true", the default), verify-enclaves.sh runs in the background at the same time and appends its report to the end of the same log.
+        It should show "OK: all 4 executors are inside enclaves." for each of the 8 nodes, and "All executors verified inside enclaves."
+        Results: result_plot/result.csv
+        Each run writes one log: logs/<mode>_w<workers>_<dataset>_<job>_<MMDD-HHMM>.log.txt. Its last line is DRIVER EXIT CODE
 
 
 
-        中途要停：
-pkill -f '[r]un_Rya_Jobs_Clusters'							# 先停脚本，避免它继续下一组
-pkill -9 -f '[S]parkSubmit'								# master 上的 driver
-on_workers "pkill -9 -f '[C]oarseGrainedExecutorBackend'"		# worker 上残留的 executor
+        To stop in the middle of a run:
+pkill -f '[r]un_Rya_Jobs_Clusters'							# stop the script first, so that it does not start the next group
+pkill -9 -f '[S]parkSubmit'								# the driver on the master
+on_workers "pkill -9 -f '[C]oarseGrainedExecutorBackend'"		# executors left on the workers
 
-	确认遗留master没有占用 7077/8080：
+	Check that no leftover Master holds ports 7077/8080:
 ps -eo pid,pgid,stat,lstart,args \
   | grep '[o]rg.apache.spark.deploy.master.Master'
-	如有占用就根据pid删掉
+	If one does, kill it by its pid
 kill 356323
 sleep 2
 ps -p 356323
 
-	如果sgx中途停了：
-pgrep -af 'gramine/sgx/loader'							# 检查有没有僵尸进程
+	If an sgx run stopped in the middle:
+pgrep -af 'gramine/sgx/loader'							# check for zombie processes
 
-	有些worker nodes可能会在运行过程间自动升级JDK，从而使sgx签名不一致，导致运行失败。锁住 openjdk，别再让它偷偷升级：
+	Some worker nodes may upgrade the JDK automatically between runs. The SGX signatures then no longer match, and the runs fail. Hold the openjdk packages so that they are not upgraded silently:
 for h in $(cat ~/Rya/Experiment_Clusters/Clusters_Setup/{master,workers}.txt); do ssh $h 'sudo apt-mark hold openjdk-17-jre-headless openjdk-17-jdk-headless openjdk-17-jdk openjdk-17-jre'; done
-	关掉nodes的自动更新
+	Turn off automatic updates on the nodes
 for h in $(cat ~/Rya/Experiment_Clusters/Clusters_Setup/workers.txt); do ssh -n $h 'sudo systemctl disable --now apt-daily-upgrade.timer apt-daily.timer'; done; sudo systemctl disable --now apt-daily-upgrade.timer apt-daily.timer
 
 ===============================================================================
 ===============================================================================
 
 
-四、真实数据集
+IV. Real datasets
 
-        1. 大小（container "NY Taxi"，共 50 GB，全部放得下）
+        1. Sizes (container "NY Taxi", 50 GB in total; all of it fits on the disk)
            yellow_tripdata_20152026_Rya_Input_2^20 ~ 2^26 : 0.1 / 0.4 / 1.5 / 3.1 / 6.1 GB
-           yellow_tripdata_20152026_Rya_Input_2^27 / 2^28 : 12.3 / 24.5 GB（每行约 98 字节，20 列，key = pulocationid，264 个 key）
-           Enron_Exploded_Rya_Input_2^26 : 3.0 GB（key = Word）      pokec-relations_Rya_Input_2^24 : 0.2 GB（key = source_node）
+           yellow_tripdata_20152026_Rya_Input_2^27 / 2^28 : 12.3 / 24.5 GB (about 98 bytes per row, 20 columns, key = pulocationid, 264 distinct keys)
+           Enron_Exploded_Rya_Input_2^26 : 3.0 GB (key = Word)      pokec-relations_Rya_Input_2^24 : 0.2 GB (key = source_node)
 
-        2. 下载：只在 master（推荐）
-           每台都必须在 /opt/rya/data 有同样的文件（见 一.2）：
-           master 下一次，再走内网复制，文件逐字节相同。实测：下载 4 分钟，复制到 8 台 6 分钟。
+        2. Download: only on the master (recommended)
+           Every node must have the same files in /opt/rya/data (see I.2):
+           Download them once on the master, then copy them over the private network, so the files are byte-identical. Measured: 4 minutes to download, 6 minutes to copy to the 8 workers.
 
-           # 登录（设备码流程：打开打印出来的链接批准；链接只有几分钟有效）
+           # Log in (device code flow: open the printed link and approve it; the link is valid for only a few minutes)
 ccauth login
 mkdir -p ~/.config/openstack
 ccauth clouds-yaml --all-sites --project-id b1efa5bedced42d189f4df66a59257c5 --output ~/.config/openstack/clouds.yaml
 export OS_CLOUD=tacc; openstack container list
 
-           # 下载到 ~/Rya/Datasets/processed_data（swift 装在 ~/.local/bin）
+           # Download into ~/Rya/Datasets/processed_data (swift is installed in ~/.local/bin)
 export PATH=$HOME/.local/bin:$PATH
 cd ~/Rya/Datasets/chameleon_container && ./download_from_container.sh
 
-           # 硬链接进 /opt/rya/data（同一块盘，不占额外空间，processed_data 里的文件也保留）
+           # Hard-link into /opt/rya/data (same disk, so no extra space; the files in processed_data stay)
 ln -f ~/Rya/Datasets/processed_data/*.csv /opt/rya/data/
 
-           # 复制到 8 台 worker（8 台并行），再核对大小
+           # Copy to the 8 workers (all 8 in parallel), then compare the sizes
 for w in $(cat $WORKERS_TXT); do rsync -a /opt/rya/data/ $w:/opt/rya/data/ & done; wait
-du -sb /opt/rya/data; on_workers "du -sb /opt/rya/data"                # 9 台数字应完全相同
-           （不做这一步也可以：run 脚本启动前会自动 rsync 本次用到的文件，只是第一次运行会先等复制完。）
+du -sb /opt/rya/data; on_workers "du -sb /opt/rya/data"                # the numbers should be the same on all 9 nodes
+           (You can skip this step: before it starts, the run script rsyncs the files that the run uses. The first run then waits until the copy is done.)
 
-        3. 直接运行就行了：sgx，32 workers，run_Rya_Jobs_Clusters_Loops.sh
+        3. Then just run: sgx, 32 workers, run_Rya_Jobs_Clusters_Loops.sh
 
 
 ===============================================================================
 ===============================================================================
 
 
-五、Rya-Experiments
+V. Rya-Experiments
 
 cd $EC/Rya_Jobs_Clusters
 ./run_Rya_Jobs_Clusters_Loops.sh
 
-        脚本每一步先把每台节点的 Worker 进程重启成 1 / 2 / 4 个，再用对应的 NUM_WORKERS 跑一个 driver；
-        全部跑完（出错或 Ctrl-C 也一样）会恢复成 spark-env.sh 里的 SPARK_WORKER_INSTANCES。
-        数据集、每台 executor 个数（EXECUTORS_PER_NODE）、REDUCER_JOBS、REPETITIONS 都在脚本开头改。
-        sgx 下每一步都会跑 verify-enclaves（按这一步每台的 executor 个数检查）。
-        结果：result_plot/result_scaling.csv（每个数据集、每个 worker 数各一行 Median）；log 和平时一样在 logs/。
+        In each step the script first restarts the Worker processes so that every node has 1 / 2 / 4 of them, then runs one driver with the matching NUM_WORKERS.
+        When everything is done (also after an error or Ctrl-C), it restores SPARK_WORKER_INSTANCES from spark-env.sh.
+        The datasets, the number of executors per node (EXECUTORS_PER_NODE), REDUCER_JOBS and REPETITIONS are all set at the top of the script.
+        In sgx mode every step runs verify-enclaves (it checks the number of executors per node of that step).
+        Results: result_plot/result_scaling.csv (one Median row per dataset and number of workers). The logs are in logs/ as usual.
 
 
 ===============================================================================
 ===============================================================================
 
 
-六、遇到 OutOfMemoryError 时
+VI. When you get an OutOfMemoryError
 
-        1. MANUALLY_SET_SPARK_MEMORY="true"（四个 arm 的 run 脚本里都有）
-           把 Spark 自己的 storage/execution 池从默认的 60% 降到 SPARK_MEMORY_FRACTION（默认 0.1），其余留给算法自己的数组。
-           适用于：Spark 认为内存还够、但 JVM 已经 OOM（缓存块占着池不肯落盘）。
-           不适用于：task 本身要常驻的对象就超过堆。这种情况只能减小数据、加 worker 或加大 executor 堆。
-        2. 看 log 里的 [5] MEMORY BREAKDOWN：
-           第一块是每个 executor 在"堆用得最满的那一刻"的一次完整采样，各行加起来正好等于第一行
-             sgx：32 GB enclave 里 Gramine 已分出去多少 = JVM 堆（在用 / 已提交 / -Xmx 预留）+ non-heap + direct
-                  + -XX 参数预留 + Gramine LibOS/线程栈/JVM native
-             native：进程常驻内存 VmRSS = 堆在用 + non-heap + direct + 其余（释放后未归还的堆页、线程栈、GC、JIT）
-           第二块是整次运行里各项各自的峰值（不一定同时发生），Spark 的 storage / execution 两个池只能从这里看。
-           "the algorithm's own objects" 接近 25 GB 就说明是任务自己的数组放不下，调 SPARK_MEMORY_FRACTION 没用。
-           探针采样间隔：-DMEM_PROBE_MS（默认 250，0 关闭）。
-           这块输出只在 MEMORY_MONITOR="true" 时打印（四个 arm 的 run 脚本里都有，默认 "false"）。
+        1. MANUALLY_SET_SPARK_MEMORY="true" (in the run scripts of all four arms)
+           It lowers Spark's own storage/execution pool from the default 60% to SPARK_MEMORY_FRACTION (default 0.1) and leaves the rest to the algorithm's own arrays.
+           Helps when: Spark thinks there is still enough memory, but the JVM is already out of memory (cached blocks hold the pool and are not spilled to disk).
+           Does not help when: the objects that the task itself must keep in memory are larger than the heap. Then the only options are less data, more workers, or a larger executor heap.
+        2. Read [5] MEMORY BREAKDOWN in the log:
+           The first block is one full sample per executor, taken at the moment its heap was fullest. The other lines add up exactly to the first line:
+             sgx: memory that Gramine has handed out in the 32 GB enclave = JVM heap (used / committed / reserved by -Xmx) + non-heap + direct
+                  + reserved by -XX flags + Gramine LibOS/thread stacks/JVM native
+             native: resident memory of the process (VmRSS) = heap used + non-heap + direct + the rest (heap pages freed but not returned, thread stacks, GC, JIT)
+           The second block is the peak of each item over the whole run (the peaks need not occur at the same time). Spark's storage and execution pools are shown only here.
+           If "the algorithm's own objects" is close to 25 GB, the task's own arrays do not fit, and changing SPARK_MEMORY_FRACTION does not help.
+           Probe sampling interval: -DMEM_PROBE_MS (default 250, 0 turns the probe off).
+           This block is printed only when MEMORY_MONITOR="true" (in the run scripts of all four arms, default "false").
 
 
 ===============================================================================
@@ -174,17 +174,17 @@ cd $EC/Rya_Jobs_Clusters
 
 
 
-七、三个 baseline（NativeSpark / Weave / Opaque）的跨节点运行
+VII. Running the three baselines (NativeSpark / Weave / Opaque) across nodes
 
-        和 Rya 完全一样的集群、同一个 executor enclave、同样的 Spark 配置和 JVM 参数，只是换一个目录：
+        Same cluster as Rya, same executor enclave, same Spark configuration and JVM flags. Only the folder differs:
 cd $EC/Baseline_NativeSpark_Jobs_Clusters && ./run_baseline_NativeSpark_Jobs_Clusters.sh
 cd $EC/Baseline_Weave_Jobs_Clusters       && ./run_baseline_Weave_Jobs_Clusters.sh
 cd $EC/Baseline_Opaque_Jobs_Clusters      && ./run_baseline_Opaque_Jobs_Clusters.sh
-        （多组实验用同目录下的 *_Loops.sh）
+        (For a series of experiments, use the *_Loops.sh in the same folder.)
 
-        每个 arm 一个 JAR（/opt/rya/jars/<Arm>Jobs.jar）和一个 driver manifest（<arm>-driver.manifest，第一次 sgx 运行时自动 make），
-        互不覆盖，可以交替运行，不用重启集群；但同一时间只能跑一个 arm（32 个 executor 槽位是共用的）。
-        每次运行同样会打印 [Executors] 32 registered, all in runtime '<mode>' ...，结果在各自目录的 result_plot/result.csv 和 logs/。
-        Opaque 只支持 histogram / globalsort / pagerank（median、invertedindex 需要同一个 key 落在同一个 reducer，列排序做不到）。
+        Each arm has its own JAR (/opt/rya/jars/<Arm>Jobs.jar) and its own driver manifest (<arm>-driver.manifest, built with make at the first sgx run).
+        They do not overwrite each other, so the arms can run one after another without restarting the cluster. But only one arm can run at a time (the 32 executor slots are shared).
+        Each run also prints [Executors] 32 registered, all in runtime '<mode>' ..., and the results are in result_plot/result.csv and logs/ of each folder.
+        Opaque supports only histogram / globalsort / pagerank (median and invertedindex need all pairs with the same key at one reducer, which column sort cannot ensure).
 
 
